@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::protocol::{ClientKey, Identity, MEDIA_PORT, Pin};
 
+#[derive(Clone)]
 pub struct Pairing {
     address: Ipv4Addr,
     tls: Arc<ClientConfig>,
@@ -58,8 +59,13 @@ impl Pairing {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn add(&self, host: &Identity) -> Result<(ClientKey, String)> {
         let client = Identity::generate("DuoLink Guest")?;
+        self.add_with_client(host, client)
+    }
+
+    pub fn add_with_client(&self, host: &Identity, client: Identity) -> Result<(ClientKey, String)> {
         let uid = Uuid::new_v4().simple().to_string();
         let name = format!("DuoLink-{uid}");
         let pin = format!("{:04}", OsRng.gen_range(0..10_000));
@@ -72,29 +78,36 @@ impl Pairing {
         let socket = self
             .start_exchange(&uid, &path)
             .context("Opening local Sunshine pairing")?;
-        let pending = (0..25)
-            .find_map(|_| {
-                let pending = self.admin("/api/pin", None).ok()?;
-                let id = pending["pairings"]
-                    .as_array()?
-                    .iter()
-                    .find(|request| request["name"] == name)
+        let mut pending = None;
+        for _ in 0..25 {
+            if let Ok(list) = self.admin("/api/pin", None)
+                && let Some(id) = list["pairings"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|request| request["name"] == name))
                     .and_then(|request| request["id"].as_str())
-                    .map(str::to_owned);
-                if id.is_none() {
-                    thread::sleep(Duration::from_millis(40));
-                }
-                id
-            })
-            .context("Sunshine did not list the guest pairing request")?;
+            {
+                pending = Some(id.to_owned());
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        let pending = pending.context("Sunshine did not list the guest pairing request")?;
         // Sunshine sends the certificate first, then holds the PIN response
         // open until the remaining GameStream pairing exchanges complete.
+        let cancel_socket = socket.try_clone().ok();
         thread::scope(|scope| {
             let approval = scope.spawn(|| {
-                self.admin(
+                let res = self.admin_with_timeout(
                     "/api/pin",
                     Some(json!({ "pairing_id": pending, "pin": pin, "name": name })),
-                )
+                    Duration::from_secs(10),
+                );
+                if res.is_err()
+                    && let Some(sock) = &cancel_socket
+                {
+                    let _ = sock.shutdown(std::net::Shutdown::Both);
+                }
+                res
             });
             let result = self.complete(host, &client, &uid, &pin, salt, socket);
             let approved = approval
@@ -214,8 +227,12 @@ impl Pairing {
     }
 
     fn admin(&self, path: &str, body: Option<Value>) -> Result<Value> {
+        self.admin_with_timeout(path, body, Duration::from_secs(2))
+    }
+
+    fn admin_with_timeout(&self, path: &str, body: Option<Value>, read_timeout: Duration) -> Result<Value> {
         let port = MEDIA_PORT + 1;
-        let tcp = self.connect(port)?;
+        let tcp = self.connect_with_timeout(port, read_timeout)?;
         let tls = ClientConnection::new(self.tls.clone(), self.address.into())?;
         let mut socket = StreamOwned::new(tls, tcp);
         let method = if body.is_some() { "POST" } else { "GET" };
@@ -233,10 +250,14 @@ impl Pairing {
     }
 
     fn connect(&self, port: u16) -> Result<TcpStream> {
-        let timeout = Duration::from_secs(2);
-        let socket = TcpStream::connect_timeout(&SocketAddr::from((self.address, port)), timeout)?;
-        socket.set_read_timeout(Some(timeout))?;
-        socket.set_write_timeout(Some(timeout))?;
+        self.connect_with_timeout(port, Duration::from_secs(2))
+    }
+
+    fn connect_with_timeout(&self, port: u16, read_timeout: Duration) -> Result<TcpStream> {
+        let socket = TcpStream::connect_timeout(&SocketAddr::from((self.address, port)), Duration::from_secs(2))?;
+        let _ = socket.set_nodelay(true);
+        socket.set_read_timeout(Some(read_timeout))?;
+        socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         Ok(socket)
     }
 
@@ -307,6 +328,7 @@ fn read_response(socket: impl Read) -> Result<String> {
         line.trim()
     );
     let mut length = None;
+    let mut chunked = false;
     loop {
         line.clear();
         ensure!(
@@ -316,14 +338,34 @@ fn read_response(socket: impl Read) -> Result<String> {
         if line == "\r\n" {
             break;
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("Content-Length")
-        {
-            length = Some(value.trim().parse::<usize>()?);
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("Content-Length") {
+                length = Some(value.trim().parse::<usize>()?);
+            } else if name.eq_ignore_ascii_case("Transfer-Encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
         }
     }
     let mut body = Vec::new();
-    if let Some(length) = length {
+    if chunked {
+        loop {
+            line.clear();
+            ensure!(reader.read_line(&mut line)? != 0, "Incomplete chunked response");
+            let size_hex = line.trim().split(';').next().unwrap_or("");
+            let size = usize::from_str_radix(size_hex, 16)?;
+            if size == 0 {
+                break;
+            }
+            ensure!((body.len() + size) as u64 <= LIMIT, "Sunshine HTTP response too large");
+            let start = body.len();
+            body.resize(start + size, 0);
+            reader.read_exact(&mut body[start..])?;
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf);
+        }
+    } else if let Some(length) = length {
         ensure!(length as u64 <= LIMIT, "Sunshine HTTP response too large");
         body.resize(length, 0);
         reader.read_exact(&mut body)?;
@@ -357,6 +399,7 @@ mod tests {
             Uuid::new_v4(),
             DEFAULT_FEC,
             None,
+            true,
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);

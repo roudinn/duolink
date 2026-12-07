@@ -349,9 +349,35 @@ impl<S: Read + Write> Wire<S> {
         let mut bytes = serde_json::to_vec(message)?;
         ensure!(bytes.len() < MAX_FRAME, "Сообщение слишком длинное.");
         bytes.push(b'\n');
-        self.stream.write_all(&bytes)?;
-        self.stream.flush()?;
-        Ok(())
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let mut written = 0;
+        while written < bytes.len() {
+            match self.stream.write(&bytes[written..]) {
+                Ok(0) => bail!("Соединение закрыто."),
+                Ok(n) => written += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(error.into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        loop {
+            match self.stream.flush() {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(error.into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     pub fn poll<T: DeserializeOwned>(&mut self) -> Result<Option<T>> {

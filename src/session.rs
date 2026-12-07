@@ -20,15 +20,15 @@ use crate::{
     audio::{AUDIO_PORT, AudioRecipient, GuestAudio, HostAudio, voice_app},
     bitrate::{Backoff, SAMPLE_INTERVAL},
     media::{
-        Codec, DEFAULT_FEC, GuestStream, HostStream, LEGACY_PACKET_SIZE, MAX_BITRATE_KBPS,
+        DEFAULT_FEC, GuestStream, HostStream, LEGACY_PACKET_SIZE, MAX_BITRATE_KBPS,
         MIN_AUTO_BITRATE_KBPS, MOONLIGHT, PACKET_SIZE, PATH_SHARE, Preferences, SUNSHINE,
         UNMEASURED_BITRATE_KBPS, automatic_codec, fec_for_loss, lobby_bitrate_limit,
-        lobby_wire_budget, video_packet_size,
-        stream_wire_kbps,
+        video_packet_size, stream_wire_kbps,
     },
+    pairing::Pairing,
     platform::{
         KeepAwake, ProcessLock, StreamingTiming, WifiQuiet, background_recording, close_windows,
-        display_max_refresh, display_mode, vigem_present,
+        display_max_refresh, display_mode, restore_display_refresh, vigem_present,
     },
     protocol::{
         CONTROL_PORT, ClientKey, Identity, Invite, MEDIA_PORT, Mode, Reply, Request, StreamBandwidth, Wire,
@@ -152,10 +152,14 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.cancel();
-        if self.finished()
-            && let Some(task) = self.task.take()
-        {
-            let _ = task.join();
+        if let Some(task) = self.task.take() {
+            let deadline = Instant::now() + Duration::from_millis(400);
+            while !task.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if task.is_finished() {
+                let _ = task.join();
+            }
         }
     }
 }
@@ -166,8 +170,7 @@ type HostWire = Wire<StreamOwned<ServerConnection, TcpStream>>;
 
 fn configure_socket(socket: &TcpStream) -> io::Result<()> {
     socket.set_nodelay(true)?;
-    socket.set_read_timeout(Some(Duration::from_millis(50)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(3)))
+    socket.set_nonblocking(true)
 }
 
 fn reserve_check(address: Ipv4Addr) -> Result<()> {
@@ -270,8 +273,92 @@ struct Guest {
     state: PlayerState,
     /// Ready has gone out; Sunshine's next "client connected" is this guest.
     sent_ready: bool,
+    /// Background Sunshine pairing request is currently in progress.
+    pairing_in_flight: bool,
     since: Instant,
     last_ping: Instant,
+}
+
+enum PairingTask {
+    Add {
+        guest_id: u32,
+        pairing: Pairing,
+        bitrate_kbps: u32,
+        auto_bitrate_kbps: Option<u32>,
+        capacity: Option<u32>,
+    },
+    Remove {
+        pairing: Pairing,
+        name: String,
+    },
+}
+
+enum PairingOutcome {
+    Added {
+        guest_id: u32,
+        bitrate_kbps: u32,
+        auto_bitrate_kbps: Option<u32>,
+        capacity: Option<u32>,
+        result: Result<(ClientKey, String)>,
+    },
+    Removed(Result<()>),
+}
+
+/// Runs RSA-2048 generation and local Sunshine HTTP/HTTPS pairing off the host
+/// lobby loop thread, pre-generating one spare guest RSA key in advance.
+struct PairingWorker {
+    tx: Sender<PairingTask>,
+    rx: Receiver<PairingOutcome>,
+}
+
+impl PairingWorker {
+    fn start(host_identity: Arc<Identity>) -> Self {
+        let (tx, task_rx) = mpsc::channel::<PairingTask>();
+        let (out_tx, rx) = mpsc::channel::<PairingOutcome>();
+        let _ = thread::Builder::new().name("duolink-pairing".into()).spawn(move || {
+            let mut spare = Identity::generate("DuoLink Guest").ok();
+            while let Ok(task) = task_rx.recv() {
+                match task {
+                    PairingTask::Add {
+                        guest_id,
+                        pairing,
+                        bitrate_kbps,
+                        auto_bitrate_kbps,
+                        capacity,
+                    } => {
+                        let client = match spare.take() {
+                            Some(id) => Ok(id),
+                            None => Identity::generate("DuoLink Guest"),
+                        };
+                        let result = client.and_then(|c| pairing.add_with_client(&host_identity, c));
+                        if out_tx
+                            .send(PairingOutcome::Added {
+                                guest_id,
+                                bitrate_kbps,
+                                auto_bitrate_kbps,
+                                capacity,
+                                result,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        // Replenish spare RSA key while the lobby is idle.
+                        if spare.is_none() {
+                            spare = Identity::generate("DuoLink Guest").ok();
+                        }
+                    }
+                    PairingTask::Remove { pairing, name } => {
+                        let result = pairing.remove(&name);
+                        if out_tx.send(PairingOutcome::Removed(result)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Self { tx, rx }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -301,7 +388,8 @@ impl Guest {
     }
 
     fn opening_stream(&self) -> bool {
-        (self.state == PlayerState::Starting && self.sent_ready) || self.restart.is_some()
+        (self.state == PlayerState::Starting && (self.sent_ready || self.pairing_in_flight))
+            || self.restart.is_some()
     }
 }
 
@@ -351,21 +439,40 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
     worker.check()?;
     let _timing = StreamingTiming::hold();
 
-    let identity = Identity::generate("DuoLink Host")?;
+    let identity = Arc::new(Identity::generate("DuoLink Host")?);
     let host_id = Uuid::new_v4();
     let mut mode = display_mode()?;
     let current_hz = mode.fps;
     mode.fps = display_max_refresh(mode, |_| true).unwrap_or(current_hz);
     let refresh_hz = (mode.fps > current_hz).then_some(mode.fps);
+    // Start HostAudio before Sunshine so we can disable Sunshine's redundant
+    // audio capture and stream whenever DuoLink's clean game audio is active.
+    let audio = match HostAudio::start(address) {
+        Ok(audio) => {
+            worker.fact(
+                "Звук",
+                match voice_app() {
+                    Some((_, name)) => format!("Без {name}"),
+                    None => "Без голосовых чатов".into(),
+                },
+            );
+            Some(audio)
+        }
+        Err(error) => {
+            worker.fact("Звук", format!("{error:#}"));
+            None
+        }
+    };
+    let sunshine_audio = audio.is_none();
     let mut fec = DEFAULT_FEC;
     // Sunshine starts while the code travels to the friends: by the time
     // someone joins, it is already listening.
     let start_engine = |fec: u8| {
         HostStream::start(
-            &engine, &data, address, &identity, host_id, fec, refresh_hz,
+            &engine, &data, address, &identity, host_id, fec, refresh_hz, sunshine_audio,
         )
     };
-    let mut stream = start_engine(fec)?;
+    let mut stream = Some(start_engine(fec)?);
     let mut engine_by = Instant::now() + START_TIMEOUT;
     let mut engine_ready = false;
 
@@ -394,23 +501,7 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
     let listener = TcpListener::bind((address, CONTROL_PORT))
         .with_context(|| format!("Не удалось открыть порт {CONTROL_PORT}."))?;
     listener.set_nonblocking(true)?;
-    // Game audio without the voice-chat app, so nobody hears themself.
-    let audio = match HostAudio::start(address) {
-        Ok(audio) => {
-            worker.fact(
-                "Звук",
-                match voice_app() {
-                    Some((_, name)) => format!("Без {name}"),
-                    None => "Без голосовых чатов".into(),
-                },
-            );
-            Some(audio)
-        }
-        Err(error) => {
-            worker.fact("Звук", format!("{error:#}"));
-            None
-        }
-    };
+    let pairing_worker = PairingWorker::start(identity.clone());
     let _awake = KeepAwake::hold();
     let mut wifi = None;
     worker.emit(Event::Invite(invite.encode()));
@@ -436,6 +527,7 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
     let close = |wire: &mut HostWire, reason: &str| {
         let _ = wire.send(&Reply::Closed { reason: reason.into() });
     };
+    let mut lobby_error: Option<anyhow::Error> = None;
     let reason = 'lobby: loop {
         if worker.check().is_err() {
             break "Сессия завершена.";
@@ -448,33 +540,47 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
         loop {
             match listener.accept() {
                 Ok((socket, from)) => {
-                    if configure_socket(&socket)
-                        .and_then(|()| socket.set_read_timeout(Some(Duration::from_millis(2))))
-                        .is_err()
-                    {
+                    if configure_socket(&socket).is_err() {
                         continue;
                     }
-                    let wire = Wire::new(StreamOwned::new(ServerConnection::new(tls.clone())?, socket));
+                    let Ok(server_conn) = ServerConnection::new(tls.clone()) else {
+                        continue;
+                    };
+                    let wire = Wire::new(StreamOwned::new(server_conn, socket));
                     knocks.push(Knock { wire, port: from.port(), by: Instant::now() + Duration::from_secs(4) });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if matches!(
                     error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
                 ) => continue,
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    lobby_error = Some(error.into());
+                    break 'lobby "Сессия завершена.";
+                }
             }
         }
         let mut index = 0;
         while index < knocks.len() {
             let knock = &mut knocks[index];
-            let request = match knock.wire.poll::<Request>() {
-                Ok(Some(request)) => Some(request),
-                Ok(None) if Instant::now() < knock.by => {
-                    index += 1;
-                    continue;
+            let mut request = None;
+            let mut failed = false;
+            for _ in 0..8 {
+                match knock.wire.poll::<Request>() {
+                    Ok(Some(msg)) => {
+                        request = Some(msg);
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
                 }
-                _ => None,
-            };
+            }
+            if request.is_none() && !failed && Instant::now() < knock.by {
+                index += 1;
+                continue;
+            }
             let mut knock = knocks.swap_remove(index);
             match request {
                 Some(Request::Join {
@@ -507,6 +613,7 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
                             restart: None,
                             state: PlayerState::Waiting,
                             sent_ready: false,
+                            pairing_in_flight: false,
                             since: Instant::now(),
                             last_ping: Instant::now(),
                         });
@@ -514,6 +621,73 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
                     }
                 }
                 _ => close(&mut knock.wire, "Неверный код."),
+            }
+        }
+
+        // Complete any background Sunshine pairing/unpairing results.
+        for outcome in pairing_worker.rx.try_iter() {
+            match outcome {
+                PairingOutcome::Added {
+                    guest_id,
+                    bitrate_kbps,
+                    auto_bitrate_kbps,
+                    capacity,
+                    result,
+                } => {
+                    let Some(at) = guests.iter().position(|g| g.id == guest_id) else {
+                        if let Ok((_, name)) = result
+                            && let Some(stream) = &stream
+                        {
+                            let _ = pairing_worker.tx.send(PairingTask::Remove {
+                                pairing: stream.pairing.clone(),
+                                name,
+                            });
+                        }
+                        continue;
+                    };
+                    guests[at].pairing_in_flight = false;
+                    match result {
+                        Ok((client, name)) => {
+                            paired.insert(guest_id, name);
+                            // Drain any stale log lines before releasing this stream so a
+                            // previous guest's CLIENT CONNECTED is never attributed to it.
+                            if let Some(stream) = &mut stream
+                                && let Ok((_, departures)) = stream.events()
+                            {
+                                disconnected = disconnected.saturating_add(departures as u64);
+                            }
+                            let own_audio = audio.is_some();
+                            let reply = Reply::Ready {
+                                host: host_id,
+                                certificate: identity.cert_pem.clone(),
+                                mode,
+                                own_audio,
+                                audio_opus: own_audio && guests[at].audio_opus,
+                                auto_bitrate_kbps,
+                                video_packet_size: Some(PACKET_SIZE),
+                                client: Some(client),
+                            };
+                            if let Some(guest) = reply_to_guest(&mut guests, at, &reply) {
+                                launch_released = true;
+                                guest.sent_ready = true;
+                                guest.since = Instant::now();
+                                guest.bitrate_kbps = bitrate_kbps;
+                                if let Some(capacity) = capacity {
+                                    capacity_by_network.insert(guest.network, capacity);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            worker.fact("Геймпады", format!("Guest pairing failed: {error:#}"));
+                            let mut guest = guests.remove(at);
+                            close(&mut guest.wire, "Не удалось подготовить отдельный геймпад. Попробуйте подключиться ещё раз.");
+                        }
+                    }
+                }
+                PairingOutcome::Removed(Err(error)) => {
+                    worker.fact("Геймпады", format!("Guest unpair failed: {error:#}"));
+                }
+                PairingOutcome::Removed(Ok(())) => {}
             }
         }
 
@@ -555,7 +729,13 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
         // Sunshine: up, still running, and who just connected.
         if engine_ready && Instant::now() >= next_log {
             next_log = Instant::now() + Duration::from_millis(50);
-            let (connected, departures) = stream.events()?;
+            let (connected, departures) = match stream.as_mut().unwrap().events() {
+                Ok(ev) => ev,
+                Err(error) => {
+                    lobby_error = Some(error);
+                    break "Сессия завершена.";
+                }
+            };
             disconnected = disconnected.saturating_add(departures as u64);
             for _ in 0..connected {
                 if let Some(at) = guests.iter().position(|g| {
@@ -578,14 +758,25 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
             }
         } else if !engine_ready && Instant::now() >= next_log {
             next_log = Instant::now() + Duration::from_millis(50);
-            if stream.ready(address)? {
-                engine_ready = true;
-                stream.scan_problem();
-                if let Some(problem) = stream.problem() {
-                    worker.fact("Sunshine", problem);
+            match stream.as_mut().unwrap().ready(address) {
+                Ok(true) => {
+                    engine_ready = true;
+                    let s = stream.as_mut().unwrap();
+                    s.scan_problem();
+                    if let Some(problem) = s.problem() {
+                        worker.fact("Sunshine", problem);
+                    }
                 }
-            } else {
-                ensure!(Instant::now() < engine_by, "Sunshine не запустился. Подробности в host.log.");
+                Ok(false) => {
+                    if Instant::now() >= engine_by {
+                        lobby_error = Some(anyhow::anyhow!("Sunshine не запустился. Подробности в host.log."));
+                        break "Сессия завершена.";
+                    }
+                }
+                Err(error) => {
+                    lobby_error = Some(error);
+                    break "Сессия завершена.";
+                }
             }
         }
 
@@ -616,9 +807,10 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
         {
             start_backoff(&mut guests, at, kbps, disconnected);
         }
+        let single_guest = guests.len() <= 1;
         if let Some(at) = guests.iter().position(|g| {
             matches!(g.restart, Some(StreamRestart::Waiting { after, disconnected: before, .. })
-                if now >= after || disconnected > before)
+                if now >= after || (single_guest && disconnected > before))
         }) {
             let guest = &guests[at];
             if let Some(StreamRestart::Waiting { bitrate, .. }) = guest.restart
@@ -635,17 +827,25 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
                     && (g.fec.is_some() || g.since.elapsed() >= MEASURE_TIMEOUT)
             })
         {
-            // Sunshine's FEC is global. Set it from the first accepted path
-            // before releasing any streams in this lobby.
+            // Sunshine's FEC is global. Only cold-restart Sunshine when a lossy
+            // path needs higher protection or a large (>=10%) change, avoiding
+            // a 1-4 s restart just to change 10% -> 5% on clean LAN.
             let wanted_fec = guests[at].fec.unwrap_or(DEFAULT_FEC);
-            if !launch_released && wanted_fec != fec {
+            let need_fec_restart = !launch_released && (wanted_fec > fec || wanted_fec.abs_diff(fec) >= 10);
+            if need_fec_restart {
                 fec = wanted_fec;
-                drop(stream);
-                stream = start_engine(fec)?;
+                stream = None;
+                stream = match start_engine(fec) {
+                    Ok(stream) => Some(stream),
+                    Err(error) => {
+                        lobby_error = Some(error);
+                        break "Сессия завершена.";
+                    }
+                };
                 engine_ready = false;
                 engine_by = Instant::now() + START_TIMEOUT;
             } else {
-                if let Some(problem) = stream.problem() {
+                if let Some(problem) = stream.as_ref().and_then(|s| s.problem()) {
                     let mut guest = guests.remove(at);
                     close(&mut guest.wire, problem);
                     continue;
@@ -678,43 +878,21 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
                 if guest.network != PeerNetwork::ThisPc && guest.bandwidth.is_some()
                     && (bitrate_kbps < MIN_AUTO_BITRATE_KBPS
                         || stream_wire_kbps(bitrate_kbps, guest.audio_kbps(own_audio))
-                            > lobby_wire_budget(capacity).saturating_sub(reserved))
+                            > crate::media::lobby_wire_budget(capacity).saturating_sub(reserved))
                 {
                     let mut guest = guests.remove(at);
                     close(&mut guest.wire, "Канал хоста занят. Снизьте битрейт или подключитесь позже.");
                     continue;
                 }
-                let client = match stream.pairing.add(&identity) {
-                    Ok((client, name)) => {
-                        paired.insert(guest.id, name);
-                        client
-                    }
-                    Err(error) => {
-                        worker.fact("Геймпады", format!("Guest pairing failed: {error:#}"));
-                        let mut guest = guests.remove(at);
-                        close(&mut guest.wire, "Не удалось подготовить отдельный геймпад. Попробуйте подключиться ещё раз.");
-                        continue;
-                    }
-                };
-                let reply = Reply::Ready {
-                    host: host_id,
-                    certificate: identity.cert_pem.clone(),
-                    mode,
-                    own_audio,
-                    audio_opus: own_audio && guest.audio_opus,
+                guests[at].pairing_in_flight = true;
+                guests[at].since = Instant::now();
+                let _ = pairing_worker.tx.send(PairingTask::Add {
+                    guest_id: guests[at].id,
+                    pairing: stream.as_ref().unwrap().pairing.clone(),
+                    bitrate_kbps,
                     auto_bitrate_kbps,
-                    video_packet_size: Some(PACKET_SIZE),
-                    client: Some(client),
-                };
-                if let Some(guest) = reply_to_guest(&mut guests, at, &reply) {
-                    launch_released = true;
-                    guest.sent_ready = true;
-                    guest.since = Instant::now();
-                    guest.bitrate_kbps = bitrate_kbps;
-                    if let Some(capacity) = capacity {
-                        capacity_by_network.insert(guest.network, capacity);
-                    }
-                }
+                    capacity,
+                });
             }
         }
 
@@ -729,64 +907,71 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
             };
             let expired = timeout.filter(|(limit, _)| guest.since.elapsed() > *limit);
             let silence = if guest.fec.is_none() { MEASURE_TIMEOUT + SILENCE } else { SILENCE };
-            let alive = guest.last_ping.elapsed() <= silence
-                && match guest.wire.poll::<Request>() {
-                    Ok(Some(Request::Ping)) => {
-                        guest.last_ping = Instant::now();
-                        guest.wire.send(&Reply::Pong).is_ok()
-                    }
-                    Ok(Some(Request::Measured { fec, bandwidth })) => {
-                        guest.fec = Some(fec);
-                        if !guest.sent_ready {
-                            guest.bandwidth = bandwidth.map(|report| StreamBandwidth {
-                                path_kbps: report.path_kbps
-                                    .filter(|&kbps| kbps > 0)
-                                    .map(|kbps| kbps.min(PROBE_MBPS * 1_000)),
-                                manual_kbps: report.manual_kbps
-                                    .filter(|kbps| (MIN_AUTO_BITRATE_KBPS..=MAX_BITRATE_KBPS).contains(kbps)),
-                            });
+            let mut alive = guest.last_ping.elapsed() <= silence;
+            if alive {
+                for _ in 0..8 {
+                    match guest.wire.poll::<Request>() {
+                        Ok(Some(Request::Ping)) => {
+                            guest.last_ping = Instant::now();
+                            if guest.wire.send(&Reply::Pong).is_err() {
+                                alive = false;
+                                break;
+                            }
                         }
-                        guest.last_ping = Instant::now();
-                        true
-                    }
-                    Ok(Some(Request::Bitrate { kbps })) if guest.sent_ready && guest.bandwidth.is_some() => {
-                        let valid_rate = (MIN_AUTO_BITRATE_KBPS..=guest.bitrate_kbps).contains(&kbps);
-                        if valid_rate {
-                            guest.bitrate_kbps = kbps;
+                        Ok(Some(Request::Measured { fec, bandwidth })) => {
+                            guest.fec = Some(fec);
+                            if !guest.sent_ready {
+                                guest.bandwidth = bandwidth.map(|report| StreamBandwidth {
+                                    path_kbps: report.path_kbps
+                                        .filter(|&kbps| kbps > 0)
+                                        .map(|kbps| kbps.min(PROBE_MBPS * 1_000)),
+                                    manual_kbps: report.manual_kbps
+                                        .filter(|kbps| (MIN_AUTO_BITRATE_KBPS..=MAX_BITRATE_KBPS).contains(kbps)),
+                                });
+                            }
+                            guest.last_ping = Instant::now();
                         }
-                        if valid_rate && guest.bitrate_restart
-                            && guest.network != PeerNetwork::ThisPc
-                            && guest.bandwidth.is_some_and(|report| report.manual_kbps.is_none())
-                            && guest.backoff.is_none()
+                        Ok(Some(Request::Bitrate { kbps })) if guest.sent_ready && guest.bandwidth.is_some() => {
+                            let valid_rate = (MIN_AUTO_BITRATE_KBPS..=guest.bitrate_kbps).contains(&kbps);
+                            if valid_rate {
+                                guest.bitrate_kbps = kbps;
+                            }
+                            if valid_rate && guest.bitrate_restart
+                                && guest.network != PeerNetwork::ThisPc
+                                && guest.bandwidth.is_some_and(|report| report.manual_kbps.is_none())
+                                && guest.backoff.is_none()
+                            {
+                                let baseline = tunnel.upload(guest.port).and_then(|sample| sample.idle_rtt.or(sample.rtt));
+                                guest.backoff = Some(Backoff::new(Instant::now(), baseline));
+                            }
+                            guest.last_ping = Instant::now();
+                        }
+                        Ok(Some(Request::RestartReady { closed_cleanly }))
+                            if matches!(guest.restart, Some(StreamRestart::Closing { .. })) =>
                         {
-                            let baseline = tunnel.upload(guest.port).and_then(|sample| sample.idle_rtt.or(sample.rtt));
-                            guest.backoff = Some(Backoff::new(Instant::now(), baseline));
+                            if let Some(StreamRestart::Closing { bitrate, disconnected: before, .. }) = guest.restart {
+                                let drain = if closed_cleanly || disconnected > before {
+                                    MEDIA_DISCONNECT_GRACE
+                                } else {
+                                    // Sunshine's configured timeout for a lost stream.
+                                    Duration::from_millis(5_200)
+                                };
+                                guest.restart = Some(StreamRestart::Waiting {
+                                    bitrate,
+                                    after: Instant::now() + drain,
+                                    disconnected,
+                                });
+                            }
+                            guest.last_ping = Instant::now();
                         }
-                        guest.last_ping = Instant::now();
-                        true
-                    }
-                    Ok(Some(Request::RestartReady { closed_cleanly }))
-                        if matches!(guest.restart, Some(StreamRestart::Closing { .. })) =>
-                    {
-                        if let Some(StreamRestart::Closing { bitrate, disconnected: before, .. }) = guest.restart {
-                            let drain = if closed_cleanly || disconnected > before {
-                                MEDIA_DISCONNECT_GRACE
-                            } else {
-                                // Sunshine's configured timeout for a lost stream.
-                                Duration::from_millis(5_200)
-                            };
-                            guest.restart = Some(StreamRestart::Waiting {
-                                bitrate,
-                                after: Instant::now() + drain,
-                                disconnected,
-                            });
+                        Ok(None) => break,
+                        _ => {
+                            alive = false;
+                            break;
                         }
-                        guest.last_ping = Instant::now();
-                        true
                     }
-                    Ok(None) => true,
-                    _ => false,
-                };
+                }
+            }
             if let Some((_, reason)) = expired {
                 close(&mut guest.wire, reason);
                 guests.remove(index);
@@ -807,12 +992,16 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
             if guests.iter().any(|guest| guest.id == *id) {
                 return true;
             }
-            if let Err(error) = stream.pairing.remove(name) {
-                worker.fact("Геймпады", format!("Guest unpair failed: {error:#}"));
+            if let Some(stream) = &stream {
+                let _ = pairing_worker.tx.send(PairingTask::Remove {
+                    pairing: stream.pairing.clone(),
+                    name: name.clone(),
+                });
             }
             false
         });
-        if guests.iter().all(|guest| !guest.sent_ready) {
+        if guests.iter().all(|guest| !guest.sent_ready && !guest.pairing_in_flight) {
+            launch_released = false;
             tunnel.resume_probes();
             capacity_by_network.clear();
         }
@@ -857,20 +1046,36 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
             next_drops = Instant::now() + Duration::from_secs(2);
             report_drops(worker, &mut drops_shown);
         }
-        if guests.iter().all(|g| g.state != PlayerState::Playing) {
-            stream.check_running()?;
+        if guests.iter().all(|g| g.state != PlayerState::Playing)
+            && let Some(stream) = &mut stream
+            && let Err(error) = stream.check_running()
+        {
+            lobby_error = Some(error);
+            break "Сессия завершена.";
         }
         thread::sleep(Duration::from_millis(4));
         continue 'lobby;
     };
     // Closing Sunshine removes the virtual controllers before telling the guests.
+    drop(pairing_worker);
     drop(stream);
+    if refresh_hz.is_some() {
+        restore_display_refresh(mode.width, mode.height, current_hz);
+    }
     drop(audio);
+    let close_reason = if lobby_error.is_some() {
+        "Трансляция на ПК хоста прервалась."
+    } else {
+        "Хост завершил сессию."
+    };
     for guest in &mut guests {
-        close(&mut guest.wire, "Хост завершил сессию.");
+        close(&mut guest.wire, close_reason);
     }
     drop(guests);
     drop(tunnel);
+    if let Some(error) = lobby_error {
+        return Err(error);
+    }
     Ok(reason.into())
 }
 
@@ -948,7 +1153,6 @@ fn guest(
     nickname: String,
 ) -> Result<String> {
     let automatic = preferences.bitrate.is_none();
-    let automatic_video = preferences.codec == Codec::Auto;
     if !MOONLIGHT.path(&data).is_file() {
         worker.status("Скачиваем Moonlight…");
     }
@@ -1070,18 +1274,6 @@ fn guest(
                 waiting_restart = true;
                 wire.send(&Request::RestartReady { closed_cleanly: exited.is_some_and(|status| status.success()) })?;
             } else if let Some(status) = exited {
-                if !streaming && !waiting_restart && automatic_video && preferences.codec != Codec::Auto
-                    && let Some(settings) = &launch
-                {
-                    // Moonlight's own probe checks the chosen renderer and the
-                    // stream rate. If the driver accepted the profile but
-                    // Moonlight couldn't start it, use its automatic selection.
-                    preferences.codec = Codec::Auto;
-                    worker.fact("Кодек", preferences.codec.label());
-                    stream = Some(settings.start(&engine, &data, &tunnel, preferences)?);
-                    by = Instant::now() + START_TIMEOUT + SILENCE;
-                    continue;
-                }
                 let _ = wire.send(&Request::Leave);
                 if status.success() && streaming {
                     return Ok("Поток закрыт.".into());
@@ -1115,90 +1307,93 @@ fn guest(
             wire.send(&Request::Ping)?;
             next_ping = Instant::now() + HEARTBEAT;
         }
-        match wire.poll::<Reply>().context("Связь с хостом закрыта.")? {
-            Some(Reply::Pending) => worker.status("Ждём, пока хост разрешит…"),
-            Some(Reply::Preparing) => {
-                by = Instant::now() + START_TIMEOUT + SILENCE;
-                worker.status("Хост разрешил. Запускаем…");
-            }
-            Some(Reply::Ready {
-                host,
-                certificate,
-                mode,
-                own_audio,
-                audio_opus,
-                auto_bitrate_kbps,
-                video_packet_size: packet_limit,
-                client: Some(client),
-            }) if launch.is_none() && valid_pem(&certificate) && valid_pem(&client.certificate) => {
-                let desktop = display_mode().ok();
-                let mode = preferences.mode(mode);
-                ensure!(
-                    mode.width > 0 && mode.height > 0 && mode.fps > 0,
-                    "Хост прислал неверные данные."
-                );
-                let (bitrate, capped) = preferences.auto_bitrate(mode, path_kbps, auto_bitrate_kbps);
-                let packet_size = video_packet_size(packet_limit.unwrap_or(LEGACY_PACKET_SIZE).min(tunnel.video_payload()));
-                preferences.codec = automatic_codec(loopback, mode, preferences);
-                if auto_bitrate_kbps.is_some() {
-                    wire.send(&Request::Bitrate { kbps: bitrate })?;
-                }
-                preferences.bitrate = Some(bitrate);
-                worker.fact("Режим", format!("{}×{} · {} FPS", mode.width, mode.height, mode.fps));
-                show_bitrate(worker, bitrate, capped);
-                worker.fact("Кодек", preferences.codec.label());
-                worker.fact("Размер видеопакета", format!("{packet_size}"));
-                worker.status("Открываем игру…");
-                let settings = GuestLaunch {
-                    host, certificate, client, mode, desktop, own_audio,
-                    packet_size,
-                };
-                stream = Some(settings.start(&engine, &data, &tunnel, preferences)?);
-                launch = Some(settings);
-                if own_audio {
-                    _guest_audio = Some(GuestAudio::start(
-                        SocketAddr::from((loopback, AUDIO_PORT)),
-                        tunnel.same_machine,
-                        audio_opus,
-                    )?);
-                }
-                by = Instant::now() + START_TIMEOUT + SILENCE;
-            }
-            Some(Reply::Ready { .. }) => bail!("Хост прислал неверные данные."),
-            Some(Reply::LowerBitrate { kbps }) => {
-                if automatic && streaming
-                    && preferences.bitrate.is_some_and(|bitrate| kbps < bitrate)
-                    && kbps >= MIN_AUTO_BITRATE_KBPS
-                    && let Some(current) = &stream
-                {
-                    preferences.bitrate = Some(kbps);
-                    streaming = false;
+        for _ in 0..8 {
+            match wire.poll::<Reply>().context("Связь с хостом закрыта.")? {
+                Some(Reply::Pending) => worker.status("Ждём, пока хост разрешит…"),
+                Some(Reply::Preparing) => {
                     by = Instant::now() + START_TIMEOUT + SILENCE;
-                    worker.status("Снижаем битрейт…");
-                    let grace = if close_windows(current.process.id()) { MEDIA_CLOSE_TIMEOUT } else { Duration::ZERO };
-                    restart_by = Some(Instant::now() + grace);
-                } else {
-                    bail!("Хост прислал неверные данные.");
+                    worker.status("Хост разрешил. Запускаем…");
                 }
-            }
-            Some(Reply::RestartStream) => {
-                if waiting_restart && let Some(settings) = &launch {
-                    waiting_restart = false;
-                    show_bitrate(worker, preferences.bitrate_for(settings.mode), true);
+                Some(Reply::Ready {
+                    host,
+                    certificate,
+                    mode,
+                    own_audio,
+                    audio_opus,
+                    auto_bitrate_kbps,
+                    video_packet_size: packet_limit,
+                    client: Some(client),
+                }) if launch.is_none() && valid_pem(&certificate) && valid_pem(&client.certificate) => {
+                    let desktop = display_mode().ok();
+                    let mode = preferences.mode(mode);
+                    ensure!(
+                        mode.width > 0 && mode.height > 0 && mode.fps > 0,
+                        "Хост прислал неверные данные."
+                    );
+                    let (bitrate, capped) = preferences.auto_bitrate(mode, path_kbps, auto_bitrate_kbps);
+                    let packet_size = video_packet_size(packet_limit.unwrap_or(LEGACY_PACKET_SIZE).min(tunnel.video_payload()));
+                    preferences.codec = automatic_codec(loopback, mode, preferences);
+                    if auto_bitrate_kbps.is_some() {
+                        wire.send(&Request::Bitrate { kbps: bitrate })?;
+                    }
+                    preferences.bitrate = Some(bitrate);
+                    worker.fact("Режим", format!("{}×{} · {} FPS", mode.width, mode.height, mode.fps));
+                    show_bitrate(worker, bitrate, capped);
+                    worker.fact("Кодек", preferences.codec.label());
+                    worker.fact("Размер видеопакета", format!("{packet_size}"));
+                    worker.status("Открываем игру…");
+                    let settings = GuestLaunch {
+                        host, certificate, client, mode, desktop, own_audio,
+                        packet_size,
+                    };
                     stream = Some(settings.start(&engine, &data, &tunnel, preferences)?);
+                    launch = Some(settings);
+                    if own_audio {
+                        _guest_audio = Some(GuestAudio::start(
+                            SocketAddr::from((loopback, AUDIO_PORT)),
+                            tunnel.same_machine,
+                            audio_opus,
+                        )?);
+                    }
                     by = Instant::now() + START_TIMEOUT + SILENCE;
-                } else {
-                    bail!("Хост прислал неверные данные.");
                 }
+                Some(Reply::Ready { .. }) => bail!("Хост прислал неверные данные."),
+                Some(Reply::LowerBitrate { kbps }) => {
+                    if automatic && streaming
+                        && preferences.bitrate.is_some_and(|bitrate| kbps < bitrate)
+                        && kbps >= MIN_AUTO_BITRATE_KBPS
+                        && let Some(current) = &stream
+                    {
+                        preferences.bitrate = Some(kbps);
+                        streaming = false;
+                        by = Instant::now() + START_TIMEOUT + SILENCE;
+                        worker.status("Снижаем битрейт…");
+                        let grace = if close_windows(current.process.id()) { MEDIA_CLOSE_TIMEOUT } else { Duration::ZERO };
+                        restart_by = Some(Instant::now() + grace);
+                    } else {
+                        bail!("Хост прислал неверные данные.");
+                    }
+                }
+                Some(Reply::RestartStream) => {
+                    if waiting_restart && let Some(settings) = &launch {
+                        waiting_restart = false;
+                        show_bitrate(worker, preferences.bitrate_for(settings.mode), true);
+                        stream = Some(settings.start(&engine, &data, &tunnel, preferences)?);
+                        by = Instant::now() + START_TIMEOUT + SILENCE;
+                    } else {
+                        bail!("Хост прислал неверные данные.");
+                    }
+                }
+                Some(Reply::Connected) => {
+                    streaming = true;
+                    worker.emit(Event::Streaming);
+                }
+                Some(Reply::Pong) => last_pong = Instant::now(),
+                Some(Reply::Closed { reason }) => return Ok(reason),
+                None => break,
             }
-            Some(Reply::Connected) => {
-                streaming = true;
-                worker.emit(Event::Streaming);
-            }
-            Some(Reply::Pong) => last_pong = Instant::now(),
-            Some(Reply::Closed { reason }) => return Ok(reason),
-            None => {}
         }
+        thread::sleep(Duration::from_millis(8));
     }
 }
 
@@ -1247,6 +1442,7 @@ mod tests {
                 restart: None,
                 state: PlayerState::Starting,
                 sent_ready: false,
+                pairing_in_flight: false,
                 since: now,
                 last_ping: now,
             }, peer)
@@ -1462,7 +1658,6 @@ mod tests {
         loop {
             let log = std::fs::read_to_string(data.join("logs/guest.log")).unwrap_or_default();
             if log.contains("Received first video packet")
-                && log.contains("Received first audio packet")
                 && log.contains("Decoded frame with POC 0/0")
             {
                 assert!(

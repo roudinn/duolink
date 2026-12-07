@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::Read,
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tempfile::{Builder, TempDir};
+use tempfile::Builder;
 use uuid::Uuid;
 
 use crate::{
@@ -166,14 +166,19 @@ const ENCODER: &str = "nvenc_preset = 1\n\
      nvenc_split_encode = enabled\n\
      nvenc_realtime_hags = disabled\n\
      nvenc_latency_over_power = enabled\n\
+     nvenc_spatial_aq = disabled\n\
      amd_usage = ultralowlatency\n\
      amd_quality = speed\n\
+     amd_rc = cbr\n\
+     amd_enforce_hrd = enabled\n\
      amd_preanalysis = disabled\n\
      qsv_preset = veryfast\n\
-     qsv_slow_hevc = disabled\n";
+     qsv_slow_hevc = disabled\n\
+     sw_preset = ultrafast\n";
 
-/// Forward error correction when nothing was measured.
-pub const DEFAULT_FEC: u8 = 15;
+/// Forward error correction when nothing was measured. Matches clean Internet
+/// so pre-warmed Sunshine does not cold-restart on every healthy session.
+pub const DEFAULT_FEC: u8 = 10;
 
 /// Redundancy for a measured random loss rate: enough to rebuild a frame
 /// without a keyframe round trip, and no more bandwidth than that needs.
@@ -187,11 +192,12 @@ pub fn fec_for_loss(loss: f64, local: bool) -> u8 {
     }
 }
 
-fn host_config(rel: &str, address: Ipv4Addr, fec: u8, refresh_hz: Option<u32>) -> String {
+fn host_config(rel: &str, address: Ipv4Addr, fec: u8, refresh_hz: Option<u32>, stream_audio: bool) -> String {
     let refresh = match refresh_hz {
         Some(hz) => format!("dd_refresh_rate_option = manual\ndd_manual_refresh_rate = {hz}\n"),
         None => "dd_refresh_rate_option = disabled\n".into(),
     };
+    let audio_mode = if stream_audio { "enabled" } else { "disabled" };
     // A second pass tightens the per-frame bitrate on links that already lose packets.
     let nvenc_twopass = if fec >= 40 { "quarter_res" } else { "disabled" };
     format!(
@@ -212,7 +218,7 @@ fn host_config(rel: &str, address: Ipv4Addr, fec: u8, refresh_hz: Option<u32>) -
          keyboard = disabled\n\
          mouse = disabled\n\
          native_pen_touch = disabled\n\
-         stream_audio = enabled\n\
+         stream_audio = {audio_mode}\n\
          install_steam_audio_drivers = disabled\n\
          dd_configuration_option = verify_only\n\
          dd_resolution_option = disabled\n\
@@ -293,9 +299,15 @@ pub struct HostStream {
     _directory: PrivateDir,
     pub pairing: Pairing,
     output: PathBuf,
-    offset: u64,
-    tail: String,
+    reader: Option<File>,
+    pending: Vec<u8>,
     problem: bool,
+}
+
+impl Drop for HostStream {
+    fn drop(&mut self) {
+        self.process.stop_gracefully(Duration::from_millis(400));
+    }
 }
 
 /// Shown to the host and to guests when Sunshine started without its files.
@@ -311,6 +323,7 @@ impl HostStream {
         host: Uuid,
         fec: u8,
         refresh_hz: Option<u32>,
+        stream_audio: bool,
     ) -> Result<Self> {
         let root = exe.parent().context("Не найдена папка Sunshine.")?;
         let config = root.join("config");
@@ -338,7 +351,7 @@ impl HostStream {
         )?;
         fs::write(
             directory.path().join("sunshine.conf"),
-            host_config(rel, address, fec, refresh_hz),
+            host_config(rel, address, fec, refresh_hz, stream_audio),
         )?;
         let (output, output_path) = create_log(data, "host")?;
         let process = Process::spawn(
@@ -350,13 +363,14 @@ impl HostStream {
                 .stderr(output),
         )?;
         process.boost();
+        let reader = File::open(&output_path).ok();
         Ok(Self {
             process,
             _directory: directory,
             pairing,
             output: output_path,
-            offset: 0,
-            tail: String::new(),
+            reader,
+            pending: Vec::new(),
             problem: false,
         })
     }
@@ -375,8 +389,10 @@ impl HostStream {
 
     pub fn ready(&mut self, address: Ipv4Addr) -> Result<bool> {
         self.check_running()?;
-        let socket = SocketAddr::from((address, MEDIA_PORT));
-        Ok(TcpStream::connect_timeout(&socket, Duration::from_millis(120)).is_ok())
+        let game = SocketAddr::from((address, MEDIA_PORT));
+        let admin = SocketAddr::from((address, MEDIA_PORT + 1));
+        Ok(TcpStream::connect_timeout(&game, Duration::from_millis(120)).is_ok()
+            && TcpStream::connect_timeout(&admin, Duration::from_millis(120)).is_ok())
     }
 
     pub fn check_running(&mut self) -> Result<()> {
@@ -389,23 +405,31 @@ impl HostStream {
     /// How many clients connected and disconnected since the last call.
     pub fn events(&mut self) -> Result<(usize, usize)> {
         self.check_running()?;
-        let mut file = File::open(&self.output)?;
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut block = [0; 16 * 1024];
-        let count = file.read(&mut block)?;
-        self.offset += count as u64;
-        self.tail
-            .push_str(&String::from_utf8_lossy(&block[..count]));
-        let Some(end) = self.tail.rfind('\n') else {
-            if self.tail.len() > 32 * 1024 {
-                self.tail.clear();
+        if self.reader.is_none() {
+            self.reader = Some(File::open(&self.output)?);
+        }
+        let file = self.reader.as_mut().unwrap();
+        let mut block = [0u8; 16 * 1024];
+        loop {
+            let count = file.read(&mut block)?;
+            if count == 0 {
+                break;
+            }
+            self.pending.extend_from_slice(&block[..count]);
+            if self.pending.len() > 256 * 1024 {
+                break;
+            }
+        }
+        let Some(end) = self.pending.iter().rposition(|&b| b == b'\n') else {
+            if self.pending.len() > 32 * 1024 {
+                self.pending.clear();
             }
             return Ok((0, 0));
         };
-        let lines = &self.tail[..end];
+        let lines = String::from_utf8_lossy(&self.pending[..end]);
         let connected = lines.matches("CLIENT CONNECTED").count();
         let disconnected = lines.matches("CLIENT DISCONNECTED").count();
-        self.tail.drain(..=end);
+        self.pending.drain(..=end);
         Ok((connected, disconnected))
     }
 }
@@ -516,8 +540,7 @@ pub fn lobby_bitrate_limit(capacity: Option<u32>, reserved: u32, audio_kbps: u32
     }
     let share = if reserved == 0 && capacity.is_some() { remaining } else { (remaining / 2).max(minimum) };
     let bitrate = (u64::from(share.saturating_sub(audio_kbps + 650)) * 100 / 110) as u32;
-    let ceiling = if reserved == 0 { capacity.map_or(UNMEASURED_BITRATE_KBPS, path_bitrate_kbps) }
-        else { UNMEASURED_BITRATE_KBPS };
+    let ceiling = capacity.map_or(UNMEASURED_BITRATE_KBPS, path_bitrate_kbps);
     bitrate.min(ceiling)
 }
 
@@ -638,8 +661,14 @@ pub fn reference_bitrate(mode: Mode, yuv444: bool) -> u32 {
 
 pub struct GuestStream {
     pub process: Process,
-    _directory: TempDir,
+    _directory: PrivateDir,
     _branding: crate::platform::Branding,
+}
+
+impl Drop for GuestStream {
+    fn drop(&mut self) {
+        self.process.stop_gracefully(Duration::from_millis(400));
+    }
 }
 
 impl GuestStream {
@@ -660,7 +689,8 @@ impl GuestStream {
     ) -> Result<Self> {
         let sessions = data.join("clients");
         fs::create_dir_all(&sessions)?;
-        let directory = Builder::new().prefix("duolink-").tempdir_in(sessions)?;
+        sweep(&sessions);
+        let directory = PrivateDir::new(&sessions)?;
         fs::write(directory.path().join("portable.dat"), b"")?;
         let settings = directory.path().join("Moonlight Game Streaming Project");
         fs::create_dir(&settings)?;
@@ -896,7 +926,7 @@ mod tests {
         assert_eq!(fec_for_loss(0.02, false), 25);
         assert_eq!(fec_for_loss(0.05, false), 40);
         assert_eq!(fec_for_loss(0.2, false), 50);
-        let config = host_config("x", Ipv4Addr::LOCALHOST, 90, None);
+        let config = host_config("x", Ipv4Addr::LOCALHOST, 90, None, true);
         assert!(config.contains("fec_percentage = 60"));
         assert!(config.contains("nvenc_twopass = quarter_res"));
         assert!(config.contains("gamepad_driver = vigembus"));
@@ -914,10 +944,13 @@ mod tests {
         let smooth = guest_args(false, mode, false, Preferences { smooth: true, ..Preferences::default() }, PACKET_SIZE);
         assert!(smooth.iter().any(|arg| arg == "--vsync"));
         assert!(smooth.iter().any(|arg| arg == "--frame-pacing"));
-        let config = host_config("x", Ipv4Addr::LOCALHOST, DEFAULT_FEC, None);
+        let config = host_config("x", Ipv4Addr::LOCALHOST, DEFAULT_FEC, None, false);
         assert!(config.contains("nvenc_twopass = disabled"));
         assert!(config.contains("nvenc_split_encode = enabled"));
         assert!(config.contains("amd_usage = ultralowlatency"));
+        assert!(config.contains("amd_rc = cbr"));
+        assert!(config.contains("amd_enforce_hrd = enabled"));
+        assert!(config.contains("stream_audio = disabled"));
         assert!(config.contains("packetsize = 1136"));
         assert!(config.contains("capture = ddx"));
         assert!(config.contains("gamepad_driver = vigembus"));
@@ -942,9 +975,9 @@ mod tests {
 
     #[test]
     fn monitor_refresh_is_independent_of_stream_fps() {
-        let config = host_config("x", Ipv4Addr::LOCALHOST, DEFAULT_FEC, Some(165));
+        let config = host_config("x", Ipv4Addr::LOCALHOST, DEFAULT_FEC, Some(165), true);
         assert!(config.contains("dd_refresh_rate_option = manual\ndd_manual_refresh_rate = 165\n"));
-        let config = host_config("x", Ipv4Addr::LOCALHOST, DEFAULT_FEC, None);
+        let config = host_config("x", Ipv4Addr::LOCALHOST, DEFAULT_FEC, None, true);
         assert!(config.contains("dd_refresh_rate_option = disabled\n"));
 
         let stream = Mode { width: 1920, height: 1080, fps: 60 };

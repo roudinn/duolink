@@ -1,11 +1,14 @@
 use std::{
     ffi::OsStr,
     io,
+    marker::PhantomData,
     mem::{size_of, zeroed},
 
     os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -13,7 +16,10 @@ use windows_sys::{
     Win32::{
         Devices::DeviceAndDriverInstallation::CM_Get_Device_Interface_List_SizeW,
         Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LocalFree},
-        Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
+        Graphics::Gdi::{
+            ChangeDisplaySettingsW, DEVMODEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+            ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+        },
         System::{
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -33,7 +39,7 @@ use windows_sys::{
         },
         UI::{
             Shell::ShellExecuteW,
-            WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS, SW_SHOWNORMAL},
+            WindowsAndMessaging::{GetSystemMetrics, SW_SHOWNORMAL},
         },
     },
     core::GUID,
@@ -151,8 +157,17 @@ pub fn display_mode() -> Result<Mode> {
     })
 }
 
-/// The highest matching refresh rate at the primary display's current resolution.
+/// The highest matching progressive refresh rate at the primary display's
+/// current resolution and color depth.
 pub fn display_max_refresh(current: Mode, accepts: impl Fn(u32) -> bool) -> Option<u32> {
+    const DM_INTERLACED: u32 = 0x0000_0002;
+    let mut current_dev: DEVMODEW = unsafe { zeroed() };
+    current_dev.dmSize = size_of::<DEVMODEW>() as u16;
+    let current_bpp = (unsafe {
+        EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut current_dev)
+    } != 0 && current_dev.dmBitsPerPel > 0)
+        .then_some(current_dev.dmBitsPerPel);
+
     let mut best = accepts(current.fps).then_some(current.fps);
     let mut index = 0;
     loop {
@@ -161,7 +176,11 @@ pub fn display_max_refresh(current: Mode, accepts: impl Fn(u32) -> bool) -> Opti
         if unsafe { EnumDisplaySettingsW(std::ptr::null(), index, &mut mode) } == 0 {
             break;
         }
-        if mode.dmPelsWidth & !1 == current.width
+        let progressive = unsafe { (mode.Anonymous2.dmDisplayFlags & DM_INTERLACED) == 0 };
+        let bpp_ok = current_bpp.is_none_or(|bpp| mode.dmBitsPerPel == bpp);
+        if progressive
+            && bpp_ok
+            && mode.dmPelsWidth & !1 == current.width
             && mode.dmPelsHeight & !1 == current.height
             && mode.dmDisplayFrequency > 1
             && accepts(mode.dmDisplayFrequency)
@@ -173,13 +192,35 @@ pub fn display_max_refresh(current: Mode, accepts: impl Fn(u32) -> bool) -> Opti
     best
 }
 
+/// Restores the primary display refresh rate if Sunshine exited abruptly before
+/// reverting `dd_manual_refresh_rate`.
+// platform: windows
+pub fn restore_display_refresh(width: u32, height: u32, target_hz: u32) {
+    let Ok(now) = display_mode() else { return };
+    if now.width == width && now.height == height && now.fps == target_hz {
+        return;
+    }
+    let mut mode: DEVMODEW = unsafe { zeroed() };
+    mode.dmSize = size_of::<DEVMODEW>() as u16;
+    if unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) } == 0 {
+        return;
+    }
+    mode.dmPelsWidth = width;
+    mode.dmPelsHeight = height;
+    mode.dmDisplayFrequency = target_hz;
+    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    unsafe {
+        let _ = ChangeDisplaySettingsW(&mut mode, 0);
+    }
+}
+
 /// Moonlight's exclusive mode looks for a refresh rate divisible by the stream
-/// FPS. On a single display we know which desktop mode it starts on.
+/// FPS on the primary display. Avoid dropping the desktop refresh rate even on
+/// multi-monitor setups (where borderless still gets Independent Flip).
 pub fn display_refresh_would_drop(desktop: Mode, stream_fps: u32) -> bool {
     stream_fps > 0
         && desktop.fps > stream_fps
         && !desktop.fps.is_multiple_of(stream_fps)
-        && unsafe { GetSystemMetrics(SM_CMONITORS) == 1 }
         && display_max_refresh(desktop, |hz| hz.is_multiple_of(stream_fps))
             .is_some_and(|matching| matching < desktop.fps)
 }
@@ -249,24 +290,30 @@ impl ProcessLock {
     }
 }
 
-/// Raises a process's priority class and opts it out of EcoQoS, which on
-/// Windows 11 parks background processes on efficiency cores and coalesces
-/// their timers.
+/// Raises a process's priority class and opts it out of EcoQoS.
+/// Apply `EXECUTION_SPEED` and `IGNORE_TIMER_RESOLUTION` separately because
+/// `IGNORE_TIMER_RESOLUTION` was added in Windows 11; combining them causes
+/// Windows 10 to reject the whole call with ERROR_INVALID_PARAMETER.
+// platform: windows
 fn prioritize(handle: HANDLE, class: PROCESS_CREATION_FLAGS) {
-    let state = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        StateMask: 0,
-    };
     unsafe {
         SetPriorityClass(handle, class);
-        SetProcessInformation(
-            handle,
-            ProcessPowerThrottling,
-            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
-            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        );
+        for flag in [
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ] {
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: flag,
+                StateMask: 0,
+            };
+            SetProcessInformation(
+                handle,
+                ProcessPowerThrottling,
+                (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
     }
 }
 
@@ -375,6 +422,24 @@ impl Process {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+
+    /// Requests a graceful window close first so Moonlight/Sunshine can cleanly
+    /// disconnect or revert display settings, falling back to `kill()` after `grace`.
+    pub fn stop_gracefully(&mut self, grace: Duration) {
+        if self.child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        if close_windows(self.child.id()) {
+            let deadline = Instant::now() + grace;
+            while Instant::now() < deadline {
+                if self.child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        self.stop();
+    }
 }
 
 impl Drop for Process {
@@ -435,12 +500,13 @@ pub fn close_windows(pid: u32) -> bool {
 
 /// Keeps the display and system awake while the calling thread holds it.
 /// Desktop Duplication stops delivering frames once the host display sleeps.
-pub struct KeepAwake;
+/// `!Send`/`!Sync` because `SetThreadExecutionState` is thread-affine.
+pub struct KeepAwake(PhantomData<*const ()>);
 
 impl KeepAwake {
     pub fn hold() -> Self {
         unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
-        Self
+        Self(PhantomData)
     }
 }
 
@@ -523,7 +589,7 @@ impl WifiQuiet {
                 }
                 let off: u32 = 0;
                 let on: u32 = 1;
-                WlanSetInterface(
+                let r1 = WlanSetInterface(
                     handle,
                     &info.InterfaceGuid,
                     wlan_intf_opcode_background_scan_enabled,
@@ -531,7 +597,7 @@ impl WifiQuiet {
                     (&off as *const u32).cast(),
                     std::ptr::null(),
                 );
-                WlanSetInterface(
+                let r2 = WlanSetInterface(
                     handle,
                     &info.InterfaceGuid,
                     wlan_intf_opcode_media_streaming_mode,
@@ -539,7 +605,9 @@ impl WifiQuiet {
                     (&on as *const u32).cast(),
                     std::ptr::null(),
                 );
-                adapters += 1;
+                if r1 == 0 || r2 == 0 {
+                    adapters += 1;
+                }
             }
             WlanFreeMemory(list.cast());
         }
@@ -562,30 +630,44 @@ impl Drop for WifiQuiet {
 /// Shows the stream window as DuoLink: our title and icon on Moonlight's
 /// windows (title bar, taskbar, Alt+Tab). Moonlight itself is unchanged.
 pub struct Branding {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    task: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Branding {
     pub fn start(pid: u32) -> Self {
-        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        std::thread::spawn(move || {
-            let started = std::time::Instant::now();
-            while !flag.load(Ordering::Relaxed) {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = stop.clone();
+        let task = std::thread::spawn(move || {
+            let started = Instant::now();
+            loop {
+                {
+                    let guard = signal.0.lock().unwrap();
+                    if *guard {
+                        return;
+                    }
+                }
                 brand_windows(pid);
                 // Windows appear while the stream opens; later only fullscreen toggles.
-                let pause = if started.elapsed().as_secs() < 30 { 100 } else { 1000 };
-                std::thread::sleep(std::time::Duration::from_millis(pause));
+                let pause = Duration::from_millis(if started.elapsed().as_secs() < 30 { 100 } else { 1000 });
+                let guard = signal.0.lock().unwrap();
+                let (guard, _) = signal.1.wait_timeout_while(guard, pause, |stopped| !*stopped).unwrap();
+                if *guard {
+                    return;
+                }
             }
         });
-        Self { stop }
+        Self { stop, task: Some(task) }
     }
 }
 
 impl Drop for Branding {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        *self.stop.0.lock().unwrap() = true;
+        self.stop.1.notify_all();
+        if let Some(task) = self.task.take() {
+            let _ = task.join();
+        }
     }
 }
 
@@ -594,9 +676,9 @@ fn brand_windows(pid: u32) {
         Foundation::{HWND, LPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
-            EnumWindows, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL,
-            IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON, SendMessageW,
-            SetWindowTextW, WM_SETICON,
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL,
+            IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON,
+            SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETICON, WM_SETTEXT,
         },
     };
     struct Icons {
@@ -626,12 +708,37 @@ fn brand_windows(pid: u32) {
             let length = GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32).max(0) as usize;
             if String::from_utf16_lossy(&buffer[..length]) != TITLE {
                 let title: Vec<u16> = TITLE.encode_utf16().chain(Some(0)).collect();
-                SetWindowTextW(window, title.as_ptr());
+                let mut ignored = 0usize;
+                let _ = SendMessageTimeoutW(
+                    window,
+                    WM_SETTEXT,
+                    0,
+                    title.as_ptr() as isize,
+                    SMTO_ABORTIFHUNG,
+                    100,
+                    &mut ignored,
+                );
                 if icons.big != 0 {
-                    SendMessageW(window, WM_SETICON, ICON_BIG as usize, icons.big);
+                    let _ = SendMessageTimeoutW(
+                        window,
+                        WM_SETICON,
+                        ICON_BIG as usize,
+                        icons.big,
+                        SMTO_ABORTIFHUNG,
+                        100,
+                        &mut ignored,
+                    );
                 }
                 if icons.small != 0 {
-                    SendMessageW(window, WM_SETICON, ICON_SMALL as usize, icons.small);
+                    let _ = SendMessageTimeoutW(
+                        window,
+                        WM_SETICON,
+                        ICON_SMALL as usize,
+                        icons.small,
+                        SMTO_ABORTIFHUNG,
+                        100,
+                        &mut ignored,
+                    );
                 }
             }
             1
