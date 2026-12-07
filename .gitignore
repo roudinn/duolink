@@ -5,3 +5,5 @@ target/
 *.pfx
 *.p12
 me.json
+
+.qa/
