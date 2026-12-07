@@ -1,0 +1,817 @@
+//! Unified P2P QUIC mesh for direct chats, gossip sync, file transfers,
+//! voice datagrams, 1080p60 screen-share frames, and 1-hop Peer-Relay.
+
+use std::{
+    collections::{HashMap, HashSet},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
+    time::Duration,
+};
+
+use anyhow::Result;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use bytes::Bytes;
+use quinn::{
+    ClientConfig, Connection, Endpoint, EndpointConfig, ServerConfig, TransportConfig, VarInt,
+    crypto::rustls::{QuicClientConfig, QuicServerConfig},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use x25519_dalek::{PublicKey, StaticSecret};
+
+use crate::protocol::{Identity, Pin};
+
+const MAX_CONTROL_FRAME: usize = 24 * 1024 * 1024;
+const MAX_VIDEO_FRAME: usize = 4 * 1024 * 1024;
+const MAX_VIDEO_IN_FLIGHT: usize = 2;
+
+const TAG_VOICE: u8 = 0x01;
+const TAG_SCREEN_AUDIO: u8 = 0x02;
+const TAG_VIDEO_STREAM: u8 = 0x10;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncMessage {
+    pub id: String,
+    pub sender: String,
+    pub sender_name: String,
+    pub ts: u64,
+    pub kind: String,
+    pub body: String,
+    #[serde(default)]
+    pub meta: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum MeshPacket {
+    Chat {
+        id: String,
+        chat_id: String,
+        body: String,
+        ts: u64,
+    },
+    Typing {
+        chat_id: String,
+    },
+    SyncReq {
+        chat_id: String,
+        after_ts: u64,
+    },
+    SyncBatch {
+        chat_id: String,
+        messages: Vec<SyncMessage>,
+    },
+    File {
+        id: String,
+        chat_id: String,
+        name: String,
+        mime: String,
+        ts: u64,
+        data_b64: String,
+    },
+    CallJoin {
+        call_id: String,
+        chat_id: String,
+    },
+    CallLeave {
+        call_id: String,
+    },
+    CallState {
+        call_id: String,
+        muted: bool,
+        deafened: bool,
+        sharing: bool,
+    },
+    ScreenStart {
+        call_id: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    ScreenStop {
+        call_id: String,
+    },
+    ScreenKeyframeReq {
+        call_id: String,
+    },
+    /// 1-hop E2E encrypted relay for two peers in a group with dual strict NAT.
+    Relay {
+        to: String,
+        from: String,
+        payload: String,
+    },
+}
+
+pub enum MeshEvent {
+    PeerConnected([u8; 32]),
+    PeerDisconnected([u8; 32]),
+    Packet { from: [u8; 32], packet: MeshPacket },
+}
+
+pub type VoiceSink = Arc<dyn Fn([u8; 32], bool, u32, u32, &[u8]) + Send + Sync>;
+pub type VideoSink = Arc<dyn Fn([u8; 32], u32, u32, bool, u64, Bytes) + Send + Sync>;
+
+struct PeerEntry {
+    conn: Connection,
+    video_in_flight: Arc<AtomicUsize>,
+}
+
+struct Shared {
+    my_secret: [u8; 32],
+    my_public: [u8; 32],
+    cert_fp: [u8; 32],
+    peers: Mutex<HashMap<[u8; 32], PeerEntry>>,
+    candidates: Mutex<Vec<String>>,
+    voice_sink: Mutex<Option<VoiceSink>>,
+    video_sink: Mutex<Option<VideoSink>>,
+    events_tx: Sender<MeshEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Shared {
+    fn emit(&self, event: MeshEvent) {
+        if self.events_tx.send(event).is_ok() {
+            (self.wake)();
+        }
+    }
+
+    fn auth_proof(&self, peer_pub: &[u8; 32], target_cert_fp: &[u8; 32]) -> Option<[u8; 32]> {
+        let secret = StaticSecret::from(self.my_secret);
+        let shared = secret.diffie_hellman(&PublicKey::from(*peer_pub));
+        if !shared.was_contributory() {
+            return None;
+        }
+        let mut h = Sha256::new();
+        h.update(b"duolink/mesh-auth/v1");
+        h.update(shared.as_bytes());
+        h.update(target_cert_fp);
+        Some(h.finalize().into())
+    }
+}
+
+pub struct PeerMesh {
+    events: Mutex<Receiver<MeshEvent>>,
+    shared: Arc<Shared>,
+    runtime: Option<tokio::runtime::Runtime>,
+    endpoint: Endpoint,
+}
+
+impl PeerMesh {
+    pub fn start(
+        my_secret: [u8; 32],
+        my_public: [u8; 32],
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
+        let identity = Identity::generate("DuoLink Mesh")?;
+        let cert_fp = identity.fingerprint();
+        let socket = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        socket.set_nonblocking(true)?;
+        let local_port = socket.local_addr()?.port();
+        let initial_candidates = vec![format!("127.0.0.1:{local_port}")];
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("duolink-mesh")
+            .enable_all()
+            .build()?;
+
+        let server_cfg = build_server_config(&identity)?;
+        let endpoint = {
+            let _guard = runtime.enter();
+            Endpoint::new(
+                EndpointConfig::default(),
+                Some(server_cfg),
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )?
+        };
+
+        let (events_tx, events) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            my_secret,
+            my_public,
+            cert_fp,
+            peers: Mutex::new(HashMap::new()),
+            candidates: Mutex::new(initial_candidates),
+            voice_sink: Mutex::new(None),
+            video_sink: Mutex::new(None),
+            events_tx,
+            wake,
+        });
+
+        // Discover LAN + STUN candidates on a separate probe socket (never mutate Quinn's
+        // non-blocking socket mode on Windows, where FIONBIO is per kernel socket object).
+        let disc_shared = shared.clone();
+        thread::Builder::new()
+            .name("duolink-mesh-stun".into())
+            .spawn(move || {
+                if let Ok(probe_sock) = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+                    let list = crate::tunnel::discover_mesh_candidates(&probe_sock);
+                    let mut strings: Vec<String> = list
+                        .into_iter()
+                        .map(|a| SocketAddrV4::new(*a.ip(), local_port).to_string())
+                        .collect();
+                    strings.dedup();
+                    if !strings.is_empty() {
+                        *disc_shared.candidates.lock().unwrap_or_else(|e| e.into_inner()) = strings;
+                    }
+                }
+            })
+            .ok();
+
+        let accept_ep = endpoint.clone();
+        let accept_shared = shared.clone();
+        runtime.spawn(async move {
+            while let Some(incoming) = accept_ep.accept().await {
+                let s = accept_shared.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        handle_server_connection(s, conn).await;
+                    }
+                });
+            }
+        });
+
+        Ok(Self {
+            events: Mutex::new(events),
+            shared,
+            runtime: Some(runtime),
+            endpoint,
+        })
+    }
+
+    pub fn drain_events(&self) -> Vec<MeshEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_iter()
+            .collect()
+    }
+
+    pub fn local_candidates(&self) -> (Vec<String>, String) {
+        let addrs = self
+            .shared
+            .candidates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (addrs, URL_SAFE_NO_PAD.encode(self.shared.cert_fp))
+    }
+
+    pub fn set_voice_sink(&self, sink: Option<VoiceSink>) {
+        *self
+            .shared
+            .voice_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    pub fn set_video_sink(&self, sink: Option<VideoSink>) {
+        *self
+            .shared
+            .video_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    pub fn is_online(&self, peer: &[u8; 32]) -> bool {
+        self.shared
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer)
+            .is_some_and(|entry| entry.conn.close_reason().is_none())
+    }
+
+    pub fn online_peers(&self) -> HashSet<[u8; 32]> {
+        self.shared
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, entry)| entry.conn.close_reason().is_none())
+            .map(|(k, _)| *k)
+            .collect()
+    }
+
+    pub fn peer_rtt_ms(&self, peer: &[u8; 32]) -> Option<f64> {
+        self.shared
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer)
+            .filter(|e| e.conn.close_reason().is_none())
+            .map(|e| e.conn.rtt().as_secs_f64() * 1000.0)
+    }
+
+    /// Initiates NAT hole punching + QUIC connection to a friend.
+    pub fn connect(&self, peer: [u8; 32], addrs: Vec<String>, cert_fp_b64: String) {
+        if peer == self.shared.my_public || self.is_online(&peer) {
+            return;
+        }
+        let Ok(fp_vec) = URL_SAFE_NO_PAD.decode(cert_fp_b64.trim()) else {
+            return;
+        };
+        let Ok(peer_fp) = <[u8; 32]>::try_from(fp_vec.as_slice()) else {
+            return;
+        };
+        let parsed: Vec<SocketAddr> = addrs
+            .iter()
+            .filter_map(|s| s.parse::<SocketAddrV4>().ok().map(SocketAddr::V4))
+            .take(8)
+            .collect();
+        if parsed.is_empty() {
+            return;
+        }
+        let Some(rt) = &self.runtime else { return };
+        let ep = self.endpoint.clone();
+        let shared = self.shared.clone();
+        rt.spawn(async move {
+            let Ok(client_cfg) = build_client_config(peer_fp) else {
+                return;
+            };
+            for addr in parsed {
+                if shared
+                    .peers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&peer)
+                    .is_some_and(|e| e.conn.close_reason().is_none())
+                {
+                    return;
+                }
+                let Ok(connecting) = ep.connect_with(client_cfg.clone(), addr, "duolink") else {
+                    continue;
+                };
+                if let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(3), connecting).await
+                {
+                    if handle_client_connection(shared.clone(), conn, peer, peer_fp).await {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Sends a control/chat/file/call packet over an active P2P QUIC link.
+    /// Returns `true` if the peer is online and queued for delivery.
+    pub fn send_packet(&self, peer: [u8; 32], packet: MeshPacket) -> bool {
+        let conn = {
+            let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+            peers
+                .get(&peer)
+                .filter(|e| e.conn.close_reason().is_none())
+                .map(|e| e.conn.clone())
+        };
+        let Some(conn) = conn else { return false };
+        let Some(rt) = &self.runtime else { return false };
+        let Ok(payload) = serde_json::to_vec(&packet) else {
+            return false;
+        };
+        if payload.len() > MAX_CONTROL_FRAME {
+            return false;
+        }
+        rt.spawn(async move {
+            if let Ok((mut send, _)) = conn.open_bi().await {
+                let len = (payload.len() as u32).to_be_bytes();
+                let _ = send.write_all(&len).await;
+                let _ = send.write_all(&payload).await;
+                let _ = send.finish();
+            }
+        });
+        true
+    }
+
+    /// Sends a 20 ms Opus voice packet as an unreliable QUIC datagram to all call peers.
+    pub fn send_voice(&self, peers: &[[u8; 32]], call_hash: u32, seq: u32, opus: &[u8]) {
+        self.send_audio_datagram(TAG_VOICE, peers, call_hash, seq, opus);
+    }
+
+    /// Sends a screen-share app audio Opus packet as an unreliable QUIC datagram.
+    #[allow(dead_code)]
+    pub fn send_screen_audio(&self, peers: &[[u8; 32]], call_hash: u32, seq: u32, opus: &[u8]) {
+        self.send_audio_datagram(TAG_SCREEN_AUDIO, peers, call_hash, seq, opus);
+    }
+
+    fn send_audio_datagram(
+        &self,
+        tag: u8,
+        peers: &[[u8; 32]],
+        call_hash: u32,
+        seq: u32,
+        opus: &[u8],
+    ) {
+        if peers.is_empty() || opus.len() > 1150 {
+            return;
+        }
+        let mut buf = Vec::with_capacity(9 + opus.len());
+        buf.push(tag);
+        buf.extend_from_slice(&call_hash.to_be_bytes());
+        buf.extend_from_slice(&seq.to_be_bytes());
+        buf.extend_from_slice(opus);
+        let bytes = Bytes::from(buf);
+
+        let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+        for peer in peers {
+            if let Some(entry) = guard.get(peer)
+                && entry.conn.close_reason().is_none()
+            {
+                let _ = entry.conn.send_datagram(bytes.clone());
+            }
+        }
+    }
+
+    /// Sends an encoded H.264 Annex-B video frame to viewers over QUIC uni-streams,
+    /// dropping non-keyframes if a viewer has >= 2 frames already in flight.
+    pub fn send_video_frame(
+        &self,
+        peers: &[[u8; 32]],
+        call_hash: u32,
+        frame_id: u32,
+        keyframe: bool,
+        ts_ms: u64,
+        data: Bytes,
+    ) {
+        if peers.is_empty() || data.is_empty() || data.len() > MAX_VIDEO_FRAME {
+            return;
+        }
+        let Some(rt) = &self.runtime else { return };
+        let targets: Vec<(Connection, Arc<AtomicUsize>)> = {
+            let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+            peers
+                .iter()
+                .filter_map(|p| {
+                    let e = guard.get(p)?;
+                    (e.conn.close_reason().is_none())
+                        .then(|| (e.conn.clone(), e.video_in_flight.clone()))
+                })
+                .collect()
+        };
+        for (conn, in_flight) in targets {
+            let current = in_flight.load(Ordering::Relaxed);
+            if current >= MAX_VIDEO_IN_FLIGHT && !keyframe {
+                continue;
+            }
+            in_flight.fetch_add(1, Ordering::Relaxed);
+            let payload = data.clone();
+            rt.spawn(async move {
+                let mut header = [0u8; 22];
+                header[0] = TAG_VIDEO_STREAM;
+                header[1..5].copy_from_slice(&call_hash.to_be_bytes());
+                header[5..9].copy_from_slice(&frame_id.to_be_bytes());
+                header[9] = if keyframe { 1 } else { 0 };
+                header[10..18].copy_from_slice(&ts_ms.to_be_bytes());
+                header[18..22].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+                if let Ok(mut stream) = conn.open_uni().await {
+                    let _ = stream.write_all(&header).await;
+                    let _ = stream.write_all(&payload).await;
+                    let _ = stream.finish();
+                }
+                in_flight.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+    }
+}
+
+impl Drop for PeerMesh {
+    fn drop(&mut self) {
+        self.endpoint.close(VarInt::from_u32(0), b"shutdown");
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_timeout(Duration::from_millis(200));
+        }
+    }
+}
+
+fn build_transport() -> TransportConfig {
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+    transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    transport.initial_rtt(Duration::from_millis(60));
+    transport.datagram_receive_buffer_size(Some(512 * 1024));
+    transport.datagram_send_buffer_size(128 * 1024);
+    transport
+}
+
+fn build_server_config(identity: &Identity) -> Result<ServerConfig> {
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![identity.cert_der.clone()],
+        identity.key_der().clone_key().into(),
+    )?;
+    tls.alpn_protocols = vec![b"duolink-mesh-1".to_vec()];
+    let mut cfg = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    cfg.transport_config(Arc::new(build_transport()));
+    Ok(cfg)
+}
+
+fn build_client_config(peer_fp: [u8; 32]) -> Result<ClientConfig> {
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(Pin(peer_fp)))
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"duolink-mesh-1".to_vec()];
+    let mut cfg = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
+    cfg.transport_config(Arc::new(build_transport()));
+    Ok(cfg)
+}
+
+async fn handle_server_connection(shared: Arc<Shared>, conn: Connection) {
+    let Ok((mut send, mut recv)) =
+        tokio::time::timeout(Duration::from_secs(4), conn.accept_bi())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .ok_or(())
+    else {
+        return;
+    };
+    let mut hello = [0u8; 64];
+    if recv.read_exact(&mut hello).await.is_err() {
+        return;
+    }
+    let peer_pub: [u8; 32] = hello[..32].try_into().unwrap();
+    let proof: [u8; 32] = hello[32..64].try_into().unwrap();
+    let Some(expected) = shared.auth_proof(&peer_pub, &shared.cert_fp) else {
+        return;
+    };
+    if !bool::from(expected.ct_eq(&proof)) {
+        conn.close(VarInt::from_u32(1), b"auth");
+        return;
+    }
+    let _ = send.write_all(&shared.my_public).await;
+    let _ = send.finish();
+    register_and_pump(shared, peer_pub, conn).await;
+}
+
+async fn handle_client_connection(
+    shared: Arc<Shared>,
+    conn: Connection,
+    peer_pub: [u8; 32],
+    peer_fp: [u8; 32],
+) -> bool {
+    let Some(proof) = shared.auth_proof(&peer_pub, &peer_fp) else {
+        return false;
+    };
+    let Ok((mut send, mut recv)) = conn.open_bi().await else {
+        return false;
+    };
+    let mut hello = [0u8; 64];
+    hello[..32].copy_from_slice(&shared.my_public);
+    hello[32..64].copy_from_slice(&proof);
+    if send.write_all(&hello).await.is_err() {
+        return false;
+    }
+    let _ = send.finish();
+    let mut ack = [0u8; 32];
+    if tokio::time::timeout(Duration::from_secs(4), recv.read_exact(&mut ack))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_none()
+        || ack != peer_pub
+    {
+        return false;
+    }
+    tokio::spawn(register_and_pump(shared, peer_pub, conn));
+    true
+}
+
+async fn register_and_pump(shared: Arc<Shared>, peer: [u8; 32], conn: Connection) {
+    {
+        let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+        peers.insert(
+            peer,
+            PeerEntry {
+                conn: conn.clone(),
+                video_in_flight: Arc::new(AtomicUsize::new(0)),
+            },
+        );
+    }
+    shared.emit(MeshEvent::PeerConnected(peer));
+
+    let s_bi = shared.clone();
+    let c_bi = conn.clone();
+    let bi_task = tokio::spawn(async move {
+        while let Ok((_, mut recv)) = c_bi.accept_bi().await {
+            let s = s_bi.clone();
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 4];
+                if recv.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                if len == 0 || len > MAX_CONTROL_FRAME {
+                    return;
+                }
+                let mut body = vec![0u8; len];
+                if recv.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                if let Ok(packet) = serde_json::from_slice::<MeshPacket>(&body) {
+                    // Handle 1-hop Peer-Relay forwarding transparently.
+                    if let MeshPacket::Relay { ref to, .. } = packet
+                        && let Ok(to_vec) = URL_SAFE_NO_PAD.decode(to)
+                        && let Ok(to_key) = <[u8; 32]>::try_from(to_vec.as_slice())
+                        && to_key != s.my_public
+                    {
+                        let target = s
+                            .peers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&to_key)
+                            .filter(|e| e.conn.close_reason().is_none())
+                            .map(|e| e.conn.clone());
+                        if let Some(target_conn) = target
+                            && let Ok((mut send, _)) = target_conn.open_bi().await
+                        {
+                            let _ = send.write_all(&len_buf).await;
+                            let _ = send.write_all(&body).await;
+                            let _ = send.finish();
+                        }
+                        return;
+                    }
+                    s.emit(MeshEvent::Packet { from: peer, packet });
+                }
+            });
+        }
+    });
+
+    let s_dg = shared.clone();
+    let c_dg = conn.clone();
+    let dg_task = tokio::spawn(async move {
+        while let Ok(datagram) = c_dg.read_datagram().await {
+            if datagram.len() <= 9 {
+                continue;
+            }
+            let tag = datagram[0];
+            if tag != TAG_VOICE && tag != TAG_SCREEN_AUDIO {
+                continue;
+            }
+            let call_hash = u32::from_be_bytes(datagram[1..5].try_into().unwrap());
+            let seq = u32::from_be_bytes(datagram[5..9].try_into().unwrap());
+            let sink = s_dg
+                .voice_sink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(sink) = sink {
+                sink(peer, tag == TAG_SCREEN_AUDIO, call_hash, seq, &datagram[9..]);
+            }
+        }
+    });
+
+    let s_uni = shared.clone();
+    let c_uni = conn.clone();
+    let uni_task = tokio::spawn(async move {
+        while let Ok(mut recv) = c_uni.accept_uni().await {
+            let s = s_uni.clone();
+            tokio::spawn(async move {
+                let mut hdr = [0u8; 22];
+                if recv.read_exact(&mut hdr).await.is_err() || hdr[0] != TAG_VIDEO_STREAM {
+                    return;
+                }
+                let call_hash = u32::from_be_bytes(hdr[1..5].try_into().unwrap());
+                let frame_id = u32::from_be_bytes(hdr[5..9].try_into().unwrap());
+                let keyframe = (hdr[9] & 1) != 0;
+                let ts_ms = u64::from_be_bytes(hdr[10..18].try_into().unwrap());
+                let len = u32::from_be_bytes(hdr[18..22].try_into().unwrap()) as usize;
+                if len == 0 || len > MAX_VIDEO_FRAME {
+                    return;
+                }
+                let mut data = vec![0u8; len];
+                if recv.read_exact(&mut data).await.is_err() {
+                    return;
+                }
+                let sink = s
+                    .video_sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(sink) = sink {
+                    sink(peer, call_hash, frame_id, keyframe, ts_ms, Bytes::from(data));
+                }
+            });
+        }
+    });
+
+    conn.closed().await;
+    bi_task.abort();
+    dg_task.abort();
+    uni_task.abort();
+
+    let removed = {
+        let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+        if peers
+            .get(&peer)
+            .is_some_and(|entry| entry.conn.stable_id() == conn.stable_id())
+        {
+            peers.remove(&peer);
+            true
+        } else {
+            false
+        }
+    };
+    if removed {
+        shared.emit(MeshEvent::PeerDisconnected(peer));
+    }
+}
+
+pub fn call_id_hash(call_id: &str) -> u32 {
+    let h = Sha256::digest(call_id.as_bytes());
+    u32::from_be_bytes(h[..4].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::OsRng;
+
+    #[test]
+    fn two_peers_authenticate_exchange_chat_voice_and_video() {
+        let s1 = StaticSecret::random_from_rng(OsRng);
+        let p1 = PublicKey::from(&s1).to_bytes();
+        let s2 = StaticSecret::random_from_rng(OsRng);
+        let p2 = PublicKey::from(&s2).to_bytes();
+
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let m1 = PeerMesh::start(s1.to_bytes(), p1, wake.clone()).unwrap();
+        let m2 = PeerMesh::start(s2.to_bytes(), p2, wake).unwrap();
+
+        let voice_got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let v_clone = voice_got.clone();
+        m2.set_voice_sink(Some(Arc::new(move |from, is_screen, _hash, seq, data| {
+            if from == p1 && !is_screen && seq == 7 {
+                *v_clone.lock().unwrap() = data.to_vec();
+            }
+        })));
+
+        let video_got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let vid_clone = video_got.clone();
+        m2.set_video_sink(Some(Arc::new(move |from, _hash, fid, kf, _ts, data| {
+            if from == p1 && fid == 42 && kf {
+                *vid_clone.lock().unwrap() = data.to_vec();
+            }
+        })));
+
+        let (addrs2, fp2) = m2.local_candidates();
+        m1.connect(p2, addrs2, fp2);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !m1.is_online(&p2) || !m2.is_online(&p1) {
+            assert!(std::time::Instant::now() < deadline, "mesh peers did not connect");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(m1.send_packet(
+            p2,
+            MeshPacket::Chat {
+                id: "msg-1".into(),
+                chat_id: "dm:test".into(),
+                body: "привет".into(),
+                ts: 123,
+            }
+        ));
+        m1.send_voice(&[p2], 99, 7, b"opus-frame");
+        m1.send_video_frame(&[p2], 99, 42, true, 1000, Bytes::from_static(b"\x00\x00\x00\x01h264"));
+
+        let mut got_chat = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            for ev in m2.drain_events() {
+                if let MeshEvent::Packet {
+                    from,
+                    packet: MeshPacket::Chat { body, .. },
+                } = ev
+                {
+                    assert_eq!(from, p1);
+                    assert_eq!(body, "привет");
+                    got_chat = true;
+                }
+            }
+            if got_chat
+                && voice_got.lock().unwrap().as_slice() == b"opus-frame"
+                && video_got.lock().unwrap().as_slice() == b"\x00\x00\x00\x01h264"
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got_chat, "chat packet not delivered");
+        assert_eq!(voice_got.lock().unwrap().as_slice(), b"opus-frame");
+        assert_eq!(video_got.lock().unwrap().as_slice(), b"\x00\x00\x00\x01h264");
+    }
+}

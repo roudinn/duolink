@@ -1,0 +1,928 @@
+//! P2P voice call engine: WASAPI capture/mixer (48 kHz, MMCSS Pro Audio),
+//! NLMS acoustic echo cancellation + residual echo suppression, RNNoise
+//! (`nnnoiseless`) neural noise suppression (Standard & Krisp-style Strong),
+//! VAD/PTT, and Opus VoIP over `PeerMesh` QUIC datagrams.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use nnnoiseless::{DenoiseState, FRAME_SIZE as RNNOISE_FRAME};
+use opusic_c::{Application, Bitrate, Channels, Decoder, Encoder, SampleRate, Signal};
+use serde::{Deserialize, Serialize};
+
+use crate::mesh::PeerMesh;
+
+const RATE: u32 = 48_000;
+const FRAME_10MS: usize = RNNOISE_FRAME; // 480 samples @ 48 kHz
+const FRAME_20MS: usize = FRAME_10MS * 2; // 960 samples @ 48 kHz
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseMode {
+    Off,
+    Standard,
+    #[default]
+    Strong,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoicePrefs {
+    #[serde(default)]
+    pub input_id: String,
+    #[serde(default)]
+    pub output_id: String,
+    #[serde(default)]
+    pub noise_mode: NoiseMode,
+    #[serde(default = "default_true")]
+    pub aec: bool,
+    #[serde(default)]
+    pub ptt: bool,
+    #[serde(default = "default_ptt_key")]
+    pub ptt_key: String,
+    #[serde(default = "default_gain")]
+    pub mic_gain: f32,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_ptt_key() -> String {
+    "KeyV".into()
+}
+fn default_gain() -> f32 {
+    1.0
+}
+
+impl Default for VoicePrefs {
+    fn default() -> Self {
+        Self {
+            input_id: String::new(),
+            output_id: String::new(),
+            noise_mode: NoiseMode::Strong,
+            aec: true,
+            ptt: false,
+            ptt_key: default_ptt_key(),
+            mic_gain: 1.0,
+        }
+    }
+}
+
+/* -------------------------------------------------------------------- DSP */
+
+/// First-order 80 Hz high-pass filter @ 48 kHz to cut desk rumble & DC offset.
+struct HighPass80 {
+    prev_x: f32,
+    prev_y: f32,
+}
+
+impl HighPass80 {
+    fn new() -> Self {
+        Self {
+            prev_x: 0.0,
+            prev_y: 0.0,
+        }
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        const ALPHA: f32 = 0.9896; // RC/(RC+dt) for ~80 Hz @ 48 kHz
+        for s in samples.iter_mut() {
+            let x = *s;
+            let y = ALPHA * (self.prev_y + x - self.prev_x);
+            self.prev_x = x;
+            self.prev_y = y;
+            *s = y;
+        }
+    }
+}
+
+/// Lightweight NLMS Acoustic Echo Canceller + Residual Echo Suppressor.
+/// Operates on 6x-decimated 8 kHz frames (512 taps = 64 ms echo tail) for the
+/// linear echo estimate, plus smooth far-end-guided attenuation on residual echo.
+struct NlmsAec {
+    weights: Vec<f32>,
+    far_hist: Vec<f32>,
+    head: usize,
+    res_gain: f32,
+}
+
+impl NlmsAec {
+    const TAPS: usize = 512; // 64 ms @ 8 kHz
+    const DECIM: usize = 6; // 48 kHz -> 8 kHz
+
+    fn new() -> Self {
+        Self {
+            weights: vec![0.0; Self::TAPS],
+            far_hist: vec![0.0; Self::TAPS],
+            head: 0,
+            res_gain: 1.0,
+        }
+    }
+
+    fn process(&mut self, near: &mut [f32], far: &[f32]) {
+        if far.len() != near.len() || near.is_empty() {
+            return;
+        }
+        let mut far_energy = 0.0f32;
+        let mut near_energy = 0.0f32;
+        for (&f, &n) in far.iter().zip(near.iter()) {
+            far_energy += f * f;
+            near_energy += n * n;
+        }
+        let far_rms = (far_energy / far.len() as f32).sqrt();
+        let near_rms = (near_energy / near.len() as f32).sqrt();
+
+        // Update 8 kHz NLMS filter and subtract estimated linear echo.
+        const MU: f32 = 0.25;
+        const EPS: f32 = 1e-4;
+        let blocks = near.len() / Self::DECIM;
+        for b in 0..blocks {
+            let base = b * Self::DECIM;
+            let f_avg: f32 = far[base..base + Self::DECIM].iter().sum::<f32>() / Self::DECIM as f32;
+            let n_avg: f32 = near[base..base + Self::DECIM].iter().sum::<f32>() / Self::DECIM as f32;
+
+            self.far_hist[self.head] = f_avg;
+            let mut y = 0.0f32;
+            let mut norm = EPS;
+            for i in 0..Self::TAPS {
+                let idx = (self.head + Self::TAPS - i) % Self::TAPS;
+                let x = self.far_hist[idx];
+                y += self.weights[i] * x;
+                norm += x * x;
+            }
+            let err = n_avg - y;
+            // Freeze adaptation during strong double-talk (near >> far).
+            if far_rms > 0.004 && near_rms < far_rms * 2.5 {
+                let step = MU * err / norm;
+                for i in 0..Self::TAPS {
+                    let idx = (self.head + Self::TAPS - i) % Self::TAPS;
+                    self.weights[i] = (self.weights[i] + step * self.far_hist[idx]).clamp(-1.5, 1.5);
+                }
+            }
+            for s in &mut near[base..base + Self::DECIM] {
+                *s -= y;
+            }
+            self.head = (self.head + 1) % Self::TAPS;
+        }
+
+        // Residual echo suppression: when far-end is active and near-end looks like bleed.
+        let target_gain = if far_rms > 0.015 && near_rms < far_rms * 0.45 {
+            0.12
+        } else if far_rms > 0.015 && near_rms < far_rms * 0.85 {
+            0.45
+        } else {
+            1.0
+        };
+        let coeff = if target_gain < self.res_gain { 0.35 } else { 0.12 };
+        for s in near.iter_mut() {
+            self.res_gain += (target_gain - self.res_gain) * coeff;
+            *s *= self.res_gain;
+        }
+    }
+}
+
+/// Complete 10 ms microphone DSP chain (HPF -> AEC -> RNNoise -> Krisp-style VAD gate -> Soft AGC).
+pub struct MicProcessor {
+    hpf: HighPass80,
+    aec: NlmsAec,
+    rnnoise: Box<DenoiseState<'static>>,
+    gate_gain: f32,
+    hold_frames: u32,
+    agc_gain: f32,
+}
+
+impl MicProcessor {
+    pub fn new() -> Self {
+        Self {
+            hpf: HighPass80::new(),
+            aec: NlmsAec::new(),
+            rnnoise: DenoiseState::new(),
+            gate_gain: 1.0,
+            hold_frames: 0,
+            agc_gain: 1.0,
+        }
+    }
+
+    /// Processes a 10 ms (480-sample) mono float32 frame in-place.
+    /// Returns `(speech_active, rms_level_0_to_1)`.
+    pub fn process(
+        &mut self,
+        frame: &mut [f32; FRAME_10MS],
+        far_ref: &[f32; FRAME_10MS],
+        mode: NoiseMode,
+        aec_on: bool,
+        gain: f32,
+    ) -> (bool, f32) {
+        self.hpf.process(frame);
+        if aec_on {
+            self.aec.process(frame, far_ref);
+        }
+
+        let mut vad_prob = 1.0f32;
+        if mode != NoiseMode::Off {
+            let mut scaled_in = [0.0f32; FRAME_10MS];
+            let mut scaled_out = [0.0f32; FRAME_10MS];
+            for (dst, &src) in scaled_in.iter_mut().zip(frame.iter()) {
+                *dst = (src * 32767.0).clamp(-32768.0, 32767.0);
+            }
+            vad_prob = self.rnnoise.process_frame(&mut scaled_out, &scaled_in);
+            for (dst, &src) in frame.iter_mut().zip(scaled_out.iter()) {
+                *dst = src / 32767.0;
+            }
+        }
+
+        // Compute RMS after denoising.
+        let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_10MS as f32).sqrt();
+
+        // Krisp-style adaptive VAD gate + impulse floor in Strong mode.
+        let speech = match mode {
+            NoiseMode::Off => rms > 0.008,
+            NoiseMode::Standard => vad_prob > 0.25 && rms > 0.004,
+            NoiseMode::Strong => {
+                if vad_prob > 0.42 && rms > 0.0045 {
+                    self.hold_frames = 22; // 220 ms hangover so word endings stay natural
+                } else if self.hold_frames > 0 {
+                    self.hold_frames -= 1;
+                }
+                let open = self.hold_frames > 0;
+                let target = if open { 1.0 } else { 0.02 };
+                let step = if target > self.gate_gain { 0.35 } else { 0.08 };
+                for s in frame.iter_mut() {
+                    self.gate_gain += (target - self.gate_gain) * step;
+                    *s *= self.gate_gain;
+                }
+                open
+            }
+        };
+
+        // Gentle AGC + soft limiter + user mic gain.
+        if speech && rms > 0.006 {
+            let desired = (0.14 / rms).clamp(0.5, 3.0);
+            self.agc_gain += (desired - self.agc_gain) * 0.04;
+        }
+        let total_gain = self.agc_gain * gain.clamp(0.0, 2.5);
+        for s in frame.iter_mut() {
+            let v = *s * total_gain;
+            // Soft tanh limiter prevents digital clipping.
+            *s = if v.abs() > 0.85 { v.tanh() } else { v };
+        }
+
+        let level = (rms * total_gain * 4.5).clamp(0.0, 1.0);
+        (speech, level)
+    }
+}
+
+/* ----------------------------------------------------- Peer jitter mixer */
+
+struct PeerAudio {
+    decoder: Decoder,
+    queue: VecDeque<(u32, Vec<u8>)>,
+    next_seq: Option<u32>,
+    volume: f32,
+    last_active: Instant,
+    speaking: bool,
+}
+
+impl PeerAudio {
+    fn new() -> Option<Self> {
+        let decoder = Decoder::new(Channels::Mono, SampleRate::Hz48000).ok()?;
+        Some(Self {
+            decoder,
+            queue: VecDeque::with_capacity(12),
+            next_seq: None,
+            volume: 1.0,
+            last_active: Instant::now() - Duration::from_secs(10),
+            speaking: false,
+        })
+    }
+
+    fn push(&mut self, seq: u32, data: Vec<u8>) {
+        if self.queue.len() >= 10 {
+            self.queue.pop_front();
+        }
+        self.queue.push_back((seq, data));
+        self.last_active = Instant::now();
+    }
+
+    fn pop_20ms(&mut self, out: &mut [f32; FRAME_20MS]) -> bool {
+        if let Some((seq, pkt)) = self.queue.pop_front() {
+            self.next_seq = Some(seq.wrapping_add(1));
+            let mut pcm = [0u16; FRAME_20MS];
+            if let Ok(n) = self.decoder.decode_to_slice(&pkt, &mut pcm, false)
+                && n > 0
+            {
+                let mut sum_sq = 0.0f32;
+                for (dst, &s) in out.iter_mut().zip(pcm.iter()) {
+                    let f = ((s as i16) as f32 / 32768.0) * self.volume;
+                    sum_sq += f * f;
+                    *dst = f;
+                }
+                self.speaking = (sum_sq / FRAME_20MS as f32).sqrt() > 0.012;
+                return true;
+            }
+        } else if self.last_active.elapsed() < Duration::from_millis(80) {
+            // Brief packet loss: run Opus PLC.
+            let mut pcm = [0u16; FRAME_20MS];
+            if self.decoder.decode_to_slice(&[], &mut pcm, false).is_ok() {
+                for (dst, &s) in out.iter_mut().zip(pcm.iter()) {
+                    *dst = ((s as i16) as f32 / 32768.0) * self.volume * 0.85;
+                }
+                return true;
+            }
+        }
+        self.speaking = false;
+        false
+    }
+}
+
+/* ----------------------------------------------------------- VoiceEngine */
+
+struct VoiceState {
+    prefs: VoicePrefs,
+    peers: Vec<[u8; 32]>,
+    call_hash: u32,
+    muted: bool,
+    deafened: bool,
+    ptt_pressed: bool,
+    peer_audio: HashMap<[u8; 32], PeerAudio>,
+    screen_audio: Option<PeerAudio>,
+    screen_volume: f32,
+    far_ref: VecDeque<[f32; FRAME_10MS]>,
+}
+
+pub struct VoiceEngine {
+    state: Arc<Mutex<VoiceState>>,
+    running: Arc<AtomicBool>,
+    mic_level_bits: Arc<AtomicU32>,
+    self_speaking: Arc<AtomicBool>,
+    capture_thread: Option<thread::JoinHandle<()>>,
+    render_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl VoiceEngine {
+    pub fn start(mesh: Arc<PeerMesh>, call_hash: u32, prefs: VoicePrefs) -> Self {
+        let state = Arc::new(Mutex::new(VoiceState {
+            prefs,
+            peers: Vec::new(),
+            call_hash,
+            muted: false,
+            deafened: false,
+            ptt_pressed: false,
+            peer_audio: HashMap::new(),
+            screen_audio: None,
+            screen_volume: 1.0,
+            far_ref: VecDeque::with_capacity(8),
+        }));
+        let running = Arc::new(AtomicBool::new(true));
+        let mic_level_bits = Arc::new(AtomicU32::new(0));
+        let self_speaking = Arc::new(AtomicBool::new(false));
+
+        // Register QUIC datagram sink for incoming voice & screen audio.
+        let sink_state = state.clone();
+        mesh.set_voice_sink(Some(Arc::new(move |from, is_screen, hash, seq, data| {
+            let mut guard = sink_state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.call_hash != hash || guard.deafened {
+                return;
+            }
+            if is_screen {
+                if guard.screen_audio.is_none() {
+                    guard.screen_audio = PeerAudio::new();
+                }
+                let screen_vol = guard.screen_volume;
+                if let Some(sa) = guard.screen_audio.as_mut() {
+                    sa.volume = screen_vol;
+                    sa.push(seq, data.to_vec());
+                }
+            } else {
+                let entry = guard.peer_audio.entry(from).or_insert_with(|| {
+                    PeerAudio::new().expect("Opus decoder")
+                });
+                entry.push(seq, data.to_vec());
+            }
+        })));
+
+        let cap_state = state.clone();
+        let cap_run = running.clone();
+        let cap_mesh = mesh.clone();
+        let cap_lvl = mic_level_bits.clone();
+        let cap_spk = self_speaking.clone();
+        let capture_thread = thread::Builder::new()
+            .name("duolink-voice-cap".into())
+            .spawn(move || {
+                let _ = run_capture(cap_state, cap_run, cap_mesh, cap_lvl, cap_spk);
+            })
+            .ok();
+
+        let ren_state = state.clone();
+        let ren_run = running.clone();
+        let render_thread = thread::Builder::new()
+            .name("duolink-voice-mix".into())
+            .spawn(move || {
+                let _ = run_render(ren_state, ren_run);
+            })
+            .ok();
+
+        Self {
+            state,
+            running,
+            mic_level_bits,
+            self_speaking,
+            capture_thread,
+            render_thread,
+        }
+    }
+
+    pub fn set_peers(&self, peers: Vec<[u8; 32]>) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.peers = peers;
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).muted = muted;
+    }
+
+    pub fn set_deafened(&self, deafened: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deafened = deafened;
+    }
+
+    pub fn set_ptt_pressed(&self, pressed: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ptt_pressed = pressed;
+    }
+
+    pub fn set_prefs(&self, prefs: VoicePrefs) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).prefs = prefs;
+    }
+
+    pub fn set_screen_volume(&self, vol: f32) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let clamped = vol.clamp(0.0, 2.0);
+        s.screen_volume = clamped;
+        if let Some(sa) = s.screen_audio.as_mut() {
+            sa.volume = clamped;
+        }
+    }
+
+    pub fn mic_level(&self) -> f32 {
+        f32::from_bits(self.mic_level_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn self_speaking(&self) -> bool {
+        self.self_speaking.load(Ordering::Relaxed)
+    }
+
+    pub fn speaking_peers(&self) -> HashSet<[u8; 32]> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peer_audio
+            .iter()
+            .filter(|(_, p)| p.speaking)
+            .map(|(k, _)| *k)
+            .collect()
+    }
+}
+
+impl Drop for VoiceEngine {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(h) = self.capture_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.render_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/* ----------------------------------------------- Windows WASAPI I/O */
+
+// platform: windows
+pub fn list_devices() -> (Vec<AudioDevice>, Vec<AudioDevice>) {
+    use windows::Win32::{
+        Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        Media::Audio::{
+            DEVICE_STATE_ACTIVE, EDataFlow, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture,
+            eConsole, eRender,
+        },
+        System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+            STGM_READ,
+        },
+    };
+
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let result = (|| -> Result<(Vec<AudioDevice>, Vec<AudioDevice>)> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let enumerate = |flow: EDataFlow| -> Vec<AudioDevice> {
+                let default_id = enumerator
+                    .GetDefaultAudioEndpoint(flow, eConsole)
+                    .ok()
+                    .and_then(|d| d.GetId().ok())
+                    .and_then(|pw| pw.to_string().ok())
+                    .unwrap_or_default();
+                let Ok(coll) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
+                    return Vec::new();
+                };
+                let count = coll.GetCount().unwrap_or(0);
+                let mut list = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let Ok(dev) = coll.Item(i) else { continue };
+                    let Ok(id_pw) = dev.GetId() else { continue };
+                    let Ok(id) = id_pw.to_string() else { continue };
+                    let name = dev
+                        .OpenPropertyStore(STGM_READ)
+                        .ok()
+                        .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName).ok())
+                        .map(|prop| prop.to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| id.clone());
+                    list.push(AudioDevice {
+                        is_default: id == default_id,
+                        id,
+                        name,
+                    });
+                }
+                list
+            };
+            Ok((enumerate(eCapture), enumerate(eRender)))
+        })()
+        .unwrap_or_default();
+        if com_ok {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+// platform: windows
+fn run_capture(
+    state: Arc<Mutex<VoiceState>>,
+    running: Arc<AtomicBool>,
+    mesh: Arc<PeerMesh>,
+    mic_level_bits: Arc<AtomicU32>,
+    self_speaking: Arc<AtomicBool>,
+) -> Result<()> {
+    use windows::{
+        Win32::{
+            Media::Audio::{
+                AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
+                IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+                WAVEFORMATEXTENSIBLE, eCapture, eCommunications,
+            },
+            Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+            System::Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+            },
+            System::Threading::{
+                AVRT_PRIORITY_CRITICAL, AvRevertMmThreadCharacteristics,
+                AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
+            },
+        },
+        core::w,
+    };
+
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let mut task_idx = 0u32;
+        let mmcss = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_idx).ok();
+        if let Some(h) = mmcss {
+            let _ = AvSetMmThreadPriority(h, AVRT_PRIORITY_CRITICAL);
+        }
+
+        let res = (|| -> Result<()> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let wanted_id = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prefs
+                .input_id
+                .clone();
+            let device = if !wanted_id.is_empty() {
+                let wide: Vec<u16> = wanted_id.encode_utf16().chain(Some(0)).collect();
+                enumerator
+                    .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
+                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications))?
+            } else {
+                enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications)?
+            };
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let format = WAVEFORMATEXTENSIBLE {
+                Format: WAVEFORMATEX {
+                    wFormatTag: 0xFFFE,
+                    nChannels: 1,
+                    nSamplesPerSec: RATE,
+                    nAvgBytesPerSec: RATE * 4,
+                    nBlockAlign: 4,
+                    wBitsPerSample: 32,
+                    cbSize: 22,
+                },
+                Samples: windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0 {
+                    wValidBitsPerSample: 32,
+                },
+                dwChannelMask: 4, // SPEAKER_FRONT_CENTER (mono)
+                SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+            };
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                200_000, // 20 ms buffer
+                0,
+                &format.Format,
+                None,
+            )?;
+            let capture: IAudioCaptureClient = client.GetService()?;
+            client.Start()?;
+
+            let mut encoder = Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Voip)
+                .map_err(|e| anyhow::anyhow!("Opus voice encoder: {e:?}"))?;
+            let _ = encoder.set_bitrate(Bitrate::Value(32_000));
+            let _ = encoder.set_signal(Signal::Voice);
+            let _ = encoder.set_packet_loss(10);
+            let _ = encoder.set_dtx(true);
+
+            let mut dsp = MicProcessor::new();
+            let mut accum = Vec::<f32>::with_capacity(FRAME_20MS * 2);
+            let mut pcm_20ms = Vec::<u16>::with_capacity(FRAME_20MS);
+            let mut opus_buf = [0u8; 512];
+            let mut seq = 0u32;
+
+            while running.load(Ordering::Relaxed) {
+                let mut pkt_frames = capture.GetNextPacketSize().unwrap_or(0);
+                if pkt_frames == 0 {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                while pkt_frames > 0 {
+                    let mut ptr = std::ptr::null_mut();
+                    let mut frames = 0u32;
+                    let mut flags = 0u32;
+                    if capture
+                        .GetBuffer(&mut ptr, &mut frames, &mut flags, None, None)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let slice =
+                        std::slice::from_raw_parts(ptr as *const f32, frames as usize);
+                    accum.extend_from_slice(slice);
+                    let _ = capture.ReleaseBuffer(frames);
+
+                    while accum.len() >= FRAME_10MS {
+                        let mut frame = [0.0f32; FRAME_10MS];
+                        frame.copy_from_slice(&accum[..FRAME_10MS]);
+                        accum.drain(..FRAME_10MS);
+
+                        let (prefs, muted, deafened, ptt_pressed, far_ref, peers, call_hash) = {
+                            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                            let far = s.far_ref.pop_front().unwrap_or([0.0f32; FRAME_10MS]);
+                            (
+                                s.prefs.clone(),
+                                s.muted,
+                                s.deafened,
+                                s.ptt_pressed,
+                                far,
+                                s.peers.clone(),
+                                s.call_hash,
+                            )
+                        };
+
+                        let (speech, level) = dsp.process(
+                            &mut frame,
+                            &far_ref,
+                            prefs.noise_mode,
+                            prefs.aec,
+                            prefs.mic_gain,
+                        );
+                        let can_talk = !muted && !deafened && (!prefs.ptt || ptt_pressed);
+                        mic_level_bits
+                            .store((if can_talk { level } else { 0.0 }).to_bits(), Ordering::Relaxed);
+                        self_speaking.store(can_talk && speech, Ordering::Relaxed);
+
+                        if can_talk {
+                            for &s in &frame {
+                                pcm_20ms.push(((s.clamp(-1.0, 1.0) * 32767.0) as i16) as u16);
+                            }
+                            if pcm_20ms.len() >= FRAME_20MS {
+                                if let Ok(n) =
+                                    encoder.encode_to_slice(&pcm_20ms[..FRAME_20MS], &mut opus_buf)
+                                    && n > 1
+                                    && !peers.is_empty()
+                                {
+                                    mesh.send_voice(&peers, call_hash, seq, &opus_buf[..n]);
+                                    seq = seq.wrapping_add(1);
+                                }
+                                pcm_20ms.clear();
+                            }
+                        } else {
+                            pcm_20ms.clear();
+                        }
+                    }
+                    pkt_frames = capture.GetNextPacketSize().unwrap_or(0);
+                }
+            }
+            let _ = client.Stop();
+            Ok(())
+        })();
+
+        if let Some(h) = mmcss {
+            let _ = AvRevertMmThreadCharacteristics(h);
+        }
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+// platform: windows
+fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result<()> {
+    use windows::{
+        Win32::{
+            Media::Audio::{
+                AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient,
+                IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+                WAVEFORMATEXTENSIBLE, eConsole, eRender,
+            },
+            Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+            System::Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+            },
+            System::Threading::{
+                AVRT_PRIORITY_CRITICAL, AvRevertMmThreadCharacteristics,
+                AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
+            },
+        },
+        core::w,
+    };
+
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let mut task_idx = 0u32;
+        let mmcss = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_idx).ok();
+        if let Some(h) = mmcss {
+            let _ = AvSetMmThreadPriority(h, AVRT_PRIORITY_CRITICAL);
+        }
+
+        let res = (|| -> Result<()> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let wanted_id = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prefs
+                .output_id
+                .clone();
+            let device = if !wanted_id.is_empty() {
+                let wide: Vec<u16> = wanted_id.encode_utf16().chain(Some(0)).collect();
+                enumerator
+                    .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
+                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole))?
+            } else {
+                enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?
+            };
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let format = WAVEFORMATEXTENSIBLE {
+                Format: WAVEFORMATEX {
+                    wFormatTag: 0xFFFE,
+                    nChannels: 2,
+                    nSamplesPerSec: RATE,
+                    nAvgBytesPerSec: RATE * 8,
+                    nBlockAlign: 8,
+                    wBitsPerSample: 32,
+                    cbSize: 22,
+                },
+                Samples: windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0 {
+                    wValidBitsPerSample: 32,
+                },
+                dwChannelMask: 3, // stereo
+                SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+            };
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                400_000, // 40 ms buffer
+                0,
+                &format.Format,
+                None,
+            )?;
+            let buf_frames = client.GetBufferSize()? as usize;
+            let render: IAudioRenderClient = client.GetService()?;
+            client.Start()?;
+
+            let mut mix = [0.0f32; FRAME_20MS];
+            let mut peer_buf = [0.0f32; FRAME_20MS];
+
+            while running.load(Ordering::Relaxed) {
+                let padding = client.GetCurrentPadding().unwrap_or(0) as usize;
+                let free = buf_frames.saturating_sub(padding);
+                if free < FRAME_20MS {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+
+                mix.fill(0.0);
+                let mut any = false;
+                {
+                    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !s.deafened {
+                        for peer in s.peer_audio.values_mut() {
+                            if peer.pop_20ms(&mut peer_buf) {
+                                any = true;
+                                for (m, &p) in mix.iter_mut().zip(peer_buf.iter()) {
+                                    *m += p;
+                                }
+                            }
+                        }
+                        if let Some(sa) = s.screen_audio.as_mut()
+                            && sa.pop_20ms(&mut peer_buf)
+                        {
+                            any = true;
+                            for (m, &p) in mix.iter_mut().zip(peer_buf.iter()) {
+                                *m += p;
+                            }
+                        }
+                    }
+                    // Push two 10 ms mono far-end reference frames for NLMS AEC.
+                    for chunk in mix.chunks_exact(FRAME_10MS) {
+                        if s.far_ref.len() >= 8 {
+                            s.far_ref.pop_front();
+                        }
+                        let mut arr = [0.0f32; FRAME_10MS];
+                        arr.copy_from_slice(chunk);
+                        s.far_ref.push_back(arr);
+                    }
+                }
+
+                if let Ok(ptr) = render.GetBuffer(FRAME_20MS as u32) {
+                    let out =
+                        std::slice::from_raw_parts_mut(ptr as *mut f32, FRAME_20MS * 2);
+                    if any {
+                        for (i, &sample) in mix.iter().enumerate() {
+                            let v = if sample.abs() > 0.9 {
+                                sample.tanh()
+                            } else {
+                                sample
+                            };
+                            out[i * 2] = v;
+                            out[i * 2 + 1] = v;
+                        }
+                    } else {
+                        out.fill(0.0);
+                    }
+                    let _ = render.ReleaseBuffer(FRAME_20MS as u32, 0);
+                }
+            }
+            let _ = client.Stop();
+            Ok(())
+        })();
+
+        if let Some(h) = mmcss {
+            let _ = AvRevertMmThreadCharacteristics(h);
+        }
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mic_processor_suppresses_stationary_noise_and_echo() {
+        let mut proc = MicProcessor::new();
+        let far = [0.25f32; FRAME_10MS];
+        let mut near = [0.08f32; FRAME_10MS]; // simulated echo bleed
+        let (_, lvl) = proc.process(&mut near, &far, NoiseMode::Strong, true, 1.0);
+        assert!(lvl < 0.25, "expected echo/noise suppression, got level={lvl}");
+    }
+}

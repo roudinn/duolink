@@ -2,20 +2,24 @@
 
 mod audio;
 mod bitrate;
+mod chat;
 mod datagram;
 mod friends;
 mod gui;
 mod infra;
 mod media;
+mod mesh;
 mod pairing;
 mod platform;
 mod presence;
 mod protocol;
 mod relay;
+mod screenshare;
 mod session;
 mod setup;
 mod tunnel;
 mod update;
+mod voice;
 
 fn message(text: &str, style: u32) -> i32 {
     use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;

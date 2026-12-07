@@ -294,6 +294,28 @@ pub(crate) fn diagnose_network() -> Mapping {
     StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_or(Mapping::Unknown, |socket| discover(&socket).mapping)
 }
 
+/// Discovers public (STUN) and LAN IPv4 UDP candidates for the given bound socket.
+pub(crate) fn discover_mesh_candidates(socket: &StdUdpSocket) -> Vec<SocketAddrV4> {
+    let mut addrs = Vec::new();
+    if let Some(reflexive) = discover(socket).addr {
+        addrs.push(reflexive);
+    }
+    if let Ok(SocketAddr::V4(local)) = socket.local_addr() {
+        let port = local.port();
+        for ip in local_addresses() {
+            let candidate = SocketAddrV4::new(ip, port);
+            if !addrs.contains(&candidate) {
+                addrs.push(candidate);
+            }
+        }
+        let loopback = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        if !addrs.contains(&loopback) {
+            addrs.push(loopback);
+        }
+    }
+    addrs
+}
+
 /* ------------------------------------------------------------------ UPnP */
 
 /// An open port mapping, closed again when the session ends.

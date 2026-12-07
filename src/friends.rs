@@ -218,6 +218,10 @@ impl Me {
         handle(&self.name, &self.public)
     }
 
+    pub fn secret_bytes(&self) -> [u8; 32] {
+        self.secret.to_bytes()
+    }
+
     /// Fallback for adding a friend when the directory cannot be reached.
     pub fn code(&self) -> String {
         let mut bytes = self.public.to_vec();
@@ -393,6 +397,33 @@ pub enum Message {
     Invite { name: String, code: String, at: u64 },
     InviteDecline { at: u64 },
     InviteCancel { at: u64 },
+    /// Offline / fallback DM text message.
+    Chat { id: String, body: String, at: u64 },
+    /// Create or update a P2P group; `key` is base64url 32-byte symmetric key,
+    /// `members` are base64url 32-byte public keys.
+    GroupInvite {
+        group_id: String,
+        name: String,
+        key: String,
+        members: Vec<String>,
+    },
+    /// Offline / fallback group text message.
+    GroupMsg {
+        group_id: String,
+        id: String,
+        body: String,
+        at: u64,
+    },
+    GroupLeave { group_id: String },
+    /// P2P QUIC mesh rendezvous knock (STUN/LAN candidates + QUIC cert fingerprint).
+    PeerKnock {
+        addrs: Vec<String>,
+        cert_fp: String,
+        #[serde(default)]
+        call_id: Option<String>,
+        #[serde(default)]
+        chat_id: Option<String>,
+    },
 }
 
 fn topic(kind: &str, data: &[u8]) -> String {

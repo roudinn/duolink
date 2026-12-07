@@ -1,0 +1,414 @@
+//! Local SQLite persistence for P2P direct messages, groups, attachments, and unread state.
+
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::Result;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+
+use crate::friends;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    #[serde(skip)]
+    pub key: [u8; 32],
+    /// Base64url-encoded 32-byte public keys of all members (including self).
+    pub members: Vec<String>,
+    pub created_at: u64,
+}
+
+impl Group {
+    pub fn chat_id(&self) -> String {
+        group_chat_id(&self.id)
+    }
+
+    pub fn key_b64(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.key)
+    }
+
+    pub fn member_keys(&self) -> Vec<[u8; 32]> {
+        self.members
+            .iter()
+            .filter_map(|m| URL_SAFE_NO_PAD.decode(m).ok()?.try_into().ok())
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: String,
+    pub chat_id: String,
+    /// Short hex ID (`friends::short_id`) of sender.
+    pub sender: String,
+    pub sender_name: String,
+    pub ts: u64,
+    /// `"text"`, `"invite"`, `"call"`, `"file"`, `"image"`, `"system"`.
+    pub kind: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSummary {
+    pub chat_id: String,
+    pub last_ts: u64,
+    pub last_preview: String,
+    pub unread: u32,
+}
+
+pub fn dm_chat_id(peer: &[u8; 32]) -> String {
+    format!("dm:{}", friends::short_id(peer))
+}
+
+pub fn group_chat_id(group_id: &str) -> String {
+    format!("grp:{group_id}")
+}
+
+pub struct ChatStore {
+    db: Connection,
+    attachments_dir: PathBuf,
+}
+
+impl ChatStore {
+    pub fn open(data: &Path) -> Result<Self> {
+        let attachments_dir = data.join("attachments");
+        fs::create_dir_all(&attachments_dir)?;
+        let db = Connection::open(data.join("chat.db"))?;
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 3000;
+             CREATE TABLE IF NOT EXISTS groups (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 key BLOB NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS group_members (
+                 group_id TEXT NOT NULL,
+                 pubkey TEXT NOT NULL,
+                 PRIMARY KEY (group_id, pubkey)
+             );
+             CREATE TABLE IF NOT EXISTS messages (
+                 id TEXT PRIMARY KEY,
+                 chat_id TEXT NOT NULL,
+                 sender TEXT NOT NULL,
+                 sender_name TEXT NOT NULL,
+                 ts INTEGER NOT NULL,
+                 kind TEXT NOT NULL,
+                 body TEXT NOT NULL,
+                 meta TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_id, ts, id);
+             CREATE TABLE IF NOT EXISTS read_state (
+                 chat_id TEXT PRIMARY KEY,
+                 last_read_ts INTEGER NOT NULL
+             );",
+        )?;
+        Ok(Self { db, attachments_dir })
+    }
+
+    pub fn attachments_dir(&self) -> &Path {
+        &self.attachments_dir
+    }
+
+    pub fn upsert_group(&self, group: &Group) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO groups (id, name, key, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+            params![group.id, group.name, group.key.as_slice(), group.created_at as i64],
+        )?;
+        for member in &group.members {
+            self.db.execute(
+                "INSERT OR IGNORE INTO group_members (group_id, pubkey) VALUES (?1, ?2)",
+                params![group.id, member],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_group_member(&self, group_id: &str, pubkey_b64: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM group_members WHERE group_id = ?1 AND pubkey = ?2",
+            params![group_id, pubkey_b64],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_group(&self, group_id: &str) -> Result<()> {
+        self.db.execute("DELETE FROM group_members WHERE group_id = ?1", [group_id])?;
+        self.db.execute("DELETE FROM groups WHERE id = ?1", [group_id])?;
+        Ok(())
+    }
+
+    pub fn groups(&self) -> Vec<Group> {
+        let Ok(mut stmt) = self
+            .db
+            .prepare("SELECT id, name, key, created_at FROM groups ORDER BY created_at DESC")
+        else {
+            return Vec::new();
+        };
+        let rows = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                let key_vec: Vec<u8> = row.get(2)?;
+                let created_at: i64 = row.get(3)?;
+                Ok((id, name, key_vec, created_at))
+            })
+            .ok();
+        let mut out = Vec::new();
+        if let Some(rows) = rows {
+            for row in rows.flatten() {
+                let Ok(key) = <[u8; 32]>::try_from(row.2.as_slice()) else {
+                    continue;
+                };
+                let members = self.group_members(&row.0);
+                out.push(Group {
+                    id: row.0,
+                    name: row.1,
+                    key,
+                    members,
+                    created_at: row.3.max(0) as u64,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn group(&self, group_id: &str) -> Option<Group> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT id, name, key, created_at FROM groups WHERE id = ?1")
+            .ok()?;
+        let row = stmt
+            .query_row([group_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .ok()?;
+        let key: [u8; 32] = row.2.as_slice().try_into().ok()?;
+        let members = self.group_members(&row.0);
+        Some(Group {
+            id: row.0,
+            name: row.1,
+            key,
+            members,
+            created_at: row.3.max(0) as u64,
+        })
+    }
+
+    fn group_members(&self, group_id: &str) -> Vec<String> {
+        let Ok(mut stmt) = self
+            .db
+            .prepare("SELECT pubkey FROM group_members WHERE group_id = ?1 ORDER BY pubkey")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([group_id], |row| row.get::<_, String>(0))
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect()
+    }
+
+    /// Inserts a message idempotently (by `id`). Returns `true` if it was newly added.
+    pub fn insert_message(&self, msg: &ChatMessage) -> Result<bool> {
+        let changed = self.db.execute(
+            "INSERT OR IGNORE INTO messages (id, chat_id, sender, sender_name, ts, kind, body, meta)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                msg.id,
+                msg.chat_id,
+                msg.sender,
+                msg.sender_name,
+                msg.ts as i64,
+                msg.kind,
+                msg.body,
+                msg.meta
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn messages(&self, chat_id: &str, limit: usize) -> Vec<ChatMessage> {
+        let Ok(mut stmt) = self.db.prepare(
+            "SELECT id, chat_id, sender, sender_name, ts, kind, body, meta FROM (
+                 SELECT id, chat_id, sender, sender_name, ts, kind, body, meta
+                 FROM messages WHERE chat_id = ?1 ORDER BY ts DESC, id DESC LIMIT ?2
+             ) ORDER BY ts ASC, id ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![chat_id, limit as i64], |row| {
+            Ok(ChatMessage {
+                id: row.get(0)?,
+                chat_id: row.get(1)?,
+                sender: row.get(2)?,
+                sender_name: row.get(3)?,
+                ts: row.get::<_, i64>(4)?.max(0) as u64,
+                kind: row.get(5)?,
+                body: row.get(6)?,
+                meta: row.get(7)?,
+            })
+        })
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
+    }
+
+    pub fn messages_since(&self, chat_id: &str, after_ts: u64, limit: usize) -> Vec<ChatMessage> {
+        let Ok(mut stmt) = self.db.prepare(
+            "SELECT id, chat_id, sender, sender_name, ts, kind, body, meta
+             FROM messages WHERE chat_id = ?1 AND ts >= ?2 ORDER BY ts ASC, id ASC LIMIT ?3",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![chat_id, after_ts as i64, limit as i64], |row| {
+            Ok(ChatMessage {
+                id: row.get(0)?,
+                chat_id: row.get(1)?,
+                sender: row.get(2)?,
+                sender_name: row.get(3)?,
+                ts: row.get::<_, i64>(4)?.max(0) as u64,
+                kind: row.get(5)?,
+                body: row.get(6)?,
+                meta: row.get(7)?,
+            })
+        })
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
+    }
+
+    pub fn latest_ts(&self, chat_id: &str) -> u64 {
+        self.db
+            .query_row(
+                "SELECT COALESCE(MAX(ts), 0) FROM messages WHERE chat_id = ?1",
+                [chat_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as u64
+    }
+
+    pub fn mark_read(&self, chat_id: &str, ts: u64) {
+        let _ = self.db.execute(
+            "INSERT INTO read_state (chat_id, last_read_ts) VALUES (?1, ?2)
+             ON CONFLICT(chat_id) DO UPDATE SET last_read_ts = MAX(last_read_ts, excluded.last_read_ts)",
+            params![chat_id, ts as i64],
+        );
+    }
+
+    pub fn summaries(&self, my_short_id: &str) -> HashMap<String, ChatSummary> {
+        let mut map: HashMap<String, ChatSummary> = HashMap::new();
+        let Ok(mut stmt) = self.db.prepare(
+            "SELECT m.chat_id, m.ts, m.kind, m.body,
+                    COALESCE((SELECT COUNT(*) FROM messages u
+                              LEFT JOIN read_state r ON r.chat_id = u.chat_id
+                              WHERE u.chat_id = m.chat_id
+                                AND u.sender != ?1
+                                AND u.ts > COALESCE(r.last_read_ts, 0)), 0)
+             FROM messages m
+             INNER JOIN (
+                 SELECT chat_id, MAX(rowid) AS max_row FROM messages GROUP BY chat_id
+             ) latest ON m.rowid = latest.max_row",
+        ) else {
+            return map;
+        };
+        if let Ok(rows) = stmt.query_map([my_short_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        }) {
+            for (chat_id, ts, kind, body, unread) in rows.flatten() {
+                let preview = match kind.as_str() {
+                    "image" => "Изображение".into(),
+                    "file" => format!("Файл: {body}"),
+                    "call" => "Звонок".into(),
+                    "invite" => "Приглашение в игру".into(),
+                    _ => body.chars().take(60).collect(),
+                };
+                map.insert(
+                    chat_id.clone(),
+                    ChatSummary {
+                        chat_id,
+                        last_ts: ts.max(0) as u64,
+                        last_preview: preview,
+                        unread: unread.max(0) as u32,
+                    },
+                );
+            }
+        }
+        map
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_store_persists_groups_messages_and_unread_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).unwrap();
+        let group = Group {
+            id: "g1".into(),
+            name: "Кооп".into(),
+            key: [7u8; 32],
+            members: vec!["a".into(), "b".into()],
+            created_at: 100,
+        };
+        store.upsert_group(&group).unwrap();
+        assert_eq!(store.groups().len(), 1);
+        assert_eq!(store.group("g1").unwrap().members.len(), 2);
+
+        let chat_id = group.chat_id();
+        let m1 = ChatMessage {
+            id: "m1".into(),
+            chat_id: chat_id.clone(),
+            sender: "peer1".into(),
+            sender_name: "Alex".into(),
+            ts: 101,
+            kind: "text".into(),
+            body: "Го играть".into(),
+            meta: None,
+        };
+        assert!(store.insert_message(&m1).unwrap());
+        // Duplicate insert must be ignored (gossip/ntfy idempotency).
+        assert!(!store.insert_message(&m1).unwrap());
+
+        let summaries = store.summaries("me");
+        assert_eq!(summaries[&chat_id].unread, 1);
+        assert_eq!(summaries[&chat_id].last_preview, "Го играть");
+
+        store.mark_read(&chat_id, 101);
+        assert_eq!(store.summaries("me")[&chat_id].unread, 0);
+        assert_eq!(store.messages(&chat_id, 50).len(), 1);
+        assert_eq!(store.messages_since(&chat_id, 100, 50).len(), 1);
+    }
+}

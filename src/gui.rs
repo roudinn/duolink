@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     fs::{self, OpenOptions},
     io::Write,
@@ -15,6 +15,8 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tao::{
     dpi::{LogicalSize, PhysicalPosition},
@@ -23,23 +25,28 @@ use tao::{
     platform::windows::IconExtWindows,
     window::{Icon, Theme, UserAttentionType, WindowBuilder},
 };
+use uuid::Uuid;
 use wry::{
     NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
     http::Response,
 };
 
 use crate::{
+    chat::{ChatMessage, ChatStore, Group, dm_chat_id, group_chat_id},
     friends::{
         self, Book, DIRECTORY_REFRESH, DIRECTORY_RETRY, INVITE_LIFETIME, Inbox, Incoming, MailHistory, Me, Message,
         Status,
     },
     media::{Form, Preferences},
+    mesh::{MeshEvent, MeshPacket, PeerMesh, SyncMessage, call_id_hash},
     platform::{data_dir, open},
-    protocol::Invite,
     presence::{Presence, Status as PresenceStatus},
+    protocol::Invite,
+    screenshare::{ScreenBridge, ScreenSharer},
     session::{Event, Player, PlayerState, Session},
     setup,
     update::{self, Updater},
+    voice::{AudioDevice, VoiceEngine, VoicePrefs},
 };
 
 const VIEW: &str = "duolink://localhost/index.html";
@@ -268,6 +275,22 @@ enum Action {
     SetDiscord { on: bool },
     SetAutostart { on: bool },
     SetLanguage { lang: String },
+    OpenChat { chat_id: String },
+    CloseChat,
+    SendMessage { chat_id: String, body: String },
+    SendFile { chat_id: String, name: String, mime: String, data_b64: String },
+    CreateGroup { name: String, members: Vec<String> },
+    LeaveGroup { group_id: String },
+    CallStart { chat_id: String },
+    CallLeave,
+    CallToggleMute,
+    CallToggleDeafen,
+    CallSetPtt { pressed: bool },
+    CallToggleScreen,
+    CallScreenVolume { volume: f32 },
+    SetVoicePrefs { prefs: VoicePrefs },
+    RefreshDevices,
+    OpenAttachment { file: String },
     /// Tray click, tray menu or a second launch: bring the window back.
     #[serde(skip_deserializing)]
     Show,
@@ -277,12 +300,86 @@ enum Action {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct FriendView {
     id: String,
+    chat_id: String,
     name: String,
     tag: String,
     status: Status,
     sending: bool,
+    online: bool,
+    unread: u32,
+    last_preview: String,
+    last_ts: u64,
+    in_call: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupView {
+    id: String,
+    chat_id: String,
+    name: String,
+    member_count: usize,
+    unread: u32,
+    last_preview: String,
+    last_ts: u64,
+    in_call: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CallParticipantView {
+    id: String,
+    name: String,
+    is_self: bool,
+    muted: bool,
+    deafened: bool,
+    speaking: bool,
+    sharing: bool,
+    rtt_ms: Option<f64>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CallView {
+    call_id: String,
+    chat_id: String,
+    title: String,
+    muted: bool,
+    deafened: bool,
+    sharing: bool,
+    screen_url: Option<String>,
+    screen_sharer: Option<String>,
+    screen_width: u32,
+    screen_height: u32,
+    screen_fps: u32,
+    mic_level: f32,
+    self_speaking: bool,
+    participants: Vec<CallParticipantView>,
+}
+
+struct PeerCallState {
+    muted: bool,
+    deafened: bool,
+    sharing: bool,
+}
+
+struct ActiveCall {
+    call_id: String,
+    call_hash: u32,
+    chat_id: String,
+    title: String,
+    muted: bool,
+    deafened: bool,
+    peers: HashMap<[u8; 32], PeerCallState>,
+    screen_sharer: Option<[u8; 32]>,
+    screen_width: u32,
+    screen_height: u32,
+    screen_fps: u32,
+    voice: VoiceEngine,
+    sharer: Option<ScreenSharer>,
 }
 
 #[derive(Serialize)]
@@ -516,10 +613,27 @@ struct App {
     network: Option<&'static str>,
     me: MeView,
     friends: Vec<FriendView>,
+    groups: Vec<GroupView>,
+    active_chat: Option<String>,
+    messages: Vec<ChatMessage>,
+    call: Option<CallView>,
+    voice_prefs: VoicePrefs,
+    audio_inputs: Vec<AudioDevice>,
+    audio_outputs: Vec<AudioDevice>,
     invitations: Vec<Invitation>,
     host_for: Vec<HostFor>,
     looking_up: bool,
     saving_nick: bool,
+    #[serde(skip)]
+    chat: ChatStore,
+    #[serde(skip)]
+    mesh: Option<Arc<PeerMesh>>,
+    #[serde(skip)]
+    screen_bridge: Option<Arc<ScreenBridge>>,
+    #[serde(skip)]
+    active_call: Option<ActiveCall>,
+    #[serde(skip)]
+    last_knock: HashMap<[u8; 32], Instant>,
     #[serde(skip)]
     pending_nickname: Option<String>,
     #[serde(skip)]
@@ -603,6 +717,13 @@ impl App {
             }
         };
         let book = Book::load(&data);
+        let chat = ChatStore::open(&data)?;
+        let voice_prefs = load_voice_prefs(&data);
+        let (audio_inputs, audio_outputs) = crate::voice::list_devices();
+        let mesh = PeerMesh::start(identity.secret_bytes(), identity.public, wake.clone())
+            .ok()
+            .map(Arc::new);
+        let screen_bridge = ScreenBridge::start().ok().map(Arc::new);
         let presence = Presence::start();
         let next_announce = identity.chosen.then(Instant::now);
         let mut app = Self {
@@ -616,10 +737,22 @@ impl App {
             network: None,
             me: MeView { name: String::new(), tag: String::new(), chosen: false },
             friends: Vec::new(),
+            groups: Vec::new(),
+            active_chat: None,
+            messages: Vec::new(),
+            call: None,
+            voice_prefs,
+            audio_inputs,
+            audio_outputs,
             invitations: Vec::new(),
             host_for: Vec::new(),
             looking_up: false,
             saving_nick: false,
+            chat,
+            mesh,
+            screen_bridge,
+            active_call: None,
+            last_knock: HashMap::new(),
             pending_nickname: None,
             retry_nickname_at: None,
             nick_retry_count: 0,
@@ -713,28 +846,230 @@ impl App {
         }
     }
 
-    /// Mirrors identity and friends into the serialized state.
+    /// Mirrors identity, friends, groups, and active chat into the serialized state.
     fn sync(&mut self) {
         self.me = MeView {
             name: self.identity.name.clone(),
             tag: friends::tag_label(&self.identity.name, &self.identity.public),
             chosen: self.identity.chosen,
         };
+        let my_id = friends::short_id(&self.identity.public);
+        let summaries = self.chat.summaries(&my_id);
+        let online = self
+            .mesh
+            .as_ref()
+            .map(|m| m.online_peers())
+            .unwrap_or_default();
+        let active_call_chat = self.active_call.as_ref().map(|c| c.chat_id.as_str());
+
         self.friends = self
             .book
             .entries
             .iter()
             .filter_map(|f| {
                 let key = f.public()?;
+                let cid = dm_chat_id(&key);
+                let summary = summaries.get(&cid);
                 Some(FriendView {
                     id: f.id(),
+                    chat_id: cid.clone(),
                     name: f.name.clone(),
                     tag: friends::tag_label(&f.name, &key),
                     status: f.status.clone(),
                     sending: self.sending_requests.contains(&key),
+                    online: online.contains(&key),
+                    unread: summary.map_or(0, |s| s.unread),
+                    last_preview: summary.map_or_else(String::new, |s| s.last_preview.clone()),
+                    last_ts: summary.map_or(0, |s| s.last_ts),
+                    in_call: active_call_chat == Some(cid.as_str()),
                 })
             })
             .collect();
+
+        self.groups = self
+            .chat
+            .groups()
+            .into_iter()
+            .map(|g| {
+                let cid = g.chat_id();
+                let summary = summaries.get(&cid);
+                GroupView {
+                    id: g.id,
+                    chat_id: cid.clone(),
+                    name: g.name,
+                    member_count: g.members.len(),
+                    unread: summary.map_or(0, |s| s.unread),
+                    last_preview: summary.map_or_else(String::new, |s| s.last_preview.clone()),
+                    last_ts: summary.map_or(0, |s| s.last_ts),
+                    in_call: active_call_chat == Some(cid.as_str()),
+                }
+            })
+            .collect();
+
+        if let Some(cid) = &self.active_chat {
+            self.messages = self.chat.messages(cid, 150);
+        } else {
+            self.messages.clear();
+        }
+        self.sync_call_view();
+    }
+
+    fn sync_call_view(&mut self) {
+        let Some(call) = &self.active_call else {
+            self.call = None;
+            return;
+        };
+        let speaking = call.voice.speaking_peers();
+        let self_speaking = call.voice.self_speaking();
+        let mic_level = call.voice.mic_level();
+        let mut participants = Vec::with_capacity(call.peers.len() + 1);
+        participants.push(CallParticipantView {
+            id: friends::short_id(&self.identity.public),
+            name: self.identity.name.clone(),
+            is_self: true,
+            muted: call.muted,
+            deafened: call.deafened,
+            speaking: self_speaking,
+            sharing: call.sharer.is_some(),
+            rtt_ms: None,
+        });
+        for (key, st) in &call.peers {
+            let name = self
+                .book
+                .find(key)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| friends::short_id(key));
+            let rtt_ms = self.mesh.as_ref().and_then(|m| m.peer_rtt_ms(key));
+            participants.push(CallParticipantView {
+                id: friends::short_id(key),
+                name,
+                is_self: false,
+                muted: st.muted,
+                deafened: st.deafened,
+                speaking: speaking.contains(key),
+                sharing: st.sharing,
+                rtt_ms,
+            });
+        }
+        let screen_sharer = call.screen_sharer.map(|k| {
+            if k == self.identity.public {
+                self.identity.name.clone()
+            } else {
+                self.book
+                    .find(&k)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| friends::short_id(&k))
+            }
+        });
+        let screen_url = call
+            .screen_sharer
+            .filter(|k| *k != self.identity.public)
+            .and_then(|_| self.screen_bridge.as_ref().map(|b| b.url.clone()));
+        self.call = Some(CallView {
+            call_id: call.call_id.clone(),
+            chat_id: call.chat_id.clone(),
+            title: call.title.clone(),
+            muted: call.muted,
+            deafened: call.deafened,
+            sharing: call.sharer.is_some(),
+            screen_url,
+            screen_sharer,
+            screen_width: call.screen_width,
+            screen_height: call.screen_height,
+            screen_fps: call.screen_fps,
+            mic_level,
+            self_speaking,
+            participants,
+        });
+    }
+
+    fn peer_name(&self, key: &[u8; 32]) -> String {
+        if *key == self.identity.public {
+            return self.identity.name.clone();
+        }
+        self.book
+            .find(key)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| friends::short_id(key))
+    }
+
+    fn chat_recipients(&self, chat_id: &str) -> Vec<[u8; 32]> {
+        if let Some(short) = chat_id.strip_prefix("dm:") {
+            return self
+                .friend(short)
+                .map(|(_, k)| vec![k])
+                .unwrap_or_default();
+        }
+        if let Some(gid) = chat_id.strip_prefix("grp:")
+            && let Some(group) = self.chat.group(gid)
+        {
+            return group
+                .member_keys()
+                .into_iter()
+                .filter(|k| *k != self.identity.public)
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn chat_title(&self, chat_id: &str) -> String {
+        if let Some(short) = chat_id.strip_prefix("dm:") {
+            return self
+                .friend(short)
+                .map(|(f, _)| f.name)
+                .unwrap_or_else(|| short.to_owned());
+        }
+        if let Some(gid) = chat_id.strip_prefix("grp:")
+            && let Some(group) = self.chat.group(gid)
+        {
+            return group.name;
+        }
+        "Звонок".into()
+    }
+
+    fn knock_peer(&mut self, peer: [u8; 32], call_id: Option<String>, chat_id: Option<String>) {
+        let Some(mesh) = &self.mesh else { return };
+        if mesh.is_online(&peer) && call_id.is_none() {
+            return;
+        }
+        if self
+            .last_knock
+            .get(&peer)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            && call_id.is_none()
+        {
+            return;
+        }
+        self.last_knock.insert(peer, Instant::now());
+        let (addrs, cert_fp) = mesh.local_candidates();
+        self.tell(
+            &peer,
+            &Message::PeerKnock {
+                addrs,
+                cert_fp,
+                call_id,
+                chat_id,
+            },
+        );
+    }
+
+    fn stop_active_call(&mut self) {
+        if let Some(call) = self.active_call.take() {
+            if let Some(mesh) = &self.mesh {
+                mesh.set_voice_sink(None);
+                mesh.set_video_sink(None);
+                for peer in call.peers.keys() {
+                    mesh.send_packet(
+                        *peer,
+                        MeshPacket::CallLeave {
+                            call_id: call.call_id.clone(),
+                        },
+                    );
+                }
+            }
+            drop(call);
+        }
+        self.call = None;
     }
 
     fn tell(&self, to: &[u8; 32], message: &Message) {
@@ -908,6 +1243,102 @@ impl App {
                 self.invitations.retain(|invite| invite.id != id);
             }
             Message::InviteCancel { .. } => {}
+            Message::Chat { id, body, at } if is_friend => {
+                let cid = dm_chat_id(&from);
+                let msg = ChatMessage {
+                    id,
+                    chat_id: cid.clone(),
+                    sender: friends::short_id(&from),
+                    sender_name: self.peer_name(&from),
+                    ts: at,
+                    kind: "text".into(),
+                    body,
+                    meta: None,
+                };
+                if self.chat.insert_message(&msg).unwrap_or(false) {
+                    if self.active_chat.as_deref() == Some(cid.as_str()) {
+                        self.chat.mark_read(&cid, at);
+                    } else {
+                        crate::audio::play_chime();
+                    }
+                }
+            }
+            Message::GroupInvite { group_id, name, key, members } if is_friend => {
+                if let Ok(key_vec) = URL_SAFE_NO_PAD.decode(&key)
+                    && let Ok(key_arr) = <[u8; 32]>::try_from(key_vec.as_slice())
+                {
+                    let mut all_members = members;
+                    let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                    if !all_members.contains(&me_b64) {
+                        all_members.push(me_b64);
+                    }
+                    let group = Group {
+                        id: group_id,
+                        name: name.clone(),
+                        key: key_arr,
+                        members: all_members,
+                        created_at: time,
+                    };
+                    let _ = self.chat.upsert_group(&group);
+                    toast(view, &format!("Группа «{name}» добавлена."))?;
+                }
+            }
+            Message::GroupMsg { group_id, id, body, at } if is_friend => {
+                if self.chat.group(&group_id).is_some() {
+                    let cid = group_chat_id(&group_id);
+                    let msg = ChatMessage {
+                        id,
+                        chat_id: cid.clone(),
+                        sender: friends::short_id(&from),
+                        sender_name: self.peer_name(&from),
+                        ts: at,
+                        kind: "text".into(),
+                        body,
+                        meta: None,
+                    };
+                    if self.chat.insert_message(&msg).unwrap_or(false) {
+                        if self.active_chat.as_deref() == Some(cid.as_str()) {
+                            self.chat.mark_read(&cid, at);
+                        } else {
+                            crate::audio::play_chime();
+                        }
+                    }
+                }
+            }
+            Message::GroupLeave { group_id } if is_friend => {
+                let _ = self.chat.remove_group_member(&group_id, &URL_SAFE_NO_PAD.encode(from));
+            }
+            Message::PeerKnock { addrs, cert_fp, call_id, chat_id } if is_friend => {
+                if let Some(mesh) = &self.mesh {
+                    mesh.connect(from, addrs, cert_fp);
+                }
+                self.knock_peer(from, None, None);
+                if let Some(cid) = chat_id
+                    && call_id.is_some()
+                    && self.active_call.as_ref().is_none_or(|c| c.chat_id != cid)
+                {
+                    let who = self.peer_name(&from);
+                    let msg = ChatMessage {
+                        id: format!("call-{}", Uuid::new_v4().simple()),
+                        chat_id: cid.clone(),
+                        sender: friends::short_id(&from),
+                        sender_name: who.clone(),
+                        ts: friends::now(),
+                        kind: "call".into(),
+                        body: format!("{who} начал звонок"),
+                        meta: Some(cid),
+                    };
+                    let _ = self.chat.insert_message(&msg);
+                    self.attention = true;
+                    crate::audio::play_chime();
+                    toast(view, &format!("{who} зовёт в звонок"))?;
+                }
+            }
+            Message::Chat { .. }
+            | Message::GroupInvite { .. }
+            | Message::GroupMsg { .. }
+            | Message::GroupLeave { .. }
+            | Message::PeerKnock { .. } => {}
         }
         Ok(())
     }
@@ -1147,6 +1578,372 @@ impl App {
                     self.tell(&invitation.key, &Message::InviteDecline { at: invitation.at });
                 }
             }
+            Action::OpenChat { chat_id } => {
+                self.active_chat = Some(chat_id.clone());
+                let now = friends::now().max(self.chat.latest_ts(&chat_id));
+                self.chat.mark_read(&chat_id, now);
+                for peer in self.chat_recipients(&chat_id) {
+                    self.knock_peer(peer, None, None);
+                }
+                self.sync();
+            }
+            Action::CloseChat => {
+                self.active_chat = None;
+                self.messages.clear();
+            }
+            Action::SendMessage { chat_id, body } if self.identity.chosen => {
+                let body = body.trim().to_string();
+                if !body.is_empty() && body.len() <= 4000 {
+                    let id = Uuid::new_v4().simple().to_string();
+                    let ts = friends::now();
+                    let msg = ChatMessage {
+                        id: id.clone(),
+                        chat_id: chat_id.clone(),
+                        sender: friends::short_id(&self.identity.public),
+                        sender_name: self.identity.name.clone(),
+                        ts,
+                        kind: "text".into(),
+                        body: body.clone(),
+                        meta: None,
+                    };
+                    let _ = self.chat.insert_message(&msg);
+                    self.chat.mark_read(&chat_id, ts);
+                    let recipients = self.chat_recipients(&chat_id);
+                    for peer in recipients {
+                        let sent_p2p = self.mesh.as_ref().is_some_and(|m| {
+                            m.send_packet(
+                                peer,
+                                MeshPacket::Chat {
+                                    id: id.clone(),
+                                    chat_id: chat_id.clone(),
+                                    body: body.clone(),
+                                    ts,
+                                },
+                            )
+                        });
+                        if !sent_p2p {
+                            if let Some(gid) = chat_id.strip_prefix("grp:") {
+                                self.tell(
+                                    &peer,
+                                    &Message::GroupMsg {
+                                        group_id: gid.to_owned(),
+                                        id: id.clone(),
+                                        body: body.clone(),
+                                        at: ts,
+                                    },
+                                );
+                            } else {
+                                self.tell(
+                                    &peer,
+                                    &Message::Chat {
+                                        id: id.clone(),
+                                        body: body.clone(),
+                                        at: ts,
+                                    },
+                                );
+                            }
+                            self.knock_peer(peer, None, None);
+                        }
+                    }
+                    self.sync();
+                }
+            }
+            Action::SendFile { chat_id, name, mime, data_b64 } if self.identity.chosen => {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data_b64)
+                    && !bytes.is_empty()
+                    && bytes.len() <= 16 * 1024 * 1024
+                {
+                    let id = Uuid::new_v4().simple().to_string();
+                    let safe_ext = Path::new(&name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                        .unwrap_or("bin");
+                    let stored_name = format!("{id}.{safe_ext}");
+                    let dest = self.chat.attachments_dir().join(&stored_name);
+                    if fs::write(&dest, &bytes).is_ok() {
+                        let is_img = mime.starts_with("image/");
+                        let ts = friends::now();
+                        let msg = ChatMessage {
+                            id: id.clone(),
+                            chat_id: chat_id.clone(),
+                            sender: friends::short_id(&self.identity.public),
+                            sender_name: self.identity.name.clone(),
+                            ts,
+                            kind: if is_img { "image" } else { "file" }.into(),
+                            body: name.clone(),
+                            meta: Some(stored_name),
+                        };
+                        let _ = self.chat.insert_message(&msg);
+                        self.chat.mark_read(&chat_id, ts);
+                        let mut delivered = 0usize;
+                        for peer in self.chat_recipients(&chat_id) {
+                            if self.mesh.as_ref().is_some_and(|m| {
+                                m.send_packet(
+                                    peer,
+                                    MeshPacket::File {
+                                        id: id.clone(),
+                                        chat_id: chat_id.clone(),
+                                        name: name.clone(),
+                                        mime: mime.clone(),
+                                        ts,
+                                        data_b64: data_b64.clone(),
+                                    },
+                                )
+                            }) {
+                                delivered += 1;
+                            }
+                        }
+                        if delivered == 0 {
+                            toast(view, "Файл сохранён локально. Собеседник должен быть онлайн для P2P-передачи.")?;
+                        }
+                        self.sync();
+                    }
+                }
+            }
+            Action::CreateGroup { name, members } if self.identity.chosen => {
+                let name = name.trim().to_string();
+                if name.is_empty() || name.chars().count() > 32 {
+                    toast(view, "Название группы — от 1 до 32 символов.")?;
+                } else {
+                    let mut keys = Vec::new();
+                    let mut member_b64 = vec![URL_SAFE_NO_PAD.encode(self.identity.public)];
+                    for id in members {
+                        if let Some((_, key)) = self.friend(&id).filter(|(f, _)| f.status == Status::Friend) {
+                            let enc = URL_SAFE_NO_PAD.encode(key);
+                            if !member_b64.contains(&enc) {
+                                member_b64.push(enc);
+                                keys.push(key);
+                            }
+                        }
+                    }
+                    if keys.is_empty() {
+                        toast(view, "Выберите хотя бы одного друга.")?;
+                    } else {
+                        let group_id = Uuid::new_v4().simple().to_string();
+                        let mut key = [0u8; 32];
+                        rand::rngs::OsRng.fill_bytes(&mut key);
+                        let group = Group {
+                            id: group_id.clone(),
+                            name: name.clone(),
+                            key,
+                            members: member_b64.clone(),
+                            created_at: friends::now(),
+                        };
+                        let _ = self.chat.upsert_group(&group);
+                        let key_b64 = group.key_b64();
+                        for peer in keys {
+                            self.tell(
+                                &peer,
+                                &Message::GroupInvite {
+                                    group_id: group_id.clone(),
+                                    name: name.clone(),
+                                    key: key_b64.clone(),
+                                    members: member_b64.clone(),
+                                },
+                            );
+                        }
+                        self.active_chat = Some(group.chat_id());
+                        self.sync();
+                    }
+                }
+            }
+            Action::LeaveGroup { group_id } => {
+                if let Some(group) = self.chat.group(&group_id) {
+                    let cid = group.chat_id();
+                    for peer in group.member_keys() {
+                        if peer != self.identity.public {
+                            self.tell(&peer, &Message::GroupLeave { group_id: group_id.clone() });
+                        }
+                    }
+                    let _ = self.chat.delete_group(&group_id);
+                    if self.active_chat.as_deref() == Some(cid.as_str()) {
+                        self.active_chat = None;
+                    }
+                    if self.active_call.as_ref().is_some_and(|c| c.chat_id == cid) {
+                        self.stop_active_call();
+                    }
+                    self.sync();
+                }
+            }
+            Action::CallStart { chat_id } if self.identity.chosen => {
+                self.stop_active_call();
+                let Some(mesh) = self.mesh.clone() else {
+                    toast(view, "P2P-сеть недоступна.")?;
+                    return self.update(view);
+                };
+                let call_id = format!("call:{chat_id}");
+                let call_hash = call_id_hash(&call_id);
+                let title = self.chat_title(&chat_id);
+                let voice = VoiceEngine::start(mesh.clone(), call_hash, self.voice_prefs.clone());
+                let recipients = self.chat_recipients(&chat_id);
+                let mut online_peers = Vec::new();
+                for &peer in &recipients {
+                    if mesh.is_online(&peer) {
+                        online_peers.push(peer);
+                        mesh.send_packet(
+                            peer,
+                            MeshPacket::CallJoin {
+                                call_id: call_id.clone(),
+                                chat_id: chat_id.clone(),
+                            },
+                        );
+                    }
+                    self.knock_peer(peer, Some(call_id.clone()), Some(chat_id.clone()));
+                }
+                voice.set_peers(online_peers);
+
+                if let Some(bridge) = self.screen_bridge.clone() {
+                    let expected_hash = call_hash;
+                    mesh.set_video_sink(Some(Arc::new(move |_from, hash, _fid, keyframe, ts_ms, data| {
+                        if hash == expected_hash {
+                            bridge.push_frame(keyframe, ts_ms, 1920, 1080, &data);
+                        }
+                    })));
+                }
+
+                self.active_call = Some(ActiveCall {
+                    call_id,
+                    call_hash,
+                    chat_id: chat_id.clone(),
+                    title,
+                    muted: false,
+                    deafened: false,
+                    peers: HashMap::new(),
+                    screen_sharer: None,
+                    screen_width: 1920,
+                    screen_height: 1080,
+                    screen_fps: 60,
+                    voice,
+                    sharer: None,
+                });
+                self.sync();
+            }
+            Action::CallLeave => {
+                self.stop_active_call();
+                self.sync();
+            }
+            Action::CallToggleMute => {
+                if let Some(call) = self.active_call.as_mut() {
+                    call.muted = !call.muted;
+                    call.voice.set_muted(call.muted);
+                    if let Some(mesh) = &self.mesh {
+                        for peer in call.peers.keys() {
+                            mesh.send_packet(
+                                *peer,
+                                MeshPacket::CallState {
+                                    call_id: call.call_id.clone(),
+                                    muted: call.muted,
+                                    deafened: call.deafened,
+                                    sharing: call.sharer.is_some(),
+                                },
+                            );
+                        }
+                    }
+                }
+                self.sync_call_view();
+            }
+            Action::CallToggleDeafen => {
+                if let Some(call) = self.active_call.as_mut() {
+                    call.deafened = !call.deafened;
+                    call.voice.set_deafened(call.deafened);
+                    if let Some(mesh) = &self.mesh {
+                        for peer in call.peers.keys() {
+                            mesh.send_packet(
+                                *peer,
+                                MeshPacket::CallState {
+                                    call_id: call.call_id.clone(),
+                                    muted: call.muted,
+                                    deafened: call.deafened,
+                                    sharing: call.sharer.is_some(),
+                                },
+                            );
+                        }
+                    }
+                }
+                self.sync_call_view();
+            }
+            Action::CallSetPtt { pressed } => {
+                if let Some(call) = self.active_call.as_ref() {
+                    call.voice.set_ptt_pressed(pressed);
+                }
+                return Ok(());
+            }
+            Action::CallToggleScreen => {
+                if let Some(call) = self.active_call.as_mut() {
+                    if call.sharer.take().is_some() {
+                        if call.screen_sharer == Some(self.identity.public) {
+                            call.screen_sharer = None;
+                        }
+                        if let Some(mesh) = &self.mesh {
+                            for peer in call.peers.keys() {
+                                mesh.send_packet(
+                                    *peer,
+                                    MeshPacket::ScreenStop {
+                                        call_id: call.call_id.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    } else if let Some(mesh) = self.mesh.clone() {
+                        let viewers: Vec<[u8; 32]> = call.peers.keys().copied().collect();
+                        match ScreenSharer::start(mesh.clone(), call.call_hash, viewers) {
+                            Ok(sharer) => {
+                                let (w, h, fps) = (sharer.width, sharer.height, sharer.fps);
+                                call.screen_width = w;
+                                call.screen_height = h;
+                                call.screen_fps = fps;
+                                call.screen_sharer = Some(self.identity.public);
+                                call.sharer = Some(sharer);
+                                for peer in call.peers.keys() {
+                                    mesh.send_packet(
+                                        *peer,
+                                        MeshPacket::ScreenStart {
+                                            call_id: call.call_id.clone(),
+                                            width: w,
+                                            height: h,
+                                            fps,
+                                        },
+                                    );
+                                }
+                            }
+                            Err(error) => toast(view, &format!("Не удалось запустить демку: {error:#}"))?,
+                        }
+                    }
+                }
+                self.sync_call_view();
+            }
+            Action::CallScreenVolume { volume } => {
+                if let Some(call) = self.active_call.as_ref() {
+                    call.voice.set_screen_volume(volume);
+                }
+                return Ok(());
+            }
+            Action::SetVoicePrefs { prefs } => {
+                self.voice_prefs = prefs.clone();
+                let _ = save_voice_prefs(&self.data, &prefs);
+                if let Some(call) = self.active_call.as_ref() {
+                    call.voice.set_prefs(prefs);
+                }
+            }
+            Action::RefreshDevices => {
+                let (ins, outs) = crate::voice::list_devices();
+                self.audio_inputs = ins;
+                self.audio_outputs = outs;
+            }
+            Action::OpenAttachment { file } => {
+                if !file.is_empty()
+                    && !file.contains('/')
+                    && !file.contains('\\')
+                    && !file.contains("..")
+                {
+                    let full = self.chat.attachments_dir().join(&file);
+                    if full.is_file() {
+                        open_or_toast(view, full.as_os_str())?;
+                    }
+                }
+                return Ok(());
+            }
             _ => {}
         }
         self.session_active.store(self.active(), Ordering::Relaxed);
@@ -1192,7 +1989,7 @@ impl App {
         let (guest_struct, guest_latency, _) = self.guest.poll(false);
         let (setup_struct, _, setup_done) = self.setup.poll(false);
         let mut structural = host_struct || guest_struct || setup_struct;
-        let latency_changed = host_latency || guest_latency;
+        let mut latency_changed = host_latency || guest_latency;
         let mut friends_dirty = false;
 
         if let Some(updater) = &self.updater {
@@ -1423,6 +2220,282 @@ impl App {
             structural = true;
         }
 
+        if let Some(mesh) = self.mesh.clone() {
+            let mesh_events = mesh.drain_events();
+            for ev in mesh_events {
+                match ev {
+                    MeshEvent::PeerConnected(peer) => {
+                        friends_dirty = true;
+                        structural = true;
+                        // Gossip sync for DM and any shared groups.
+                        let dm = dm_chat_id(&peer);
+                        let after = self.chat.latest_ts(&dm).saturating_sub(60);
+                        mesh.send_packet(peer, MeshPacket::SyncReq { chat_id: dm, after_ts: after });
+                        for g in self.chat.groups() {
+                            if g.member_keys().contains(&peer) {
+                                let cid = g.chat_id();
+                                let after = self.chat.latest_ts(&cid).saturating_sub(60);
+                                mesh.send_packet(peer, MeshPacket::SyncReq { chat_id: cid, after_ts: after });
+                            }
+                        }
+                        let call_info = self
+                            .active_call
+                            .as_ref()
+                            .map(|c| (c.call_id.clone(), c.chat_id.clone()));
+                        if let Some((call_id, chat_id)) = call_info
+                            && self.chat_recipients(&chat_id).contains(&peer)
+                        {
+                            mesh.send_packet(peer, MeshPacket::CallJoin { call_id, chat_id });
+                        }
+                    }
+                    MeshEvent::PeerDisconnected(peer) => {
+                        friends_dirty = true;
+                        structural = true;
+                        if let Some(call) = self.active_call.as_mut()
+                            && call.peers.remove(&peer).is_some()
+                        {
+                            let list: Vec<[u8; 32]> = call.peers.keys().copied().collect();
+                            call.voice.set_peers(list.clone());
+                            if let Some(s) = &call.sharer {
+                                s.set_viewers(list);
+                            }
+                            if call.screen_sharer == Some(peer) {
+                                call.screen_sharer = None;
+                            }
+                        }
+                    }
+                    MeshEvent::Packet { from, packet } => {
+                        match packet {
+                            MeshPacket::Chat { id, chat_id, body, ts } => {
+                                let cid = if chat_id.starts_with("grp:") {
+                                    chat_id
+                                } else {
+                                    dm_chat_id(&from)
+                                };
+                                let msg = ChatMessage {
+                                    id,
+                                    chat_id: cid.clone(),
+                                    sender: friends::short_id(&from),
+                                    sender_name: self.peer_name(&from),
+                                    ts,
+                                    kind: "text".into(),
+                                    body,
+                                    meta: None,
+                                };
+                                if self.chat.insert_message(&msg).unwrap_or(false) {
+                                    if self.active_chat.as_deref() == Some(cid.as_str()) {
+                                        self.chat.mark_read(&cid, ts);
+                                    } else {
+                                        crate::audio::play_chime();
+                                    }
+                                    friends_dirty = true;
+                                    structural = true;
+                                }
+                            }
+                            MeshPacket::File { id, chat_id, name, mime, ts, data_b64 } => {
+                                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data_b64)
+                                    && !bytes.is_empty()
+                                    && bytes.len() <= 16 * 1024 * 1024
+                                {
+                                    let safe_ext = Path::new(&name)
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                                        .unwrap_or("bin");
+                                    let stored = format!("{id}.{safe_ext}");
+                                    if fs::write(self.chat.attachments_dir().join(&stored), &bytes).is_ok() {
+                                        let cid = if chat_id.starts_with("grp:") {
+                                            chat_id
+                                        } else {
+                                            dm_chat_id(&from)
+                                        };
+                                        let msg = ChatMessage {
+                                            id,
+                                            chat_id: cid.clone(),
+                                            sender: friends::short_id(&from),
+                                            sender_name: self.peer_name(&from),
+                                            ts,
+                                            kind: if mime.starts_with("image/") { "image" } else { "file" }.into(),
+                                            body: name,
+                                            meta: Some(stored),
+                                        };
+                                        if self.chat.insert_message(&msg).unwrap_or(false) {
+                                            if self.active_chat.as_deref() == Some(cid.as_str()) {
+                                                self.chat.mark_read(&cid, ts);
+                                            }
+                                            friends_dirty = true;
+                                            structural = true;
+                                        }
+                                    }
+                                }
+                            }
+                            MeshPacket::SyncReq { chat_id, after_ts } => {
+                                let cid = if chat_id.starts_with("grp:") {
+                                    chat_id
+                                } else {
+                                    dm_chat_id(&from)
+                                };
+                                let list: Vec<SyncMessage> = self
+                                    .chat
+                                    .messages_since(&cid, after_ts, 80)
+                                    .into_iter()
+                                    .filter(|m| m.kind == "text")
+                                    .map(|m| SyncMessage {
+                                        id: m.id,
+                                        sender: m.sender,
+                                        sender_name: m.sender_name,
+                                        ts: m.ts,
+                                        kind: m.kind,
+                                        body: m.body,
+                                        meta: m.meta,
+                                    })
+                                    .collect();
+                                if !list.is_empty() {
+                                    mesh.send_packet(
+                                        from,
+                                        MeshPacket::SyncBatch {
+                                            chat_id: cid,
+                                            messages: list,
+                                        },
+                                    );
+                                }
+                            }
+                            MeshPacket::SyncBatch { chat_id, messages } => {
+                                let cid = if chat_id.starts_with("grp:") {
+                                    chat_id
+                                } else {
+                                    dm_chat_id(&from)
+                                };
+                                let mut added = false;
+                                for m in messages {
+                                    let msg = ChatMessage {
+                                        id: m.id,
+                                        chat_id: cid.clone(),
+                                        sender: m.sender,
+                                        sender_name: m.sender_name,
+                                        ts: m.ts,
+                                        kind: m.kind,
+                                        body: m.body,
+                                        meta: m.meta,
+                                    };
+                                    added |= self.chat.insert_message(&msg).unwrap_or(false);
+                                }
+                                if added {
+                                    friends_dirty = true;
+                                    structural = true;
+                                }
+                            }
+                            MeshPacket::CallJoin { call_id, .. } => {
+                                if let Some(call) = self.active_call.as_mut()
+                                    && call.call_id == call_id
+                                {
+                                    let is_new = !call.peers.contains_key(&from);
+                                    call.peers.entry(from).or_insert(PeerCallState {
+                                        muted: false,
+                                        deafened: false,
+                                        sharing: false,
+                                    });
+                                    let list: Vec<[u8; 32]> = call.peers.keys().copied().collect();
+                                    call.voice.set_peers(list.clone());
+                                    if let Some(s) = &call.sharer {
+                                        s.set_viewers(list);
+                                        mesh.send_packet(
+                                            from,
+                                            MeshPacket::ScreenStart {
+                                                call_id: call.call_id.clone(),
+                                                width: s.width,
+                                                height: s.height,
+                                                fps: s.fps,
+                                            },
+                                        );
+                                    }
+                                    if is_new {
+                                        mesh.send_packet(
+                                            from,
+                                            MeshPacket::CallJoin {
+                                                call_id: call.call_id.clone(),
+                                                chat_id: call.chat_id.clone(),
+                                            },
+                                        );
+                                    }
+                                    structural = true;
+                                }
+                            }
+                            MeshPacket::CallLeave { call_id } => {
+                                if let Some(call) = self.active_call.as_mut()
+                                    && call.call_id == call_id
+                                    && call.peers.remove(&from).is_some()
+                                {
+                                    let list: Vec<[u8; 32]> = call.peers.keys().copied().collect();
+                                    call.voice.set_peers(list.clone());
+                                    if let Some(s) = &call.sharer {
+                                        s.set_viewers(list);
+                                    }
+                                    if call.screen_sharer == Some(from) {
+                                        call.screen_sharer = None;
+                                    }
+                                    structural = true;
+                                }
+                            }
+                            MeshPacket::CallState { call_id, muted, deafened, sharing } => {
+                                if let Some(call) = self.active_call.as_mut()
+                                    && call.call_id == call_id
+                                    && let Some(p) = call.peers.get_mut(&from)
+                                {
+                                    p.muted = muted;
+                                    p.deafened = deafened;
+                                    p.sharing = sharing;
+                                    structural = true;
+                                }
+                            }
+                            MeshPacket::ScreenStart { call_id, width, height, fps } => {
+                                if let Some(call) = self.active_call.as_mut()
+                                    && call.call_id == call_id
+                                {
+                                    call.screen_sharer = Some(from);
+                                    call.screen_width = width;
+                                    call.screen_height = height;
+                                    call.screen_fps = fps;
+                                    if let Some(p) = call.peers.get_mut(&from) {
+                                        p.sharing = true;
+                                    }
+                                    mesh.send_packet(from, MeshPacket::ScreenKeyframeReq { call_id });
+                                    structural = true;
+                                }
+                            }
+                            MeshPacket::ScreenStop { call_id } => {
+                                if let Some(call) = self.active_call.as_mut()
+                                    && call.call_id == call_id
+                                {
+                                    if call.screen_sharer == Some(from) {
+                                        call.screen_sharer = None;
+                                    }
+                                    if let Some(p) = call.peers.get_mut(&from) {
+                                        p.sharing = false;
+                                    }
+                                    structural = true;
+                                }
+                            }
+                            MeshPacket::ScreenKeyframeReq { call_id } => {
+                                if let Some(call) = self.active_call.as_ref()
+                                    && call.call_id == call_id
+                                    && let Some(s) = &call.sharer
+                                {
+                                    s.request_keyframe();
+                                }
+                            }
+                            MeshPacket::Typing { .. } | MeshPacket::Relay { .. } => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.active_call.is_some() {
+            self.sync_call_view();
+            latency_changed |= true;
+        }
+
         if friends_dirty {
             self.sync();
         }
@@ -1447,9 +2520,13 @@ impl App {
         self.host.session.is_some()
             || self.guest.session.is_some()
             || self.setup.session.is_some()
+            || self.active_call.is_some()
     }
 
     fn shutdown(&mut self) {
+        self.stop_active_call();
+        self.mesh = None;
+        self.screen_bridge = None;
         self.prefetch_cancel.store(true, Ordering::Relaxed);
         if let Some(updater) = self.updater.as_mut() {
             updater.stop();
@@ -1510,7 +2587,34 @@ fn open_or_toast(view: &WebView, target: &OsStr) -> Result<()> {
     Ok(())
 }
 
-fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
+fn asset(path: &str, attachments: &Path) -> Response<Cow<'static, [u8]>> {
+    if let Some(file) = path.strip_prefix("/att/") {
+        if !file.is_empty()
+            && !file.contains('/')
+            && !file.contains('\\')
+            && !file.contains("..")
+            && let Ok(bytes) = fs::read(attachments.join(file))
+        {
+            let ct = match Path::new(file)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("png") => "image/png",
+                Some("jpg" | "jpeg") => "image/jpeg",
+                Some("webp") => "image/webp",
+                Some("gif") => "image/gif",
+                _ => "application/octet-stream",
+            };
+            return Response::builder()
+                .header("Content-Type", ct)
+                .header("X-Content-Type-Options", "nosniff")
+                .body(Cow::Owned(bytes))
+                .unwrap();
+        }
+        return Response::builder().status(404).body(Cow::Borrowed(&[][..])).unwrap();
+    }
     let (content_type, body): (&str, &'static [u8]) = match path {
         "/index.html" => ("text/html; charset=utf-8", include_bytes!("ui/index.html")),
         "/style.css" => ("text/css; charset=utf-8", include_bytes!("ui/style.css")),
@@ -1541,6 +2645,20 @@ fn save_discord_pref(data: &Path, on: bool) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(data)?;
     serde_json::to_writer(&mut file, &serde_json::json!({ "discord": on }))?;
     file.persist(data.join("prefs.json"))?;
+    Ok(())
+}
+
+fn load_voice_prefs(data: &Path) -> VoicePrefs {
+    fs::read(data.join("voice.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_voice_prefs(data: &Path, prefs: &VoicePrefs) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(data)?;
+    serde_json::to_writer_pretty(&mut file, prefs)?;
+    file.persist(data.join("voice.json"))?;
     Ok(())
 }
 
@@ -1579,6 +2697,8 @@ pub fn run(hidden: bool) -> Result<()> {
     });
     // The update check runs while the window and WebView2 start.
     let updater = Updater::start(wake.clone());
+    let attachments_dir = data.join("attachments");
+    let _ = fs::create_dir_all(&attachments_dir);
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_additional_browser_args(BROWSER_ARGS)
         .with_background_color((11, 11, 12, 255))
@@ -1589,10 +2709,12 @@ pub fn run(hidden: bool) -> Result<()> {
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_drag_drop_handler(|_| true)
         .with_navigation_handler(|url| url == VIEW || url == WINDOWS_VIEW)
-        .with_custom_protocol("duolink".into(), |_, request| asset(request.uri().path()))
+        .with_custom_protocol("duolink".into(), move |_, request| {
+            asset(request.uri().path(), &attachments_dir)
+        })
         .with_ipc_handler(move |request| {
             if matches!(request.uri().to_string().as_str(), VIEW | WINDOWS_VIEW)
-                && request.body().len() < 4096
+                && request.body().len() < 24 * 1024 * 1024
                 && let Ok(action) = serde_json::from_str(request.body())
             {
                 let _ = proxy.send_event(action);

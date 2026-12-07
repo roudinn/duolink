@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/style.css">
@@ -20,6 +20,17 @@
     <symbol id="i-chevron-down" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></symbol>
     <symbol id="i-back" viewBox="0 0 24 24"><path d="M20 12H4m6-6-6 6 6 6"/></symbol>
     <symbol id="i-paste" viewBox="0 0 24 24"><rect x="5.5" y="5" width="13" height="15.5" rx="3"/><path d="M9 5V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><path d="M6.6 10.8a15 15 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.24 11.4 11.4 0 0 0 3.6.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1 11.4 11.4 0 0 0 .57 3.6 1 1 0 0 1-.25 1z"/></symbol>
+    <symbol id="i-hangup" viewBox="0 0 24 24"><path d="M22 16.9v-1.8a2 2 0 0 0-1.1-1.8 18.6 18.6 0 0 0-17.8 0A2 2 0 0 0 2 15.1v1.8a1 1 0 0 0 1.2 1l3.6-.7a1 1 0 0 0 .8-1v-1.7a12.5 12.5 0 0 1 8.8 0v1.7a1 1 0 0 0 .8 1l3.6.7a1 1 0 0 0 1.2-1z"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3m-3 0h6"/></symbol>
+    <symbol id="i-mic-off" viewBox="0 0 24 24"><path d="M15 9V6a3 3 0 0 0-5.1-2.1M9 9v2a3 3 0 0 0 5.1 2.1M5 11a7 7 0 0 0 11.9 5M12 18v3m-3 0h6M3 3l18 18"/></symbol>
+    <symbol id="i-headset" viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 16 0v5a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3M4 13h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-screen" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8m-4-4v4"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></symbol>
+    <symbol id="i-gamepad" viewBox="0 0 24 24"><rect x="2.5" y="7" width="19" height="10" rx="5"/><path d="M8 10v4m-2-2h4m5.5-1h.01M17.5 13h.01"/></symbol>
+    <symbol id="i-fullscreen" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3v4m0 10v4M3 12h4m10 0h4m-2.6-6.4-2.8 2.8m-7.2 7.2-2.8 2.8m0-12.8 2.8 2.8m7.2 7.2 2.8 2.8"/></symbol>
   </svg>
 
   <header class="bar">
@@ -33,8 +44,104 @@
   </header>
 
   <div class="layout">
+    <!-- Left Rail: Play + Groups + Friends + Call Dock -->
+    <aside id="friends" class="panel" aria-labelledby="friends-title" hidden>
+      <div class="rail-head">
+        <button type="button" id="play-nav" class="nav-pill is-active" data-action="go_play">
+          <svg aria-hidden="true"><use href="#i-gamepad"/></svg><span>Играть</span>
+        </button>
+        <button type="button" id="new-group-btn" class="round" data-action="open_group_modal" title="Создать группу" aria-label="Создать группу" hidden>
+          <svg aria-hidden="true"><use href="#i-plus"/></svg>
+        </button>
+      </div>
+      <h2 id="friends-title" class="panel-title sr-only" tabindex="-1">Друзья</h2>
+
+      <form id="nick-form" class="panel-body stack" hidden>
+        <label for="nick-input" class="field-label">Ваш ник</label>
+        <input id="nick-input" class="field" maxlength="16" placeholder="ник" autocomplete="off" spellcheck="false" aria-describedby="nick-hint">
+        <p id="nick-hint" class="hint">3–16 символов. Латиница, цифры, _ . -</p>
+        <button type="submit" class="btn primary block">Сохранить ник</button>
+      </form>
+
+      <div id="friends-content" class="panel-content" hidden>
+        <div class="panel-body">
+          <div id="group-sections" class="stack"></div>
+          <div id="friend-sections" class="stack"></div>
+          <p id="friends-empty" class="empty muted" hidden>Пока никого. Отправьте другу свой ник — он внизу, нажмите, чтобы скопировать.</p>
+        </div>
+
+        <div id="call-dock" class="call-dock" hidden>
+          <div class="call-dock-info">
+            <span class="dot live"></span>
+            <span id="call-dock-title" class="call-dock-title"></span>
+          </div>
+          <div class="call-dock-actions">
+            <button type="button" id="dock-mute" class="round small" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
+            <button type="button" id="dock-deafen" class="round small" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
+            <button type="button" class="round small danger" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
+          </div>
+        </div>
+
+        <div class="panel-foot">
+          <form id="add-form" class="inline-form">
+            <input id="add-input" class="field" placeholder="ник#0000 или DLF-…" autocomplete="off" spellcheck="false" maxlength="200" aria-label="Ник с тегом или код друга">
+            <button type="submit" id="add-button" class="btn">Добавить</button>
+          </form>
+          <button type="button" id="me-chip" class="me-chip" data-action="copy_handle" title="Скопировать свой ник">
+            <span id="me-avatar" class="avatar small" aria-hidden="true"></span>
+            <span class="me-name"><b id="me-name"></b><span id="me-tag" class="tag"></span></span>
+            <svg aria-hidden="true"><use href="#i-copy"/></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
     <main>
       <div id="invites" class="view notices" aria-label="Приглашения" hidden></div>
+
+      <!-- Chat / Voice / 1080p60 Screen Share -->
+      <section id="chat" class="chat-view" hidden>
+        <header class="chat-head">
+          <button type="button" id="chat-back" class="round" data-action="go_play" aria-label="Назад"><svg aria-hidden="true"><use href="#i-back"/></svg></button>
+          <span id="chat-avatar" class="avatar small" aria-hidden="true"></span>
+          <div class="chat-head-who">
+            <h2 id="chat-title"></h2>
+            <small id="chat-sub" class="muted"></small>
+          </div>
+          <div class="chat-head-tools">
+            <button type="button" id="chat-call-btn" class="round" data-action="chat_call" title="Позвонить" aria-label="Позвонить"><svg aria-hidden="true"><use href="#i-phone"/></svg></button>
+            <button type="button" id="chat-game-btn" class="round" data-action="chat_invite_game" title="Позвать в игру" aria-label="Позвать в игру"><svg aria-hidden="true"><use href="#i-gamepad"/></svg></button>
+            <button type="button" id="chat-leave-group" class="round" data-action="chat_leave_group" title="Выйти из группы" aria-label="Выйти из группы" hidden><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+          </div>
+        </header>
+
+        <div id="call-stage" class="call-stage" hidden>
+          <div id="screen-wrap" class="screen-wrap" hidden>
+            <canvas id="screen-canvas" width="1920" height="1080"></canvas>
+            <div class="screen-bar">
+              <span id="screen-label" class="screen-label"></span>
+              <input id="screen-vol" type="range" min="0" max="200" value="100" title="Громкость демки" aria-label="Громкость демки">
+              <button type="button" class="round small" data-action="screen_fullscreen" title="На весь экран" aria-label="На весь экран"><svg aria-hidden="true"><use href="#i-fullscreen"/></svg></button>
+            </div>
+          </div>
+          <div id="call-grid" class="call-grid"></div>
+          <div class="call-controls">
+            <button type="button" id="call-mute" class="round" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
+            <button type="button" id="call-screen" class="round" data-action="call_toggle_screen" title="Демка экрана 1080p60" aria-label="Демка экрана"><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
+            <button type="button" id="call-noise" class="round" data-action="toggle_noise_quick" title="Шумодав (как Krisp)" aria-label="Шумодав"><svg aria-hidden="true"><use href="#i-spark"/></svg></button>
+            <button type="button" class="round danger" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
+          </div>
+        </div>
+
+        <div id="chat-messages" class="chat-messages"></div>
+
+        <form id="chat-composer" class="chat-composer">
+          <input id="chat-file" type="file" hidden>
+          <button type="button" class="round small" data-action="pick_file" title="Отправить файл или картинку (P2P)" aria-label="Прикрепить файл"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
+          <input id="chat-input" class="chat-input" placeholder="Сообщение…" autocomplete="off" maxlength="4000">
+          <button type="submit" id="chat-send" class="round small primary-icon" title="Отправить" aria-label="Отправить"><svg aria-hidden="true"><use href="#i-send"/></svg></button>
+        </form>
+      </section>
 
       <!-- Play -->
       <section id="play" class="view">
@@ -97,38 +204,27 @@
         </div>
       </section>
     </main>
-
-    <!-- Friends -->
-    <aside id="friends" class="panel" aria-labelledby="friends-title" hidden>
-      <h2 id="friends-title" class="panel-title" tabindex="-1">Друзья</h2>
-
-      <form id="nick-form" class="panel-body stack" hidden>
-        <label for="nick-input" class="field-label">Ваш ник</label>
-        <input id="nick-input" class="field" maxlength="16" placeholder="ник" autocomplete="off" spellcheck="false" aria-describedby="nick-hint">
-        <p id="nick-hint" class="hint">3–16 символов. Латиница, цифры, _ . -</p>
-        <button type="submit" class="btn primary block">Сохранить ник</button>
-      </form>
-
-      <div id="friends-content" class="panel-content" hidden>
-        <div class="panel-body">
-          <div id="friend-sections" class="stack"></div>
-          <p id="friends-empty" class="empty muted" hidden>Пока никого. Отправьте другу свой ник — он внизу, нажмите, чтобы скопировать.</p>
-        </div>
-
-        <div class="panel-foot">
-          <form id="add-form" class="inline-form">
-            <input id="add-input" class="field" placeholder="ник#0000 или DLF-…" autocomplete="off" spellcheck="false" maxlength="200" aria-label="Ник с тегом или код друга">
-            <button type="submit" id="add-button" class="btn">Добавить</button>
-          </form>
-          <button type="button" id="me-chip" class="me-chip" data-action="copy_handle" title="Скопировать свой ник">
-            <span id="me-avatar" class="avatar small" aria-hidden="true"></span>
-            <span class="me-name"><b id="me-name"></b><span id="me-tag" class="tag"></span></span>
-            <svg aria-hidden="true"><use href="#i-copy"/></svg>
-          </button>
-        </div>
-      </div>
-    </aside>
   </div>
+
+  <dialog id="group-modal" aria-labelledby="group-modal-title">
+    <form id="group-form" class="settings-panel">
+      <header>
+        <h2 id="group-modal-title">Новая группа</h2>
+        <button type="button" class="round" data-action="close_group_modal" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+      </header>
+      <div class="sheet">
+        <div class="group">
+          <div class="row">
+            <label for="group-name" class="label">Название</label>
+            <input id="group-name" class="inline" maxlength="32" placeholder="Кооп" autocomplete="off">
+          </div>
+        </div>
+        <p class="section">Участники</p>
+        <div id="group-member-list" class="group"></div>
+        <button type="submit" class="btn primary block">Создать группу</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="settings" aria-labelledby="settings-title">
     <div class="settings-panel">
@@ -173,6 +269,25 @@
           <label class="row"><span class="label">Плавный вывод</span><input id="smooth" type="checkbox" role="switch"></label>
           <label class="row"><span class="label">Разрешить декодирование на CPU</span><input id="software_decode" type="checkbox" role="switch"></label>
           <label class="row"><span class="label">Статистика трансляции</span><input id="stats" type="checkbox" role="switch"></label>
+        </div>
+
+        <p class="section">Голос</p>
+        <div class="group">
+          <div class="row">
+            <label for="voice-input" class="label">Микрофон</label>
+            <span class="select-wrap wide-select"><select id="voice-input" class="inline"></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
+          </div>
+          <div class="row">
+            <label for="voice-output" class="label">Вывод</label>
+            <span class="select-wrap wide-select"><select id="voice-output" class="inline"></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
+          </div>
+          <div class="row">
+            <label for="voice-noise" class="label">Шумодав</label>
+            <span class="select-wrap wide-select"><select id="voice-noise" class="inline"><option value="strong">Усиленный (Krisp)</option><option value="standard">Стандарт (RNNoise)</option><option value="off">Выкл</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
+          </div>
+          <label class="row"><span class="row-text"><span class="label">Эхоподавление (AEC)</span><small>Вырезает звук колонок из микрофона</small></span><input id="voice-aec" type="checkbox" role="switch"></label>
+          <label class="row"><span class="row-text"><span class="label">Push-to-Talk</span><small>Говорить при зажатой клавише V</small></span><input id="voice-ptt" type="checkbox" role="switch"></label>
+          <div class="row"><span class="label">Уровень микрофона</span><div class="meter"><div id="voice-meter-fill" class="meter-fill"></div></div></div>
         </div>
 
         <p class="section">Система</p>
