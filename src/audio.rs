@@ -7,42 +7,52 @@
 //! tunnel. Updated guests get low-delay Opus. Older guests receive PCM.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     mem::size_of,
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
-use opusic_c::{Application, Bitrate, Channels, Decoder, Encoder, ErrorCode, SampleRate};
+use opusic_c::{Application, Bitrate, Channels, Decoder, Encoder, ErrorCode, SampleRate, Signal};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
+        Foundation::{CloseHandle, HANDLE, PROPERTYKEY, RPC_E_CHANGED_MODE, WAIT_OBJECT_0},
         Media::Audio::{
             AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
             AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
             AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-            AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+            AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, DEVICE_STATE,
+            EDataFlow, ERole, IActivateAudioInterfaceAsyncOperation,
             IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-            IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
-            eConsole, eRender,
+            IAudioCaptureClient, IAudioClient, IAudioClient3, IAudioRenderClient, IMMDeviceEnumerator,
+            IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
         },
         System::{
-            Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, StructuredStorage::PROPVARIANT},
-            Diagnostics::ToolHelp::{
-                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+            Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+                CoUninitialize, StructuredStorage::PROPVARIANT,
             },
-            Threading::{CreateEventW, GetCurrentProcessId, SetEvent, WaitForSingleObject},
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            Threading::{
+                AVRT_PRIORITY_CRITICAL, AvRevertMmThreadCharacteristics,
+                AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority, CreateEventW,
+                GetCurrentProcessId, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+            },
         },
     },
-    core::{HRESULT, IUnknown, Interface, Ref, implement},
+    core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, Ref, implement, w},
 };
 
 use crate::platform::prioritize_thread;
@@ -66,6 +76,65 @@ const VOICE: [&str; 6] = [
     "telegram.exe",
 ];
 
+// platform: windows
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+    GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+// platform: windows
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn enter() -> Result<Self> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self(true))
+        } else if hr == RPC_E_CHANGED_MODE {
+            // Caller already initialized COM on this thread (e.g. STA).
+            Ok(Self(false))
+        } else {
+            Err(windows::core::Error::from(hr).into())
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+// platform: windows
+struct MmcssGuard(Option<HANDLE>);
+
+impl MmcssGuard {
+    fn enter() -> Self {
+        let mut index = 0u32;
+        if let Ok(handle) = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut index) } {
+            unsafe {
+                let _ = AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL);
+            }
+            Self(Some(handle))
+        } else {
+            prioritize_thread();
+            Self(None)
+        }
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(handle);
+            }
+        }
+    }
+}
+
 fn format() -> WAVEFORMATEX {
     WAVEFORMATEX {
         wFormatTag: 1, // WAVE_FORMAT_PCM
@@ -81,11 +150,24 @@ fn format() -> WAVEFORMATEX {
 struct Event(HANDLE);
 
 impl Event {
-    fn new() -> Result<Self> {
-        Ok(Self(unsafe { CreateEventW(None, false, false, None)? }))
+    fn new(manual_reset: bool) -> Result<Self> {
+        Ok(Self(unsafe { CreateEventW(None, manual_reset, false, None)? }))
     }
+
+    fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+
     fn wait(&self, ms: u32) -> bool {
         unsafe { WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 }
+    }
+
+    /// Waits for either this event or `stop`; returns `true` if `self` fired.
+    fn wait_or_stop(&self, stop: &Event, ms: u32) -> bool {
+        let handles = [self.0, stop.0];
+        unsafe { WaitForMultipleObjects(&handles, false, ms) == WAIT_OBJECT_0 }
     }
 }
 
@@ -130,7 +212,36 @@ struct Activated(Arc<Event>);
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
     fn ActivateCompleted(&self, _operation: Ref<'_, IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
-        unsafe { SetEvent(self.0.0) }
+        self.0.signal();
+        Ok(())
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct DeviceWatcher {
+    changed: Arc<AtomicBool>,
+    wake: Arc<Event>,
+}
+
+impl IMMNotificationClient_Impl for DeviceWatcher_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> windows::core::Result<()> {
+        if flow == eRender && role == eConsole {
+            self.changed.store(true, Ordering::Release);
+            self.wake.signal();
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
     }
 }
 
@@ -144,7 +255,7 @@ struct BlobVariant {
 }
 
 /// Everything the host plays except the `exclude` process tree.
-fn loopback_client(exclude: u32) -> Result<IAudioClient> {
+fn loopback_client(exclude: u32, stop: Option<&Event>) -> Result<IAudioClient> {
     let params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -161,7 +272,7 @@ fn loopback_client(exclude: u32) -> Result<IAudioClient> {
         data: &params,
     };
     const _: () = assert!(size_of::<BlobVariant>() == size_of::<PROPVARIANT>());
-    let done = Arc::new(Event::new()?);
+    let done = Arc::new(Event::new(false)?);
     let handler: IActivateAudioInterfaceCompletionHandler = Activated(done.clone()).into();
     let operation = unsafe {
         ActivateAudioInterfaceAsync(
@@ -171,7 +282,11 @@ fn loopback_client(exclude: u32) -> Result<IAudioClient> {
             &handler,
         )?
     };
-    anyhow::ensure!(done.wait(5000), "Windows не ответила на запрос захвата звука.");
+    let completed = match stop {
+        Some(stop) => done.wait_or_stop(stop, 5000),
+        None => done.wait(5000),
+    };
+    anyhow::ensure!(completed, "Windows не ответила на запрос захвата звука.");
     let mut result = HRESULT(0);
     let mut unknown: Option<IUnknown> = None;
     unsafe { operation.GetActivateResult(&mut result, &mut unknown)? };
@@ -184,6 +299,8 @@ fn opus_encoder() -> std::result::Result<Encoder, ErrorCode> {
     encoder.set_bitrate(Bitrate::Value(OPUS_BITRATE))?;
     encoder.set_vbr(false)?;
     encoder.set_complexity(5)?;
+    encoder.set_signal(Signal::Music)?;
+    encoder.set_packet_loss(5)?;
     Ok(encoder)
 }
 
@@ -199,15 +316,20 @@ fn capture(
     sequence: &mut u32,
     encoder: &mut Encoder,
     exclude: u32,
+    voice_pid: &AtomicU32,
     stop: &AtomicBool,
+    stop_event: &Event,
 ) -> Result<()> {
-    let client = loopback_client(exclude)?;
-    let ready = Event::new()?;
+    let client = loopback_client(exclude, Some(stop_event))?;
+    let ready = Event::new(false)?;
     unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-            100_000, // 10 ms
+            AUDCLNT_STREAMFLAGS_LOOPBACK
+                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            0, // minimum shared-mode engine period
             0,
             &format(),
             None,
@@ -216,25 +338,24 @@ fn capture(
     }
     let reader: IAudioCaptureClient = unsafe { client.GetService()? };
     unsafe { client.Start()? };
-    let mut pending: Vec<i16> = Vec::with_capacity(SAMPLES * 4);
+    let mut pending: Vec<i16> = Vec::with_capacity(SAMPLES * 8);
+    let mut pending_pos = 0usize;
     let mut targets = Vec::new();
     let mut pcm = [0; 4 + PCM_BYTES];
     let mut opus = [0; 4 + PCM_BYTES];
     let mut input = [0u16; SAMPLES];
-    let mut recheck = Instant::now() + Duration::from_secs(3);
     while !stop.load(Ordering::Relaxed) {
-        // Voice chat started or restarted: capture again without it.
-        if Instant::now() >= recheck {
-            recheck = Instant::now() + Duration::from_secs(3);
-            let now = voice_app().map_or(unsafe { GetCurrentProcessId() }, |(pid, _)| pid);
-            if now != exclude {
-                unsafe {
-                    let _ = client.Stop();
-                }
-                return Ok(());
+        // Voice chat started or restarted (watched off the audio thread).
+        if voice_pid.load(Ordering::Relaxed) != exclude {
+            unsafe {
+                let _ = client.Stop();
             }
+            return Ok(());
         }
-        ready.wait(20);
+        ready.wait_or_stop(stop_event, 20);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         targets.clone_from(&recipients.lock().unwrap());
         if targets.is_empty() {
             break;
@@ -258,9 +379,9 @@ fn capture(
         }
         let send_opus = targets.iter().any(|target| target.opus);
         let send_pcm = targets.iter().any(|target| !target.opus);
-        while pending.len() >= SAMPLES {
+        while pending.len() - pending_pos >= SAMPLES {
             let stamp = sequence.to_be_bytes();
-            let samples = &pending[..SAMPLES];
+            let samples = &pending[pending_pos..pending_pos + SAMPLES];
             if send_pcm {
                 pcm[..4].copy_from_slice(&stamp);
                 for (bytes, sample) in pcm[4..].chunks_exact_mut(2).zip(samples) {
@@ -284,7 +405,15 @@ fn capture(
                     let _ = socket.send_to(&opus[..4 + size], target.address);
                 }
             }
-            pending.drain(..SAMPLES);
+            pending_pos += SAMPLES;
+        }
+        // Compact once read cursor passes half the buffer instead of memmoving every 5 ms.
+        if pending_pos == pending.len() {
+            pending.clear();
+            pending_pos = 0;
+        } else if pending_pos >= SAMPLES * 4 {
+            pending.drain(..pending_pos);
+            pending_pos = 0;
         }
     }
     unsafe {
@@ -296,8 +425,10 @@ fn capture(
 /// Host side: records game audio once and sends it to the active streams.
 pub struct HostAudio {
     stop: Arc<AtomicBool>,
+    stop_event: Arc<Event>,
     recipients: Arc<Mutex<Vec<AudioRecipient>>>,
     task: Option<thread::JoinHandle<()>>,
+    watcher: Option<thread::JoinHandle<()>>,
 }
 
 impl HostAudio {
@@ -307,30 +438,75 @@ impl HostAudio {
             .with_context(|| format!("UDP-порт {AUDIO_PORT} недоступен."))?;
         socket.set_nonblocking(true)?;
         let mut encoder = opus_encoder().map_err(|error| anyhow::anyhow!("Opus encoder: {error:?}"))?;
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-        loopback_client(unsafe { GetCurrentProcessId() }).context("Захват звука без голосового чата недоступен.")?;
+        // Probe loopback on a scoped helper thread so we never alter or leak
+        // the caller's COM apartment.
+        let self_pid = unsafe { GetCurrentProcessId() };
+        thread::spawn(move || -> Result<()> {
+            let _com = ComGuard::enter()?;
+            loopback_client(self_pid, None)?;
+            Ok(())
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("Захват звука без голосового чата недоступен."))?
+        .context("Захват звука без голосового чата недоступен.")?;
+
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_event = Arc::new(Event::new(true)?);
         let recipients = Arc::new(Mutex::new(Vec::new()));
+        let initial_pid = voice_app().map_or(self_pid, |(pid, _)| pid);
+        let voice_pid = Arc::new(AtomicU32::new(initial_pid));
+
+        let watch_stop = stop.clone();
+        let watch_event = stop_event.clone();
+        let watch_pid = voice_pid.clone();
+        let watcher = thread::Builder::new()
+            .name("duolink-voice-watch".into())
+            .spawn(move || {
+                while !watch_stop.load(Ordering::Relaxed) {
+                    if watch_event.wait(3000) || watch_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let pid = voice_app().map_or(self_pid, |(pid, _)| pid);
+                    watch_pid.store(pid, Ordering::Relaxed);
+                }
+            })?;
+
         let flag = stop.clone();
+        let flag_event = stop_event.clone();
         let targets = recipients.clone();
         let task = thread::Builder::new().name("duolink-audio".into()).spawn(move || {
-            prioritize_thread();
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+            let _mmcss = MmcssGuard::enter();
+            let _com = ComGuard::enter();
             let mut sequence = 0;
             while !flag.load(Ordering::Relaxed) {
                 if targets.lock().unwrap().is_empty() {
                     thread::park();
                     continue;
                 }
-                let exclude = voice_app().map_or(unsafe { GetCurrentProcessId() }, |(pid, _)| pid);
-                if capture(&socket, &targets, &mut sequence, &mut encoder, exclude, &flag).is_err() {
-                    thread::park_timeout(Duration::from_millis(500));
+                let exclude = voice_pid.load(Ordering::Relaxed);
+                if capture(
+                    &socket,
+                    &targets,
+                    &mut sequence,
+                    &mut encoder,
+                    exclude,
+                    &voice_pid,
+                    &flag,
+                    &flag_event,
+                )
+                .is_err()
+                {
+                    let _ = flag_event.wait(500);
                 }
             }
         })?;
-        Ok(Self { stop, recipients, task: Some(task) })
+        Ok(Self {
+            stop,
+            stop_event,
+            recipients,
+            task: Some(task),
+            watcher: Some(watcher),
+        })
     }
 
     pub fn set_recipients(&self, recipients: &[AudioRecipient]) {
@@ -351,28 +527,127 @@ impl HostAudio {
 impl Drop for HostAudio {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.stop_event.signal();
         if let Some(task) = self.task.take() {
             task.thread().unpark();
             let _ = task.join();
         }
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
     }
 }
 
-/// Samples waiting to be played. Kept short: late audio is dropped, not queued.
+/// Samples waiting to be played with smooth clock-drift compensation.
 struct Jitter {
     samples: VecDeque<i16>,
+    /// Fractional frame position within `samples` for micro-resampling.
+    frac: f64,
+    /// Smoothed fill level (in stereo frames) used to steer clock drift.
+    avg_frames: f64,
+    /// Last output stereo sample for click-free fade-out on underrun.
+    last_frame: [i16; CHANNELS],
 }
 
-const TARGET: usize = 480 * CHANNELS; // 10 ms
+const TARGET_FRAMES: usize = 480; // 10 ms
+const TARGET: usize = TARGET_FRAMES * CHANNELS;
 const CEILING: usize = 1920 * CHANNELS; // 40 ms
 
 impl Jitter {
+    fn new() -> Self {
+        Self {
+            samples: VecDeque::with_capacity(CEILING + SAMPLES),
+            frac: 0.0,
+            avg_frames: TARGET_FRAMES as f64,
+            last_frame: [0; CHANNELS],
+        }
+    }
+
     fn push(&mut self, samples: impl IntoIterator<Item = i16>) {
         self.samples.extend(samples);
         if self.samples.len() > CEILING {
+            // Hard safety ceiling: trim with a brief 2 ms crossfade at the splice.
             let extra = self.samples.len() - TARGET;
-            self.samples.drain(..extra - extra % CHANNELS);
+            let drop_samples = extra - extra % CHANNELS;
+            let fade_frames = 96.min(drop_samples / CHANNELS).min((self.samples.len() - drop_samples) / CHANNELS);
+            let mut old_tail = [0i16; 96 * CHANNELS];
+            for i in 0..fade_frames * CHANNELS {
+                old_tail[i] = self.samples[i];
+            }
+            self.samples.drain(..drop_samples);
+            for frame in 0..fade_frames {
+                let w = frame as f32 / fade_frames as f32;
+                for ch in 0..CHANNELS {
+                    let idx = frame * CHANNELS + ch;
+                    let blended = old_tail[idx] as f32 * (1.0 - w) + self.samples[idx] as f32 * w;
+                    self.samples[idx] = blended.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                }
+            }
+            self.frac = 0.0;
         }
+    }
+
+    /// Reads `frames` stereo frames into `out`, steering step rate gently
+    /// (±0.2%) to absorb host/guest audio crystal drift without clicks.
+    /// Returns the number of frames filled from live audio.
+    fn pull_frames(&mut self, out: &mut [i16], frames: usize) -> usize {
+        let avail_frames = self.samples.len() / CHANNELS;
+        self.avg_frames = self.avg_frames * 0.96 + avail_frames as f64 * 0.04;
+        let step: f64 = if self.avg_frames > (TARGET_FRAMES + 96) as f64 {
+            1.002
+        } else if self.avg_frames < (TARGET_FRAMES.saturating_sub(96)) as f64 {
+            0.998
+        } else {
+            1.0
+        };
+        let mut produced = 0usize;
+        if (step - 1.0).abs() < f64::EPSILON && self.frac == 0.0 {
+            let take = frames.min(avail_frames);
+            for i in 0..take * CHANNELS {
+                out[i] = self.samples.pop_front().unwrap();
+            }
+            if take > 0 {
+                self.last_frame = [out[(take - 1) * CHANNELS], out[(take - 1) * CHANNELS + 1]];
+            }
+            produced = take;
+        } else {
+            while produced < frames {
+                let needed = if self.frac > 0.0 { 2 } else { 1 };
+                if self.samples.len() < needed * CHANNELS {
+                    break;
+                }
+                let t = self.frac as f32;
+                for ch in 0..CHANNELS {
+                    let s0 = self.samples[ch] as f32;
+                    let s1 = if needed == 2 { self.samples[CHANNELS + ch] as f32 } else { s0 };
+                    let sample = (s0 + (s1 - s0) * t).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                    out[produced * CHANNELS + ch] = sample;
+                    self.last_frame[ch] = sample;
+                }
+                produced += 1;
+                self.frac += step;
+                let whole = self.frac.floor() as usize;
+                if whole > 0 {
+                    let drain = (whole * CHANNELS).min(self.samples.len());
+                    self.samples.drain(..drain);
+                    self.frac -= whole as f64;
+                }
+            }
+        }
+        // Smooth 2 ms fade-out on underrun to prevent harsh clicks.
+        if produced < frames {
+            let rem = frames - produced;
+            let fade = rem.min(96);
+            for f in 0..fade {
+                let gain = 1.0 - (f + 1) as f32 / (fade + 1) as f32;
+                for ch in 0..CHANNELS {
+                    out[(produced + f) * CHANNELS + ch] = (self.last_frame[ch] as f32 * gain) as i16;
+                }
+            }
+            out[(produced + fade) * CHANNELS..frames * CHANNELS].fill(0);
+            self.last_frame = [0; CHANNELS];
+        }
+        produced
     }
 }
 
@@ -381,18 +656,144 @@ fn newer_packet(sequence: u32, last: u32) -> bool {
     distance != 0 && distance <= u32::MAX / 2
 }
 
-fn play(queue: &Mutex<Jitter>, stop: &AtomicBool) -> Result<()> {
-    let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
-    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
-    let ready = Event::new()?;
+/// Small sequence-indexed reorder window (2 packets = 10 ms) that feeds
+/// in-order frames to Opus/PCM and generates Opus PLC for lost packets.
+struct ReorderBuffer {
+    next_seq: Option<u32>,
+    pending: BTreeMap<u32, Vec<u8>>,
+}
+
+const REORDER_WINDOW: u32 = 2; // 10 ms
+const MAX_PLC_FRAMES: u32 = 4; // 20 ms
+
+impl ReorderBuffer {
+    fn new() -> Self {
+        Self {
+            next_seq: None,
+            pending: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, seq: u32, payload: &[u8]) {
+        match self.next_seq {
+            None => {
+                self.next_seq = Some(seq);
+                self.pending.insert(seq, payload.to_vec());
+            }
+            Some(expected) => {
+                let ahead = seq.wrapping_sub(expected);
+                if ahead == 0 || ahead <= 12 {
+                    self.pending.entry(seq).or_insert_with(|| payload.to_vec());
+                } else if ahead < u32::MAX / 2 {
+                    // Large forward jump (network pause): resync cleanly.
+                    self.pending.clear();
+                    self.next_seq = Some(seq);
+                    self.pending.insert(seq, payload.to_vec());
+                }
+                // Late packet behind `expected` is dropped.
+            }
+        }
+    }
+
+    /// Pops the next ready frame: `Some(Some(payload))` for an arrived packet,
+    /// `Some(None)` when a gap exceeded the reorder window (triggering PLC),
+    /// or `None` when waiting for more packets.
+    fn pop_next(&mut self) -> Option<Option<Vec<u8>>> {
+        let expected = self.next_seq?;
+        if let Some(payload) = self.pending.remove(&expected) {
+            self.next_seq = Some(expected.wrapping_add(1));
+            return Some(Some(payload));
+        }
+        // Check if packets ahead have moved past the reorder window.
+        let max_ahead = self
+            .pending
+            .keys()
+            .map(|&s| s.wrapping_sub(expected))
+            .filter(|&d| d < u32::MAX / 2)
+            .max()?;
+        if max_ahead >= REORDER_WINDOW {
+            self.next_seq = Some(expected.wrapping_add(1));
+            return Some(None);
+        }
+        None
+    }
+}
+
+// platform: windows
+fn is_48k_stereo_float(fmt: &WAVEFORMATEX) -> bool {
+    if fmt.nSamplesPerSec != RATE || fmt.nChannels != CHANNELS as u16 || fmt.wBitsPerSample != 32 {
+        return false;
+    }
+    if fmt.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
+        return true;
+    }
+    if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22 {
+        let ext = unsafe { &*(fmt as *const WAVEFORMATEX as *const WAVEFORMATEXTENSIBLE) };
+        let sub = ext.SubFormat;
+        return sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    }
+    false
+}
+
+/// Initializes WASAPI render with `IAudioClient3` minimal engine period (~2.7-5 ms)
+/// when the shared mix format matches 48 kHz stereo float, falling back to
+/// `IAudioClient` with minimum shared buffer duration otherwise.
+// platform: windows
+fn init_render(client: &IAudioClient, ready: &Event) -> Result<(u32, u32, bool)> {
+    if let Ok(client3) = client.cast::<IAudioClient3>()
+        && let Ok(mix_ptr) = unsafe { client3.GetMixFormat() }
+    {
+        let native_float = unsafe { is_48k_stereo_float(&*mix_ptr) };
+        let mut default_period = 0u32;
+        let mut fundamental = 0u32;
+        let mut min_period = 0u32;
+        let mut max_period = 0u32;
+        let ok = if native_float
+            && unsafe {
+                client3.GetSharedModeEnginePeriod(
+                    mix_ptr,
+                    &mut default_period,
+                    &mut fundamental,
+                    &mut min_period,
+                    &mut max_period,
+                )
+            }
+            .is_ok()
+        {
+            let target = min_period.clamp(128, 240).min(max_period).max(min_period);
+            let period = if fundamental > 0 {
+                let steps = (target.saturating_sub(min_period)) / fundamental;
+                (min_period + steps * fundamental).min(max_period)
+            } else {
+                target
+            };
+            unsafe {
+                client3.InitializeSharedAudioStream(
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    period,
+                    mix_ptr,
+                    None,
+                )
+            }
+            .is_ok()
+            .then_some(period)
+        } else {
+            None
+        };
+        unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+        if let Some(period) = ok {
+            unsafe { client.SetEventHandle(ready.0)? };
+            let size = unsafe { client.GetBufferSize()? };
+            return Ok((size, period.min(size), true));
+        }
+    }
     unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            100_000,
+            0, // minimum shared-mode engine period
             0,
             &format(),
             None,
@@ -400,43 +801,103 @@ fn play(queue: &Mutex<Jitter>, stop: &AtomicBool) -> Result<()> {
         client.SetEventHandle(ready.0)?;
     }
     let size = unsafe { client.GetBufferSize()? };
-    let writer: IAudioRenderClient = unsafe { client.GetService()? };
-    unsafe { client.Start()? };
-    let mut primed = false;
-    while !stop.load(Ordering::Relaxed) {
-        if !ready.wait(100) {
-            continue;
-        }
-        let free = size - unsafe { client.GetCurrentPadding()? };
-        if free == 0 {
-            continue;
-        }
-        let data = unsafe { writer.GetBuffer(free)? } as *mut i16;
-        let out = unsafe { std::slice::from_raw_parts_mut(data, free as usize * CHANNELS) };
-        let mut queue = queue.lock().unwrap();
-        // Start only with a little in hand, so one late packet is not a click.
-        primed = (primed && !queue.samples.is_empty()) || queue.samples.len() >= TARGET;
-        let mut written = 0;
-        if primed {
-            let take = out.len().min(queue.samples.len());
-            for (slot, sample) in out.iter_mut().zip(queue.samples.drain(..take)) {
-                *slot = sample;
-                written += 1;
+    let mut default_hns = 0i64;
+    let period = if unsafe { client.GetDevicePeriod(Some(&mut default_hns), None) }.is_ok()
+        && default_hns > 0
+    {
+        ((default_hns as u64 * u64::from(RATE)) / 10_000_000).clamp(128, u64::from(size)) as u32
+    } else {
+        (CHUNK as u32 * 2).min(size)
+    };
+    Ok((size, period, false))
+}
+
+fn play(queue: &Mutex<Jitter>, stop: &AtomicBool, stop_event: &Event) -> Result<()> {
+    let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+    let device_changed = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(Event::new(false)?);
+    let watcher: IMMNotificationClient = DeviceWatcher {
+        changed: device_changed.clone(),
+        wake: ready.clone(),
+    }
+    .into();
+    let registered = unsafe { enumerator.RegisterEndpointNotificationCallback(&watcher) }.is_ok();
+    let result = (|| -> Result<()> {
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
+        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
+        let (size, period, is_float) = init_render(&client, &ready)?;
+        let writer: IAudioRenderClient = unsafe { client.GetService()? };
+        // Pre-fill exactly one engine period of silence before Start() so
+        // GetCurrentPadding stays pinned at 1 period instead of filling the
+        // entire ring buffer with 10-20 ms of dead latency.
+        let prefill = period.min(size);
+        if prefill > 0 {
+            let ptr = unsafe { writer.GetBuffer(prefill)? };
+            let bytes = prefill as usize * CHANNELS * if is_float { 4 } else { 2 };
+            unsafe {
+                std::ptr::write_bytes(ptr, 0, bytes);
+                writer.ReleaseBuffer(prefill, 0)?;
             }
         }
-        drop(queue);
-        out[written..].fill(0);
-        unsafe { writer.ReleaseBuffer(free, 0)? };
+        unsafe { client.Start()? };
+        let mut primed = false;
+        let mut scratch = vec![0i16; size as usize * CHANNELS];
+        while !stop.load(Ordering::Relaxed) && !device_changed.load(Ordering::Acquire) {
+            if !ready.wait_or_stop(stop_event, 100) {
+                continue;
+            }
+            if stop.load(Ordering::Relaxed) || device_changed.load(Ordering::Acquire) {
+                break;
+            }
+            let padding = unsafe { client.GetCurrentPadding()? };
+            let free = size.saturating_sub(padding);
+            // Cap each write to one engine period so padding never grows past
+            // 1-2 periods even right after startup or an underrun.
+            let frames = free.min(period);
+            if frames == 0 {
+                continue;
+            }
+            let sample_count = frames as usize * CHANNELS;
+            let mut queue = queue.lock().unwrap();
+            primed = (primed && queue.samples.len() >= CHANNELS) || queue.samples.len() >= TARGET;
+            if primed {
+                let produced = queue.pull_frames(&mut scratch[..sample_count], frames as usize);
+                if produced == 0 {
+                    primed = false;
+                }
+            } else {
+                scratch[..sample_count].fill(0);
+            }
+            drop(queue);
+            let data = unsafe { writer.GetBuffer(frames)? };
+            if is_float {
+                let out = unsafe { std::slice::from_raw_parts_mut(data as *mut f32, sample_count) };
+                for (slot, &sample) in out.iter_mut().zip(&scratch[..sample_count]) {
+                    *slot = f32::from(sample) * (1.0 / 32768.0);
+                }
+            } else {
+                let out = unsafe { std::slice::from_raw_parts_mut(data as *mut i16, sample_count) };
+                out.copy_from_slice(&scratch[..sample_count]);
+            }
+            unsafe { writer.ReleaseBuffer(frames, 0)? };
+        }
+        unsafe {
+            let _ = client.Stop();
+        }
+        Ok(())
+    })();
+    if registered {
+        unsafe {
+            let _ = enumerator.UnregisterEndpointNotificationCallback(&watcher);
+        }
     }
-    unsafe {
-        let _ = client.Stop();
-    }
-    Ok(())
+    result
 }
 
 /// Guest side: receives the host's audio and plays it on the default device.
 pub struct GuestAudio {
     stop: Arc<AtomicBool>,
+    stop_event: Arc<Event>,
     #[cfg(test)]
     pub address: SocketAddr,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -450,14 +911,15 @@ impl GuestAudio {
         let socket = UdpSocket::bind((host.ip(), 0)).context("Не удалось открыть порт для звука.")?;
         #[cfg(test)]
         let address = socket.local_addr()?;
-        socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+        socket.set_read_timeout(Some(Duration::from_millis(50)))?;
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_event = Arc::new(Event::new(true)?);
         let received = Arc::new(AtomicU64::new(0));
         let mut decoder = opus
             .then(|| Decoder::new(Channels::Stereo, SampleRate::Hz48000))
             .transpose()
             .map_err(|error| anyhow::anyhow!("Opus decoder: {error:?}"))?;
-        let queue = Arc::new(Mutex::new(Jitter { samples: VecDeque::new() }));
+        let queue = Arc::new(Mutex::new(Jitter::new()));
         let mut tasks = Vec::new();
         {
             let (stop, received, queue) = (stop.clone(), received.clone(), queue.clone());
@@ -465,7 +927,8 @@ impl GuestAudio {
                 prioritize_thread();
                 let mut buffer = [0u8; 2048];
                 let mut decoded = [0u16; SAMPLES];
-                let mut last = None;
+                let mut reorder = ReorderBuffer::new();
+                let mut plc_streak = 0u32;
                 let mut hello = Instant::now();
                 let _ = socket.send_to(HELLO, host);
                 while !stop.load(Ordering::Relaxed) {
@@ -478,50 +941,66 @@ impl GuestAudio {
                         continue;
                     }
                     let sequence = u32::from_be_bytes(buffer[..4].try_into().unwrap());
-                    if last.is_some_and(|last| !newer_packet(sequence, last)) {
-                        continue;
+                    reorder.insert(sequence, &buffer[4..count]);
+                    while let Some(frame) = reorder.pop_next() {
+                        match frame {
+                            Some(payload) => {
+                                plc_streak = 0;
+                                if let Some(decoder) = &mut decoder {
+                                    if decoder.get_nb_samples(&payload) != Ok(CHUNK)
+                                        || decoder.decode_to_slice(&payload, &mut decoded, false) != Ok(CHUNK)
+                                    {
+                                        continue;
+                                    }
+                                    if !silent {
+                                        queue.lock().unwrap().push(decoded.iter().map(|&s| s as i16));
+                                    }
+                                } else {
+                                    if payload.len() != PCM_BYTES {
+                                        continue;
+                                    }
+                                    if !silent {
+                                        queue.lock().unwrap().push(
+                                            payload.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])),
+                                        );
+                                    }
+                                }
+                                received.fetch_add(1, Ordering::Relaxed);
+                            }
+                            None => {
+                                // Packet lost past reorder window: conceal with Opus PLC.
+                                if plc_streak < MAX_PLC_FRAMES {
+                                    plc_streak += 1;
+                                    if let Some(decoder) = &mut decoder
+                                        && decoder.decode_to_slice(&[], &mut decoded, false) == Ok(CHUNK)
+                                        && !silent
+                                    {
+                                        queue.lock().unwrap().push(decoded.iter().map(|&s| s as i16));
+                                    }
+                                }
+                            }
+                        }
                     }
-                    let payload = &buffer[4..count];
-                    if let Some(decoder) = &mut decoder {
-                        if decoder.get_nb_samples(payload) != Ok(CHUNK)
-                            || decoder.decode_to_slice(payload, &mut decoded, false) != Ok(CHUNK)
-                        {
-                            continue;
-                        }
-                        if !silent {
-                            queue.lock().unwrap().push(decoded.iter().map(|&sample| sample as i16));
-                        }
-                    } else {
-                        if payload.len() != PCM_BYTES {
-                            continue;
-                        }
-                        if !silent {
-                            queue.lock().unwrap().push(payload.chunks_exact(2)
-                                .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]])));
-                        }
-                    }
-                    last = Some(sequence);
-                    received.fetch_add(1, Ordering::Relaxed);
                 }
             })?);
         }
         if !silent {
             let stop = stop.clone();
+            let stop_event = stop_event.clone();
             tasks.push(thread::Builder::new().name("duolink-audio-out".into()).spawn(move || {
-                prioritize_thread();
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
-                // A device change (headphones unplugged) ends play(); open the new default.
+                let _mmcss = MmcssGuard::enter();
+                let _com = ComGuard::enter();
+                // A device change (headphones unplugged or default switched) ends play(); open the new default.
                 while !stop.load(Ordering::Relaxed) {
-                    if play(&queue, &stop).is_err() {
-                        thread::sleep(Duration::from_millis(300));
+                    if play(&queue, &stop, &stop_event).is_err() {
+                        let _ = stop_event.wait(300);
                     }
                 }
             })?);
         }
         Ok(Self {
             stop,
+            stop_event,
             #[cfg(test)]
             address,
             received,
@@ -533,6 +1012,7 @@ impl GuestAudio {
 impl Drop for GuestAudio {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.stop_event.signal();
         for task in self.tasks.drain(..) {
             let _ = task.join();
         }
@@ -548,11 +1028,31 @@ mod tests {
         assert!(newer_packet(0, u32::MAX));
         assert!(!newer_packet(9, 10));
         assert!(!newer_packet(10, 10));
-        let mut jitter = Jitter { samples: VecDeque::new() };
+        let mut jitter = Jitter::new();
         for _ in 0..40 {
             jitter.push([1i16; SAMPLES]);
         }
         assert!(jitter.samples.len() <= CEILING);
+    }
+
+    #[test]
+    fn reorder_recovers_out_of_order_and_emits_plc_on_loss() {
+        let mut buf = ReorderBuffer::new();
+        buf.insert(10, b"a");
+        assert_eq!(buf.pop_next(), Some(Some(b"a".to_vec())));
+        // Packet 12 arrives before 11 (within reorder window).
+        buf.insert(12, b"c");
+        assert_eq!(buf.pop_next(), None);
+        buf.insert(11, b"b");
+        assert_eq!(buf.pop_next(), Some(Some(b"b".to_vec())));
+        assert_eq!(buf.pop_next(), Some(Some(b"c".to_vec())));
+        // Packet 13 is lost; 14 and 15 arrive -> PLC emitted for 13, then 14 and 15.
+        buf.insert(14, b"e");
+        assert_eq!(buf.pop_next(), None);
+        buf.insert(15, b"f");
+        assert_eq!(buf.pop_next(), Some(None));
+        assert_eq!(buf.pop_next(), Some(Some(b"e".to_vec())));
+        assert_eq!(buf.pop_next(), Some(Some(b"f".to_vec())));
     }
 
     #[test]
@@ -579,6 +1079,8 @@ mod tests {
             elapsed.push(start.elapsed());
             total_bytes += 4 + bytes;
         }
+        // Verify Opus PLC succeeds on empty slice.
+        assert_eq!(decoder.decode_to_slice(&[], &mut output, false), Ok(CHUNK));
         assert!(output.iter().any(|&sample| sample != 0));
         assert_eq!(total_bytes, FRAMES * (4 + 80));
         elapsed.sort_unstable();
@@ -599,8 +1101,8 @@ mod tests {
     #[test]
     #[ignore = "needs an audio device"]
     fn process_loopback_activates() {
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
-        loopback_client(unsafe { GetCurrentProcessId() }).unwrap();
+        let _com = ComGuard::enter().unwrap();
+        loopback_client(unsafe { GetCurrentProcessId() }, None).unwrap();
         eprintln!("voice app: {:?}", voice_app());
     }
 }
