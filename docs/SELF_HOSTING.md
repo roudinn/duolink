@@ -7,7 +7,6 @@
 ```powershell
 git clone https://github.com/roudinn/duolink.git
 Set-Location duolink
-git checkout v1.15.14
 rustup default stable-x86_64-pc-windows-msvc
 cargo build --release --locked
 cargo test --release --locked
@@ -44,6 +43,8 @@ sudo nginx -t && sudo systemctl reload nginx
 curl --fail http://127.0.0.1:8705/healthz
 curl --fail https://link.example.net/healthz
 ```
+
+Если TLS-сертификаты обновляются через `certbot`, положите `server/deploy/renew-nginx.sh` в `/etc/letsencrypt/renewal-hooks/deploy/` (указав в переменных окружения свой домен при необходимости) — скрипт проверит конфиг через `nginx -qt` и мягко перезагрузит nginx после обновления сертификата.
 
 <details>
 <summary>Проверка перед обновлением</summary>

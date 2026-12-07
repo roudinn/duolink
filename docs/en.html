@@ -4,61 +4,87 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DuoLink — Play local co-op online on Windows</title>
-  <meta name="description" content="Play local multiplayer games online on Windows. Join by session code and play with a separate guest gamepad. Download DuoLink or browse its GitHub repository.">
+  <meta name="description" content="Play local multiplayer games online with up to 4 players on Windows. Join by session code with a separate gamepad for each guest. Download DuoLink or browse its GitHub repository.">
+  <meta name="theme-color" content="#111113">
   <link rel="canonical" href="https://roudinn.github.io/duolink/en.html">
   <link rel="alternate" hreflang="ru" href="https://roudinn.github.io/duolink/">
   <link rel="alternate" hreflang="en" href="https://roudinn.github.io/duolink/en.html">
   <link rel="alternate" hreflang="x-default" href="https://roudinn.github.io/duolink/">
   <meta property="og:type" content="website">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="ru_RU">
   <meta property="og:site_name" content="DuoLink">
   <meta property="og:title" content="DuoLink — Play local co-op online on Windows">
-  <meta property="og:description" content="Play local multiplayer games online on Windows. Join by session code and play with a separate guest gamepad. Download DuoLink or browse its GitHub repository.">
+  <meta property="og:description" content="Play local multiplayer games online with up to 4 players on Windows. Join by session code with a separate gamepad for each guest.">
   <meta property="og:url" content="https://roudinn.github.io/duolink/en.html">
   <meta property="og:image" content="https://roudinn.github.io/duolink/social-preview.en.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
   <meta property="og:image:alt" content="DuoLink cover">
   <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="DuoLink — Play local co-op online on Windows">
+  <meta name="twitter:description" content="Play local co-op games online with up to 4 players on Windows. Join by code without an account.">
+  <meta name="twitter:image" content="https://roudinn.github.io/duolink/social-preview.en.png">
   <link rel="icon" href="duolink.svg" type="image/svg+xml">
   <link rel="stylesheet" href="site.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "DuoLink",
+    "operatingSystem": "Windows 10, Windows 11 (x64)",
+    "applicationCategory": "GameApplication",
+    "url": "https://roudinn.github.io/duolink/en.html",
+    "downloadUrl": "https://github.com/roudinn/duolink/releases/latest/download/DuoLink.exe",
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+  }
+  </script>
 </head>
 <body>
   <header>
-    <a class="brand" href="./"><img src="duolink.svg" width="32" height="32" alt="">DuoLink</a>
-    <nav aria-label="Language"><a href="./" lang="ru" hreflang="ru">Русский</a><strong lang="en">English</strong></nav>
+    <a class="brand" href="en.html"><img src="duolink.svg" width="32" height="32" alt="">DuoLink</a>
+    <nav aria-label="Language"><a href="./" lang="ru" hreflang="ru">Русский</a><strong lang="en" aria-current="page">English</strong></nav>
   </header>
   <main>
     <h1>Play local co-op online</h1>
-    <p class="intro">Run the game on your Windows PC. Your friend joins by code and plays with a separate gamepad.</p>
+    <p class="intro">Run the game on your Windows PC. Up to 4 players join by code and play with separate gamepads.</p>
     <div class="actions">
       <a class="download" href="https://github.com/roudinn/duolink/releases/latest/download/DuoLink.exe">Download for Windows</a>
       <a class="source" href="https://github.com/roudinn/duolink">GitHub repository</a>
     </div>
-    <img class="preview" src="preview.en.png" alt="DuoLink lobby on Windows with a guest and a session code">
+    <p class="meta">Windows 10/11 x64 · requires WebView2 · unsigned EXE (SmartScreen warning expected) · <a href="https://github.com/roudinn/duolink/releases/latest">Portable ZIP &amp; SHA256SUMS.txt</a></p>
+    <img class="preview" src="preview.en.png" width="1200" height="650" alt="DuoLink lobby on Windows with a guest and a session code">
     <div class="details">
       <section>
         <h2>Start a session</h2>
         <ol>
         <li>Download and run DuoLink on both PCs.</li>
         <li>The host launches the game and sends the session code.</li>
-        <li>The guest enters the code and the host approves the connection.</li>
+        <li>Guests enter the code and the host approves each connection.</li>
         </ol>
       </section>
       <section>
         <h2>Which games work</h2>
-        <p>Games with local multiplayer and support for multiple gamepads, including fighting games, split-screen games, and emulators. Only the host needs the game.</p>
+        <p>Games with local multiplayer and support for up to 4 gamepads, including fighting games, split-screen games, and emulators. Only the host needs the game.</p>
       </section>
     </div>
     <div class="details stream">
       <section>
         <h2>Connect without a VPN</h2>
-        <p>DuoLink sends video, audio, and controller input directly between players over QUIC. If the network blocks a direct connection, try switching hosts. There is no built-in relay.</p>
+        <p>DuoLink sends video, audio, and controller input directly between players over QUIC. If a network blocks direct UDP, try switching hosts or run an optional <a href="https://github.com/roudinn/duolink/blob/main/docs/SELF_HOSTING.md">self-hosted relay</a>.</p>
       </section>
       <section>
         <h2>Video and latency</h2>
-        <p>DuoLink supports hardware AV1 or HEVC encoding and decoding on compatible devices. Set the bitrate manually or let it adapt automatically. DuoLink has no built-in FPS or resolution cap. Latency depends on the route and devices.</p>
+        <p>DuoLink supports hardware AV1, HEVC, or H.264 encoding and decoding on compatible devices. Set the bitrate manually or let it adapt automatically. There is no built-in FPS or resolution cap.</p>
       </section>
     </div>
   </main>
+  <footer>
+    <a href="https://github.com/roudinn/duolink/releases/latest">Releases &amp; SHA-256</a>
+    <a href="https://github.com/roudinn/duolink/blob/main/docs/ARCHITECTURE.md">Architecture (RU)</a>
+    <a href="https://github.com/roudinn/duolink/blob/main/docs/PRIVACY.md">Privacy (RU)</a>
+    <a href="https://github.com/roudinn/duolink/blob/main/docs/SELF_HOSTING.md">Build &amp; Self-hosting (RU)</a>
+    <a href="https://github.com/roudinn/duolink/issues">Report a bug</a>
+  </footer>
 </body>
 </html>

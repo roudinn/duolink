@@ -4,7 +4,7 @@
   <h1>DuoLink</h1>
   <p>Play local co-op and versus games online on Windows.</p>
   <p><strong>Join by code without an account. No built-in caps on FPS or resolution.</strong></p>
-  <p>Direct QUIC connection. Hardware AV1 or HEVC video and adaptive bitrate.</p>
+  <p>Direct QUIC connection. Hardware AV1, HEVC, or H.264 video and adaptive bitrate.</p>
   <p>
     <img alt="Windows 10 and 11, x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-303036?style=flat-square">
     <a href="https://github.com/roudinn/duolink/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/roudinn/duolink?style=flat-square&amp;color=303036"></a>
@@ -19,7 +19,7 @@
 
 ## What you can play
 
-Play local multiplayer games online with a friend, including split-screen games, fighting games, and emulators that support multiple controllers. DuoLink streams the host's game and audio, and the guest joins with a separate gamepad.
+Play local multiplayer games online with up to 4 players, including split-screen games, fighting games, and emulators that support multiple controllers. DuoLink streams the host's game and audio, and each guest joins with a separate gamepad.
 
 ## How DuoLink compares
 
@@ -63,7 +63,7 @@ Play local multiplayer games online with a friend, including split-screen games,
 3. Send the code to your friend. They select **Connect**, and the host selects **Allow**. Add the second player in the game.
 
 > [!IMPORTANT]
-> DuoLink needs WebView2. If it is missing, DuoLink offers to open [Microsoft's download page](https://developer.microsoft.com/microsoft-edge/webview2/#download). On the first session Windows may prompt to install ViGEmBus on the host. This driver provides the guest's gamepad to the game.
+> DuoLink needs WebView2. If it is missing, DuoLink offers to open [Microsoft's download page](https://developer.microsoft.com/microsoft-edge/webview2/#download). On first launch DuoLink automatically downloads pinned, SHA-256-verified builds of Sunshine and Moonlight, and on the first host session Windows may prompt to install ViGEmBus (needed for guest gamepads).
 
 The main download is the installer. Extract the ZIP with `portable` in its name to run DuoLink from its own folder.
 
@@ -91,7 +91,7 @@ Yes, as a spectator. XInput games can see up to four controllers, including the 
 <details>
 <summary>What if both networks have strict NAT?</summary>
 
-DuoLink connects directly. If the connection fails, try switching hosts. A public IPv4 address on either side or an open UDP port on the router can help. The release has no built-in relay.
+DuoLink connects directly. If the connection fails, try switching hosts. A public IPv4 address on either side or an open UDP port on the router can help. The release has no built-in relay, though you can run an optional [self-hosted relay (Russian)](docs/SELF_HOSTING.md#свой-ретранслятор).
 
 </details>
 
@@ -104,4 +104,4 @@ Open **Friends**, save a nickname and add your friend by their nickname and tag 
 
 ## Documentation
 
-[Architecture and networking](docs/ARCHITECTURE.md) · [Privacy (Russian)](docs/PRIVACY.md) · [Report a bug](https://github.com/roudinn/duolink/issues/new?template=bug_report.yml)
+[Architecture and networking (Russian)](docs/ARCHITECTURE.md) · [Privacy (Russian)](docs/PRIVACY.md) · [Build and self-hosting (Russian)](docs/SELF_HOSTING.md) · [Report a bug](https://github.com/roudinn/duolink/issues/new?template=bug_report.yml)

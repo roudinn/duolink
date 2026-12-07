@@ -21,3 +21,4 @@ tempfile = "3"
 [profile.release]
 lto = "thin"
 strip = "symbols"
+panic = "abort"
