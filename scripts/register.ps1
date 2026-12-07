@@ -1,4 +1,4 @@
-# Per-user registration of an installed DuoLink.exe: shortcuts and the Apps & Features entry.
+﻿# Per-user registration of an installed DuoLink.exe: shortcuts and the Apps & Features entry.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [string]$Version = '',
@@ -44,7 +44,14 @@ function Remove-DuoLinkFiles([string]$Local, [string]$InstalledExe) {
             $pending = [Collections.Generic.Stack[string]]::new()
             $pending.Push($path)
             while ($pending.Count -gt 0) {
-                foreach ($child in [IO.Directory]::EnumerateDirectories($pending.Pop())) {
+                $current = $pending.Pop()
+                foreach ($file in [IO.Directory]::EnumerateFiles($current)) {
+                    $attrs = [IO.File]::GetAttributes($file)
+                    if ($attrs -band [IO.FileAttributes]::ReadOnly) {
+                        [IO.File]::SetAttributes($file, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
+                    }
+                }
+                foreach ($child in [IO.Directory]::EnumerateDirectories($current)) {
                     if ([IO.File]::GetAttributes($child) -band [IO.FileAttributes]::ReparsePoint) {
                         [IO.Directory]::Delete($child, $false)
                     } else {
@@ -60,14 +67,22 @@ function Remove-DuoLinkFiles([string]$Local, [string]$InstalledExe) {
 if ($Remove) {
     Add-Type -AssemblyName System.Windows.Forms
     try {
-        $parent = Get-Process -Id $ParentId -ErrorAction SilentlyContinue
-        if ($parent) { Wait-Process -InputObject $parent -Timeout 15 }
-        $running = Get-Process -Name 'DuoLink' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe }
-        if ($running) { throw 'Закройте DuoLink и повторите.' }
+        if ($ParentId -gt 0) {
+            $parent = Get-Process -Id $ParentId -ErrorAction SilentlyContinue
+            if ($parent) { Wait-Process -InputObject $parent -Timeout 15 }
+        }
+        $running = Get-Process -Name 'DuoLink' -ErrorAction SilentlyContinue | Where-Object {
+            try { $_.Path -ieq $Exe } catch { $false }
+        }
+        if ($running) { throw 'Закройте DuoLink через значок в трее и повторите.' }
 
         Remove-DuoLinkFiles ([Environment]::GetFolderPath('LocalApplicationData')) $Exe
         foreach ($link in $links) {
             if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force }
+        }
+        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+        if (Test-Path -LiteralPath $runKey) {
+            Remove-ItemProperty -Path $runKey -Name 'DuoLink' -ErrorAction SilentlyContinue
         }
         if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }
         [void][System.Windows.Forms.MessageBox]::Show('DuoLink удалён.', 'DuoLink', 'OK', 'Information')
@@ -87,7 +102,7 @@ foreach ($link in $links) {
     $shortcut.TargetPath = $Exe
     $shortcut.WorkingDirectory = $folder
     $shortcut.IconLocation = "$Exe,0"
-    $shortcut.Description = 'Игра вдвоём по сети'
+    $shortcut.Description = 'Локальный кооп по сети'
     $shortcut.Save()
 }
 

@@ -2,10 +2,12 @@ use std::{
     borrow::Cow,
     collections::HashSet,
     ffi::OsStr,
-    fs,
+    fs::{self, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -67,6 +69,7 @@ pub fn webview_missing() -> bool {
 }
 
 /// Lets WebView2 drop caches while the window is in the background.
+// platform: windows
 fn memory_level(view: &WebView, low: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_19,
@@ -83,8 +86,44 @@ fn memory_level(view: &WebView, low: bool) {
     }
 }
 
+/// Suspends/resumes WebView2 rendering and compositor work when the window is hidden or minimized.
+// platform: windows
+fn set_webview_visible(view: &WebView, visible: bool) {
+    use wry::WebViewExtWindows;
+    unsafe {
+        let _ = view.controller().SetIsVisible(visible);
+    }
+}
+
+struct TrayHandle {
+    icon: tray_icon::TrayIcon,
+    open: tray_icon::menu::MenuItem,
+    quit: tray_icon::menu::MenuItem,
+    english: bool,
+    last_tooltip: String,
+}
+
+impl TrayHandle {
+    fn set_language(&mut self, english: bool) {
+        if self.english == english {
+            return;
+        }
+        self.english = english;
+        self.open.set_text(if english { "Open DuoLink" } else { "Открыть DuoLink" });
+        self.quit.set_text(if english { "Quit" } else { "Выйти" });
+    }
+
+    fn set_tooltip(&mut self, tooltip: &str) {
+        if self.last_tooltip != tooltip {
+            self.last_tooltip.clear();
+            self.last_tooltip.push_str(tooltip);
+            let _ = self.icon.set_tooltip(Some(tooltip));
+        }
+    }
+}
+
 /// The tray icon: click opens the window, the right-click menu opens or exits.
-fn tray(proxy: tao::event_loop::EventLoopProxy<Action>) -> Result<tray_icon::TrayIcon> {
+fn tray(proxy: tao::event_loop::EventLoopProxy<Action>) -> Result<TrayHandle> {
     use tray_icon::{
         MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
         menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
@@ -112,25 +151,85 @@ fn tray(proxy: tao::event_loop::EventLoopProxy<Action>) -> Result<tray_icon::Tra
         };
         let _ = proxy.send_event(action);
     }));
-    Ok(TrayIconBuilder::new()
+    let icon = TrayIconBuilder::new()
         .with_icon(tray_icon::Icon::from_resource(1, None)?)
         .with_tooltip("DuoLink")
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .build()?)
+        .build()?;
+    Ok(TrayHandle {
+        icon,
+        open,
+        quit,
+        english: false,
+        last_tooltip: "DuoLink".into(),
+    })
 }
 
 /// Downloads Sunshine and Moonlight in the background on first launch, so
-/// the first session starts the game instead of a download.
-fn prefetch_engines(data: PathBuf) {
-    thread::spawn(move || {
-        thread::sleep(Duration::from_secs(4));
-        for engine in [&crate::media::MOONLIGHT, &crate::media::SUNSHINE] {
-            if !engine.path(&data).is_file() {
-                let _ = engine.ensure(&data, || Ok(()));
+/// the first session starts the game instead of a download. Pauses while a
+/// session is active and stops promptly on app exit.
+fn prefetch_engines(data: PathBuf, cancel: Arc<AtomicBool>, session_active: Arc<AtomicBool>) {
+    thread::Builder::new()
+        .name("duolink-prefetch".into())
+        .spawn(move || {
+            for _ in 0..20 {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(200));
             }
-        }
-    });
+            for engine in [&crate::media::MOONLIGHT, &crate::media::SUNSHINE] {
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if session_active.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                    if engine.path(&data).is_file() {
+                        break;
+                    }
+                    let result = engine.ensure(&data, || {
+                        if cancel.load(Ordering::Relaxed) || session_active.load(Ordering::Relaxed) {
+                            anyhow::bail!("paused");
+                        }
+                        Ok(())
+                    });
+                    if result.is_ok() || cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if !session_active.load(Ordering::Relaxed) {
+                        // Real download error, don't spin in the background.
+                        break;
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+fn append_log(data: &Path, name: &str, line: &str) {
+    let logs = data.join("logs");
+    let _ = fs::create_dir_all(&logs);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(logs.join(name)) {
+        let _ = writeln!(file, "[{}] {line}", friends::now());
+    }
+}
+
+/// Prompts the user to recover when `me.json` cannot be read or decrypted (e.g. after a Windows reinstall).
+// platform: windows
+fn confirm_identity_reset(path: &Path, error: &anyhow::Error) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW};
+    let text = format!(
+        "Не удалось прочитать профиль DuoLink ({}).\n\nПричина: {error:#}\n\nПереименовать повреждённый файл в me.json.bak и создать новый профиль?",
+        path.display()
+    );
+    let title = "DuoLink — восстановление профиля";
+    let wide_text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let wide_title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide_text.as_ptr(), wide_title.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES }
 }
 
 #[derive(Deserialize)]
@@ -146,9 +245,11 @@ enum Action {
     GuestStart { code: String, options: Form },
     GuestStop,
     ClearCodeError,
+    ClearVideoError,
     Paste,
     Graphics,
     CheckUpdate,
+    CheckNetwork,
     Restart,
     Logs,
     Support,
@@ -166,6 +267,7 @@ enum Action {
     Wake,
     SetDiscord { on: bool },
     SetAutostart { on: bool },
+    SetLanguage { lang: String },
     /// Tray click, tray menu or a second launch: bring the window back.
     #[serde(skip_deserializing)]
     Show,
@@ -202,8 +304,9 @@ struct Invitation {
     code: String,
     #[serde(skip)]
     at: u64,
+    /// Monotonic expiry so clock skew on the guest PC never drops fresh invites.
     #[serde(skip)]
-    expires: u64,
+    expires_at: Instant,
 }
 
 impl Invitation {
@@ -241,7 +344,6 @@ struct Pane {
     phase: Phase,
     message: String,
     code: String,
-    peer: String,
     error: bool,
     code_error: bool,
     video_error: bool,
@@ -259,7 +361,6 @@ impl Pane {
         self.phase = phase;
         self.message = message.into();
         self.code.clear();
-        self.peer.clear();
         self.error = false;
         self.code_error = false;
         self.video_error = false;
@@ -310,35 +411,68 @@ impl Pane {
         self.players.iter().filter(|p| p.state == PlayerState::Waiting).count()
     }
 
-    /// Applies queued session events. Returns (changed, finished).
-    fn poll(&mut self, host: bool) -> (bool, bool) {
+    /// Applies queued session events. Returns (structural_change, latency_only_change, finished).
+    fn poll(&mut self, host: bool) -> (bool, bool, bool) {
         let Some(session) = &self.session else {
-            return (false, false);
+            return (false, false, false);
         };
         let events: Vec<Event> = session.events.try_iter().collect();
+        let mut structural = false;
+        let mut latency_only = false;
         let mut finished = false;
         for event in &events {
             if self.phase == Phase::Stopping && !matches!(event, Event::Finished { .. }) {
                 continue;
             }
             match event {
-                Event::Status(message) => self.message = message.clone(),
+                Event::Status(message) => {
+                    if self.message != *message {
+                        self.message = message.clone();
+                        structural = true;
+                    }
+                }
                 Event::Fact(key, value) => match self.facts.iter_mut().find(|(name, _)| name == key) {
-                    Some(entry) => entry.1 = value.clone(),
-                    None => self.facts.push((key, value.clone())),
+                    Some(entry) if entry.1 == *value => {}
+                    Some(entry) => {
+                        entry.1 = value.clone();
+                        structural = true;
+                    }
+                    None => {
+                        self.facts.push((key, value.clone()));
+                        structural = true;
+                    }
                 },
                 Event::Invite(code) => {
                     self.set(Phase::Invite, "Отправьте код друзьям.");
                     self.code = code.clone();
+                    structural = true;
                 }
-                Event::Players(players) => self.players = players.clone(),
-                Event::Latency(rtt) => self.latency = Some(rtt.as_secs_f64() * 1000.0),
+                Event::Players(players) => {
+                    let same_structure = self.players.len() == players.len()
+                        && self.players.iter().zip(players.iter()).all(|(a, b)| {
+                            a.id == b.id && a.name == b.name && a.state == b.state && a.place == b.place
+                        });
+                    self.players = players.clone();
+                    if same_structure {
+                        latency_only = true;
+                    } else {
+                        structural = true;
+                    }
+                }
+                Event::Latency(rtt) => {
+                    self.latency = Some(rtt.as_secs_f64() * 1000.0);
+                    latency_only = true;
+                }
                 Event::Streaming if host => {
                     // The lobby stays open: the code still lets more friends in.
                     self.phase = Phase::Live;
                     self.message = "Добавьте игроков в игре.".into();
+                    structural = true;
                 }
-                Event::Streaming => self.set(Phase::Live, "Окно игры открыто."),
+                Event::Streaming => {
+                    self.set(Phase::Live, "Окно игры открыто.");
+                    structural = true;
+                }
                 Event::Finished { message, failed } => {
                     self.set(Phase::Idle, message.clone());
                     self.error = *failed;
@@ -346,13 +480,14 @@ impl Pane {
                     self.latency = None;
                     self.players.clear();
                     finished = true;
+                    structural = true;
                 }
             }
         }
         if finished {
             self.session.take();
         }
-        (!events.is_empty(), finished)
+        (structural, latency_only, finished)
     }
 }
 
@@ -390,6 +525,8 @@ struct App {
     #[serde(skip)]
     retry_nickname_at: Option<Instant>,
     #[serde(skip)]
+    nick_retry_count: u32,
+    #[serde(skip)]
     identity: Me,
     #[serde(skip)]
     book: Book,
@@ -421,14 +558,50 @@ struct App {
     #[serde(skip)]
     setup_cancelled: bool,
     #[serde(skip)]
-    driver_setup: bool,
+    window_visible: bool,
+    #[serde(skip)]
+    window_minimized: bool,
+    #[serde(skip)]
+    window_focused: bool,
+    #[serde(skip)]
+    dirty: bool,
+    #[serde(skip)]
+    last_ui_push: Instant,
+    #[serde(skip)]
+    interacted: bool,
+    #[serde(skip)]
+    english: bool,
+    #[serde(skip)]
+    prefetch_cancel: Arc<AtomicBool>,
+    #[serde(skip)]
+    session_active: Arc<AtomicBool>,
     #[serde(skip)]
     data: PathBuf,
 }
 
 impl App {
-    fn new(data: PathBuf, wake: Arc<dyn Fn() + Send + Sync>, updater: Option<Updater>) -> Result<Self> {
-        let identity = Me::load_or_create(&data)?;
+    fn new(
+        data: PathBuf,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        updater: Option<Updater>,
+        window_visible: bool,
+        prefetch_cancel: Arc<AtomicBool>,
+        session_active: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let identity = match Me::load_or_create(&data) {
+            Ok(identity) => identity,
+            Err(error) => {
+                let me_path = data.join("me.json");
+                if me_path.exists() && confirm_identity_reset(&me_path, &error) {
+                    let backup = data.join("me.json.bak");
+                    let _ = fs::remove_file(&backup);
+                    fs::rename(&me_path, &backup)?;
+                    Me::load_or_create(&data)?
+                } else {
+                    return Err(error);
+                }
+            }
+        };
         let book = Book::load(&data);
         let presence = Presence::start();
         let next_announce = identity.chosen.then(Instant::now);
@@ -449,6 +622,7 @@ impl App {
             saving_nick: false,
             pending_nickname: None,
             retry_nickname_at: None,
+            nick_retry_count: 0,
             mail_history: MailHistory::load(&data),
             sending_requests: HashSet::new(),
             identity,
@@ -464,20 +638,32 @@ impl App {
             shown_presence: None,
             launched: Instant::now(),
             setup_cancelled: false,
-            driver_setup: false,
+            window_visible,
+            window_minimized: false,
+            window_focused: window_visible,
+            dirty: false,
+            last_ui_push: Instant::now() - Duration::from_secs(10),
+            interacted: false,
+            english: false,
+            prefetch_cancel,
+            session_active,
             data,
         };
         if app.identity.chosen {
             app.listen();
         }
-        let sender = app.jobs.0.clone();
-        let wake = app.wake.clone();
+        app.start_network_check();
+        app.sync();
+        Ok(app)
+    }
+
+    fn start_network_check(&self) {
+        let sender = self.jobs.0.clone();
+        let wake = self.wake.clone();
         thread::spawn(move || {
             let _ = sender.send(Job::Network(crate::tunnel::diagnose_network()));
             wake();
         });
-        app.sync();
-        Ok(app)
     }
 
     fn listen(&mut self) {
@@ -516,6 +702,9 @@ impl App {
     }
 
     fn retry_nickname_if_due(&mut self, now: Instant) {
+        if !self.session_idle() {
+            return;
+        }
         if self.retry_nickname_at.is_some_and(|deadline| now >= deadline) {
             self.retry_nickname_at = None;
             if let Some(name) = self.pending_nickname.clone() {
@@ -667,11 +856,25 @@ impl App {
             Message::Invite { name, code, at } => {
                 let id = Invitation::id(&from, at);
                 let now = friends::now();
-                let expires = time.min(now).saturating_add(INVITE_LIFETIME);
+                // Only reject obviously ancient replays (> 24 h behind local clock);
+                // otherwise give the invite a monotonic lifetime so a fast local clock
+                // never discards a fresh invite on arrival.
+                let age_from_server = now.saturating_sub(time);
+                let remaining = if time <= now && age_from_server >= INVITE_LIFETIME {
+                    // Could be an old backlog invite from inbox history (> 15 min old).
+                    // Allow a 2-minute tolerance for modest PC clock skew ahead of server.
+                    if age_from_server >= INVITE_LIFETIME + 120 {
+                        0
+                    } else {
+                        INVITE_LIFETIME.saturating_sub(age_from_server.saturating_sub(120))
+                    }
+                } else {
+                    INVITE_LIFETIME.saturating_sub(age_from_server)
+                };
                 let accepting_friend = known.is_some_and(|f| f.status == Status::Incoming)
                     && self.sending_requests.contains(&from);
                 if (is_friend || accepting_friend)
-                    && expires > now
+                    && remaining > 0
                     && !self.mail_history.invite_cancelled(&id)
                     && !self.invitations.iter().any(|invite| invite.key == from && invite.at >= at)
                 {
@@ -683,7 +886,7 @@ impl App {
                         key: from,
                         code,
                         at,
-                        expires,
+                        expires_at: Instant::now() + Duration::from_secs(remaining),
                     });
                     self.attention = true;
                     crate::audio::play_chime();
@@ -709,14 +912,60 @@ impl App {
         Ok(())
     }
 
-    fn update(&self, view: &WebView) -> Result<()> {
+    fn ui_visible(&self) -> bool {
+        self.window_visible && !self.window_minimized
+    }
+
+    fn update(&mut self, view: &WebView) -> Result<()> {
+        if !self.ui_visible() {
+            self.dirty = true;
+            return Ok(());
+        }
+        self.dirty = false;
+        self.last_ui_push = Instant::now();
         view.evaluate_script(&format!("window.duo.applyState({});", serde_json::to_string(self)?))?;
         Ok(())
     }
 
-    fn action(&mut self, action: Action, view: &WebView) -> Result<()> {
+    fn flush_ui_if_dirty(&mut self, view: &WebView) {
+        if self.dirty && self.ui_visible() {
+            let _ = self.update(view);
+        }
+    }
+
+    fn tray_tooltip(&self) -> String {
+        if self.guest.phase == Phase::Live {
+            return if self.english { "DuoLink — In game" } else { "DuoLink — В игре" }.into();
+        }
+        if matches!(self.host.phase, Phase::Invite | Phase::Live) && !self.host.code.is_empty() {
+            let playing = self.host.players.iter().filter(|p| p.state == PlayerState::Playing).count() + 1;
+            return if self.english {
+                format!("DuoLink — Lobby ({playing})")
+            } else {
+                format!("DuoLink — Лобби ({playing})")
+            };
+        }
+        "DuoLink".into()
+    }
+
+    fn action(&mut self, action: Action, view: &WebView, tray: &mut Option<TrayHandle>) -> Result<()> {
+        if !matches!(action, Action::Ready | Action::Wake | Action::Show | Action::SetLanguage { .. }) {
+            self.interacted = true;
+        }
         match action {
             Action::Ready | Action::Wake | Action::Show => {}
+            Action::SetLanguage { lang } => {
+                self.english = lang == "en";
+                if let Some(presence) = &self.presence {
+                    presence.set_english(self.english);
+                    self.shown_presence = None;
+                }
+                if let Some(tray) = tray.as_mut() {
+                    tray.set_language(self.english);
+                    tray.set_tooltip(&self.tray_tooltip());
+                }
+                return Ok(());
+            }
             Action::SetDiscord { on } if self.discord.is_some() => {
                 self.discord = Some(on);
                 self.shown_presence = None;
@@ -760,6 +1009,7 @@ impl App {
             },
             Action::GuestStop => self.guest.stop(),
             Action::ClearCodeError if self.guest.code_error => self.guest.set(Phase::Idle, ""),
+            Action::ClearVideoError if self.guest.video_error => self.guest.set(Phase::Idle, ""),
             Action::Paste if self.session_idle() => match clipboard_win::get_clipboard_string() {
                 Ok(text) if !text.trim().is_empty() => {
                     let code: String = text.trim().chars().take(256).collect();
@@ -775,11 +1025,15 @@ impl App {
                 }
                 None => toast(view, "В этой сборке обновления выключены.")?,
             },
+            Action::CheckNetwork => {
+                self.network = None;
+                self.start_network_check();
+            }
             Action::Restart if matches!(self.update, update::Status::Ready(_)) => {
                 if !self.session_idle() {
                     toast(view, "Сначала завершите сессию.")?;
                 } else if let Some(updater) = &self.updater {
-                    match updater.relaunch() {
+                    match updater.relaunch(false) {
                         Ok(()) => self.quit = true,
                         Err(error) => toast(view, &format!("{error:#}"))?,
                     }
@@ -796,6 +1050,7 @@ impl App {
                 match friends::valid_nickname(&name) {
                     Ok(name) => {
                         self.saving_nick = true;
+                        self.nick_retry_count = 0;
                         if self.pending_nickname.as_ref() != Some(&name) || self.retry_nickname_at.is_some() {
                             self.retry_nickname_at = None;
                             self.pending_nickname = Some(name.clone());
@@ -846,7 +1101,8 @@ impl App {
             Action::CopyCode if self.identity.chosen => copy(view, &self.identity.code(), "Код друга скопирован")?,
             Action::InviteFriend { id } if self.identity.chosen => {
                 if let Some((friend, key)) = self.friend(&id).filter(|(f, _)| f.status == Status::Friend) {
-                    let lobby_open = self.host.session.is_some() || self.setup.session.is_some();
+                    let lobby_open = (self.host.session.is_some() && self.host.phase != Phase::Stopping)
+                        || (self.setup.session.is_some() && self.setup.phase != Phase::Stopping);
                     if self.session_idle() {
                         self.host_for.clear();
                         self.host_for.push(HostFor { name: friend.handle(), key, sent_at: None, joined: false });
@@ -865,7 +1121,7 @@ impl App {
             }
             Action::AcceptInvite { id, options } if self.session_idle() => {
                 if let Some(index) = self.invitations.iter().position(|invite| invite.id == id) {
-                    if self.invitations[index].expires <= friends::now() {
+                    if self.invitations[index].expires_at <= Instant::now() {
                         self.invitations.remove(index);
                         self.guest.fail("Приглашение истекло.");
                     } else {
@@ -893,6 +1149,7 @@ impl App {
             }
             _ => {}
         }
+        self.session_active.store(self.active(), Ordering::Relaxed);
         self.update(view)
     }
 
@@ -907,10 +1164,14 @@ impl App {
             let players = playing + 1;
             return PresenceStatus::Lobby { players, max: players.max(4) };
         }
+        if !self.window_visible {
+            return PresenceStatus::Off;
+        }
         PresenceStatus::Idle
     }
 
-    fn poll(&mut self, view: &WebView) {
+    fn poll(&mut self, view: &WebView, tray: &mut Option<TrayHandle>) {
+        self.session_active.store(self.active(), Ordering::Relaxed);
         if let (Some(presence), Some(true)) = (&self.presence, self.discord) {
             let status = self.presence_status();
             if self.shown_presence.as_ref() != Some(&status) {
@@ -918,39 +1179,43 @@ impl App {
                 self.shown_presence = Some(status);
             }
         }
+        if let Some(tray) = tray.as_mut() {
+            tray.set_tooltip(&self.tray_tooltip());
+        }
         let waiting = self.host.waiting();
-        let (host, host_done) = self.host.poll(true);
+        let (host_struct, host_latency, host_done) = self.host.poll(true);
         // Someone new knocked: get the host's attention.
         if self.host.waiting() > waiting {
             self.attention = true;
             crate::audio::play_chime();
         }
-        let (guest, _) = self.guest.poll(false);
-        let (setup, setup_done) = self.setup.poll(false);
-        let mut changed = host || guest || setup;
+        let (guest_struct, guest_latency, _) = self.guest.poll(false);
+        let (setup_struct, _, setup_done) = self.setup.poll(false);
+        let mut structural = host_struct || guest_struct || setup_struct;
+        let latency_changed = host_latency || guest_latency;
+        let mut friends_dirty = false;
 
         if let Some(updater) = &self.updater {
             for status in updater.statuses.try_iter() {
+                if let update::Status::Failed(reason) = &status {
+                    append_log(&self.data, "update.log", &format!("Update failed: {reason}"));
+                }
                 self.update = status;
-                changed = true;
+                structural = true;
             }
-            // Found at launch and nothing started yet: switch to it straight away.
+            // Found at launch and the user hasn't started interacting (or app is hidden in tray):
+            // switch to the new version straight away.
             if matches!(self.update, update::Status::Ready(_))
                 && self.launched.elapsed() < AUTO_RESTART
                 && self.session_idle()
-                && updater.relaunch().is_ok()
+                && (!self.interacted || !self.window_visible)
+                && updater.relaunch(!self.window_visible).is_ok()
             {
                 self.quit = true;
             }
         }
         if setup_done {
-            if std::mem::take(&mut self.driver_setup) {
-                let cancelled = std::mem::take(&mut self.setup_cancelled);
-                if !cancelled && !self.setup.message.is_empty() {
-                    let _ = toast(view, &self.setup.message);
-                }
-                self.setup.set(Phase::Idle, "");
-            } else if std::mem::take(&mut self.setup_cancelled) {
+            if std::mem::take(&mut self.setup_cancelled) {
                 self.host_for.clear();
                 self.setup.set(Phase::Idle, "");
                 self.host.set(Phase::Idle, "");
@@ -960,6 +1225,7 @@ impl App {
             } else {
                 self.start_host();
             }
+            structural = true;
         }
 
         // Friend invite: hand the session code to the friend once it exists.
@@ -968,10 +1234,14 @@ impl App {
         let present: std::collections::HashSet<String> =
             self.host.players.iter().map(|p| p.name.clone()).collect();
         // A guest who joined and then left may be invited again.
+        let host_for_before = self.host_for.len();
         self.host_for.retain(|target| {
             let nick = target.name.split('#').next().unwrap_or_default();
             !target.joined || present.contains(nick)
         });
+        if self.host_for.len() != host_for_before {
+            structural = true;
+        }
         for target in &mut self.host_for {
             if target.sent_at.is_none() && lobby_ready {
                 let at = friends::now();
@@ -984,7 +1254,7 @@ impl App {
         for (key, at) in invites_to_send {
             let message = Message::Invite { name: self.identity.name.clone(), code: self.host.code.clone(), at };
             self.send(key, &message, move |result| Job::InviteSent { key, at, result });
-            changed = true;
+            structural = true;
         }
         if host_done {
             for target in std::mem::take(&mut self.host_for) {
@@ -992,12 +1262,12 @@ impl App {
                     self.tell(&target.key, &Message::InviteCancel { at });
                 }
             }
-            changed = true;
+            structural = true;
         }
         let count = self.invitations.len();
-        let now = friends::now();
-        self.invitations.retain(|invite| invite.expires > now);
-        changed |= self.invitations.len() != count;
+        let now = Instant::now();
+        self.invitations.retain(|invite| invite.expires_at > now);
+        structural |= self.invitations.len() != count;
 
         let incoming: Vec<Incoming> = self.inbox.as_ref().map(|i| i.messages.try_iter().collect()).unwrap_or_default();
         let mut mail_changed = false;
@@ -1007,9 +1277,10 @@ impl App {
             {
                 let _ = self.handle_mail(view, from, message, time);
                 mail_changed = true;
+                friends_dirty = true;
             }
         }
-        changed |= mail_changed;
+        structural |= mail_changed;
         if mail_changed && self.mail_history.save(&self.data).is_err() {
             let _ = toast(view, "Не удалось сохранить историю сообщений.");
         }
@@ -1029,6 +1300,7 @@ impl App {
                     match result {
                         Ok(key) => {
                             let _ = self.befriend(view, key, &name, input);
+                            friends_dirty = true;
                         }
                         Err(error) => {
                             let _ = toast(view, &error.to_string());
@@ -1041,26 +1313,54 @@ impl App {
                     }
                     let requested = std::mem::take(&mut self.saving_nick);
                     if let Err(error) = result {
-                        let logs = self.data.join("logs");
-                        let _ = fs::create_dir_all(&logs);
-                        let _ = fs::write(logs.join("friends.log"), format!("Nickname publication: {error:#}\n"));
-                        let delay = if requested { Duration::from_secs(2) } else { DIRECTORY_RETRY };
+                        append_log(&self.data, "friends.log", &format!("Nickname publication: {error:#}"));
+                        if requested {
+                            let _ = toast(view, &error.to_string());
+                        }
+                        self.nick_retry_count = self.nick_retry_count.saturating_add(1);
+                        let delay = if requested {
+                            Duration::from_secs(10)
+                        } else {
+                            match self.nick_retry_count {
+                                1 => DIRECTORY_RETRY,
+                                2 => Duration::from_secs(120),
+                                _ => Duration::from_secs(600),
+                            }
+                        };
                         self.retry_nickname_at = Some(Instant::now() + delay);
                     } else {
                         self.pending_nickname = None;
                         self.retry_nickname_at = None;
+                        self.nick_retry_count = 0;
                         let first = !self.identity.chosen;
                         let renamed = name != self.identity.name;
                         match self.identity.rename(&name) {
                             Ok(()) => {
+                                friends_dirty = true;
                                 self.next_announce = Some(Instant::now() + DIRECTORY_REFRESH);
+                                if requested {
+                                    let _ = toast(view, "Ник сохранён.");
+                                }
                                 if first {
                                     self.listen();
                                 } else if renamed {
-                                    for friend in self.book.entries.iter().filter(|f| f.status != Status::Incoming) {
-                                        if let Some(key) = friend.public() {
-                                            self.tell(&key, &Message::Rename { name: name.clone() });
-                                        }
+                                    let recipients: Vec<([u8; 32], String)> = self
+                                        .book
+                                        .entries
+                                        .iter()
+                                        .filter(|f| f.status == Status::Friend)
+                                        .filter_map(|f| {
+                                            let key = f.public()?;
+                                            let env = self.identity.seal(&key, &Message::Rename { name: name.clone() }).ok()?;
+                                            Some((key, env))
+                                        })
+                                        .collect();
+                                    if !recipients.is_empty() {
+                                        thread::spawn(move || {
+                                            for (key, envelope) in recipients {
+                                                let _ = friends::deliver(&envelope, &key);
+                                            }
+                                        });
                                     }
                                 }
                             }
@@ -1070,6 +1370,7 @@ impl App {
                 }
                 Job::FriendRequest { key, new, input, result } => {
                     self.sending_requests.remove(&key);
+                    friends_dirty = true;
                     if result.is_ok() {
                         let _ = clear_friend_input(view, &input);
                     }
@@ -1087,6 +1388,7 @@ impl App {
                 }
                 Job::FriendAccepted { key, input, result } => {
                     self.sending_requests.remove(&key);
+                    friends_dirty = true;
                     if let (Ok(()), Some(input)) = (&result, input) {
                         let _ = clear_friend_input(view, &input);
                     }
@@ -1118,18 +1420,27 @@ impl App {
                     }
                 }
             }
-            changed = true;
+            structural = true;
         }
 
-        if changed {
+        if friends_dirty {
             self.sync();
+        }
+        if structural {
             let _ = self.update(view);
+        } else if latency_changed {
+            if !self.ui_visible() {
+                self.dirty = true;
+            } else if self.window_focused || self.last_ui_push.elapsed() >= Duration::from_secs(1) {
+                let _ = self.update(view);
+            } else {
+                self.dirty = true;
+            }
         }
     }
 
     fn next_invite_expiry(&self) -> Option<Instant> {
-        let expires = self.invitations.iter().map(|invite| invite.expires).min()?;
-        Some(Instant::now() + Duration::from_secs(expires.saturating_sub(friends::now())))
+        self.invitations.iter().map(|invite| invite.expires_at).min()
     }
 
     fn active(&self) -> bool {
@@ -1139,19 +1450,35 @@ impl App {
     }
 
     fn shutdown(&mut self) {
-        if let Some(updater) = &self.updater {
+        self.prefetch_cancel.store(true, Ordering::Relaxed);
+        if let Some(updater) = self.updater.as_mut() {
             updater.stop();
         }
         let sessions = [self.host.session.as_ref(), self.guest.session.as_ref(), self.setup.session.as_ref()];
         for session in sessions.into_iter().flatten() {
             session.cancel();
         }
+        let mut cancel_handles = Vec::new();
         for target in &self.host_for {
-            if let (Some(at), false) = (target.sent_at, target.joined) {
-                self.tell(&target.key, &Message::InviteCancel { at });
+            if let (Some(at), false) = (target.sent_at, target.joined)
+                && let Ok(envelope) = self.identity.seal(&target.key, &Message::InviteCancel { at })
+            {
+                let key = target.key;
+                cancel_handles.push(thread::spawn(move || {
+                    friends::send_once(&envelope, &key);
+                }));
             }
         }
         self.inbox = None;
+        let cancel_by = Instant::now() + Duration::from_millis(1500);
+        for handle in cancel_handles {
+            while !handle.is_finished() && Instant::now() < cancel_by {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
         let by = Instant::now() + Duration::from_secs(2);
         while Instant::now() < by && sessions.into_iter().flatten().any(|session| !session.finished()) {
             thread::sleep(Duration::from_millis(30));
@@ -1274,18 +1601,22 @@ pub fn run(hidden: bool) -> Result<()> {
         .with_url(VIEW)
         .build(&window)
         .context("Не удалось открыть окно DuoLink.")?;
-    prefetch_engines(data.clone());
+    let prefetch_cancel = Arc::new(AtomicBool::new(false));
+    let session_active = Arc::new(AtomicBool::new(false));
+    prefetch_engines(data.clone(), prefetch_cancel.clone(), session_active.clone());
     // Closing the window keeps DuoLink in the tray, so invites still arrive.
-    let _tray = tray(event_loop.create_proxy())?;
+    let mut tray_handle = Some(tray(event_loop.create_proxy())?);
     let shower = event_loop.create_proxy();
     crate::platform::on_show_request(move || {
         let _ = shower.send_event(Action::Show);
     });
-    let mut app = App::new(data, wake, updater)?;
+    let mut app = App::new(data, wake, updater, !hidden, prefetch_cancel, session_active)?;
     if hidden {
+        set_webview_visible(&view, false);
         memory_level(&view, true);
     } else {
         window.set_visible(true);
+        set_webview_visible(&view, true);
     }
     event_loop.run(move |event, _, control| {
         match event {
@@ -1293,23 +1624,31 @@ pub fn run(hidden: bool) -> Result<()> {
                 window.set_visible(true);
                 window.set_minimized(false);
                 window.set_focus();
+                app.window_visible = true;
+                app.window_minimized = false;
+                app.window_focused = true;
+                set_webview_visible(&view, true);
+                memory_level(&view, false);
+                app.flush_ui_if_dirty(&view);
             }
             WindowEvent::UserEvent(action) => {
-                if let Err(error) = app.action(action, &view) {
+                if let Err(error) = app.action(action, &view, &mut tray_handle) {
                     let _ = toast(&view, &error.to_string());
                 }
                 if app.quit {
                     window.set_visible(false);
                     app.shutdown();
+                    tray_handle.take();
                     *control = ControlFlow::Exit;
                     return;
                 }
             }
             WindowEvent::MainEventsCleared => {
-                app.poll(&view);
+                app.poll(&view, &mut tray_handle);
                 if app.quit {
                     window.set_visible(false);
                     app.shutdown();
+                    tray_handle.take();
                     *control = ControlFlow::Exit;
                     return;
                 }
@@ -1317,6 +1656,11 @@ pub fn run(hidden: bool) -> Result<()> {
                     // An invite or a knock while in the tray: show the window.
                     if !window.is_visible() {
                         window.set_visible(true);
+                        app.window_visible = true;
+                        app.window_minimized = false;
+                        set_webview_visible(&view, true);
+                        memory_level(&view, false);
+                        app.flush_ui_if_dirty(&view);
                     }
                     window.request_user_attention(Some(UserAttentionType::Critical));
                 }
@@ -1324,17 +1668,45 @@ pub fn run(hidden: bool) -> Result<()> {
                 app.retry_nickname_if_due(Instant::now());
             }
             WindowEvent::WindowEvent { event: NativeEvent::Focused(focused), .. } => {
-                memory_level(&view, !focused);
+                app.window_focused = focused;
+                if app.ui_visible() {
+                    memory_level(&view, !focused);
+                    if focused {
+                        app.flush_ui_if_dirty(&view);
+                    }
+                }
+            }
+            WindowEvent::WindowEvent { event: NativeEvent::Resized(size), .. } => {
+                let minimized = size.width == 0 || size.height == 0 || window.is_minimized();
+                if minimized != app.window_minimized {
+                    app.window_minimized = minimized;
+                    if minimized {
+                        set_webview_visible(&view, false);
+                        memory_level(&view, true);
+                    } else if app.window_visible {
+                        set_webview_visible(&view, true);
+                        memory_level(&view, !app.window_focused);
+                        app.flush_ui_if_dirty(&view);
+                    }
+                }
             }
             WindowEvent::WindowEvent { event: NativeEvent::CloseRequested, .. } => {
                 // The cross hides; "Выйти" in the tray menu exits.
                 window.set_visible(false);
+                app.window_visible = false;
+                app.window_focused = false;
+                set_webview_visible(&view, false);
                 memory_level(&view, true);
             }
             _ => {}
         }
         *control = if app.active() {
-            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(80))
+            let interval = if app.ui_visible() {
+                Duration::from_millis(80)
+            } else {
+                Duration::from_millis(150)
+            };
+            ControlFlow::WaitUntil(Instant::now() + interval)
         } else {
             app.next_invite_expiry().into_iter().chain(app.next_announce).chain(app.retry_nickname_at).min()
                 .map_or(ControlFlow::Wait, ControlFlow::WaitUntil)

@@ -34,7 +34,6 @@ pub(crate) fn relay_url() -> String {
 // public topic leaks nothing. Every topic is a 32-hex hash, so it is hard to
 // guess and effectively private.
 const ORIGIN: &str = "https://ntfy.sh";
-static USE_FIXED_ADDRESS: AtomicBool = AtomicBool::new(false);
 // STUN uses public servers only (Google, Cloudflare); no private VPS.
 pub(crate) const STUN: [SocketAddrV4; 2] = [
     SocketAddrV4::new(std::net::Ipv4Addr::new(142, 250, 74, 14), 19302),
@@ -52,32 +51,16 @@ fn signal(topic: &str) -> String {
     format!("{ORIGIN}/{topic}")
 }
 
-fn signal_curl(fixed: bool) -> Result<Command> {
+fn signal_curl() -> Result<Command> {
     let mut command = curl()?;
     command.args(["--connect-timeout", "3"]);
-    let _ = fixed;
     Ok(command)
-}
-
-fn connection_failed(code: Option<i32>) -> bool {
-    matches!(code, Some(6 | 7 | 28))
-}
-
-fn with_signal_route<T>(request: impl Fn(bool) -> Result<(T, bool)>) -> Result<T> {
-    let fixed = USE_FIXED_ADDRESS.load(Ordering::Relaxed);
-    let (value, retry) = request(fixed)?;
-    if !retry {
-        return Ok(value);
-    }
-    let (value, failed) = request(!fixed)?;
-    if !failed {
-        USE_FIXED_ADDRESS.store(!fixed, Ordering::Relaxed);
-    }
-    Ok(value)
 }
 
 #[derive(Deserialize)]
 pub(crate) struct SignalEvent {
+    #[serde(default)]
+    pub event: String,
     pub topic: String,
     pub time: u64,
     #[serde(default)]
@@ -85,44 +68,37 @@ pub(crate) struct SignalEvent {
 }
 
 pub(crate) fn post(topic: &str, body: &str, timeout: &str) -> Result<u16> {
-    with_signal_route(|fixed| {
-        let mut child = signal_curl(fixed)?
-            .args(["--max-time", timeout, "--data-binary", "@-",
-                "--output", "NUL", "--write-out", "%{http_code}"])
-            .arg(signal(topic))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let written = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(body.as_bytes()).is_ok());
-        let output = child.wait_with_output()?;
-        let status = String::from_utf8_lossy(&output.stdout).trim().parse().unwrap_or(0);
-        if status == 0 && connection_failed(output.status.code()) {
-            return Ok((0, true));
-        }
-        // curl can receive a success status before the response finishes.
-        if (!written || !output.status.success()) && (200..300).contains(&status) {
-            return Ok((0, false));
-        }
-        if status == 0 {
-            anyhow::bail!("curl {}", output.status.code().unwrap_or(-1));
-        }
-        Ok((status, false))
-    })
+    let mut child = signal_curl()?
+        .args(["--max-time", timeout, "--data-binary", "@-",
+            "--output", "NUL", "--write-out", "%{http_code}"])
+        .arg(signal(topic))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let written = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(body.as_bytes()).is_ok());
+    let output = child.wait_with_output()?;
+    let status = String::from_utf8_lossy(&output.stdout).trim().parse().unwrap_or(0);
+    // curl can receive a success status before the response finishes.
+    if (!written || !output.status.success()) && (200..300).contains(&status) {
+        return Ok(0);
+    }
+    if status == 0 {
+        anyhow::bail!("curl {}", output.status.code().unwrap_or(-1));
+    }
+    Ok(status)
 }
 
 pub(crate) fn history(topic: &str, timeout: &str) -> Result<Vec<SignalEvent>> {
-    let request = || with_signal_route(|fixed| {
-        let output = signal_curl(fixed)?
+    let request = || {
+        signal_curl()?
             .args(["--fail", "--max-time", timeout, "--write-out", "\n%{http_code}"])
             .arg(format!("{}/json?poll=1&since=all", signal(topic)))
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            .context("Нет связи.")?;
-        let retry = connection_failed(output.status.code());
-        Ok((output, retry))
-    });
+            .context("Нет связи.")
+    };
     let mut output = request()?;
     let (_, status) = history_response(&output.stdout);
     if matches!(status, b"429" | b"503") {
@@ -159,21 +135,29 @@ impl Subscription {
         let task_stop = stop.clone();
         thread::spawn(move || {
             let mut cursor = since;
-            let mut last_time = 0;
             let mut retry = 1;
-            let mut fixed = USE_FIXED_ADDRESS.load(Ordering::Relaxed);
             let mut deliver = |event: SignalEvent| {
-                if event.topic == topic && !event.message.is_empty() && event.time >= last_time {
+                // Advance cursor on keepalive ticks too so idle reconnects
+                // don't keep re-fetching stale hours-old boundary messages.
+                if event.time > 0 {
                     cursor = cursor.max(event.time);
-                    last_time = event.time;
+                }
+                if event.topic == topic && !event.message.is_empty() && event.event != "keepalive" {
                     receive(event);
                 }
                 cursor
             };
             let mut since = since.saturating_sub(1);
             while !task_stop.load(Ordering::Relaxed) {
-                let spawned = signal_curl(fixed).and_then(|mut command| Ok(command
-                    .args(["--fail", "--no-buffer", "--max-time", "1800"])
+                // ntfy sends keepalive frames every ~45 s: speed-limit 1 for
+                // 90 s + TCP keepalive detects dead Wi-Fi / sleep sockets in
+                // ~90 s instead of hanging silently for 30 minutes.
+                let spawned = signal_curl().and_then(|mut command| Ok(command
+                    .args([
+                        "--fail", "--no-buffer", "--max-time", "1800",
+                        "--keepalive-time", "30",
+                        "--speed-limit", "1", "--speed-time", "90",
+                    ])
                     .arg(format!("{}/json?since={since}", signal(&topic)))
                     .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?));
                 if let Ok(mut process) = spawned {
@@ -196,18 +180,16 @@ impl Subscription {
                         }
                     }
                     let process = task_child.lock().unwrap().take();
-                    let status = process.and_then(|mut process| process.wait().ok());
-                    if !connected && !task_stop.load(Ordering::Relaxed) {
-                        if status.is_some_and(|status| connection_failed(status.code())) {
-                            fixed = !fixed;
-                        } else if let Ok(events) = history(&topic, "4") {
-                            // When the server has no free streaming slot, short
-                            // HTTPS reads can still receive invitations and mail.
-                            for event in events {
-                                since = deliver(event).saturating_sub(1);
-                            }
-                            retry = 15;
+                    let _ = process.and_then(|mut process| process.wait().ok());
+                    if !connected && !task_stop.load(Ordering::Relaxed)
+                        && let Ok(events) = history(&topic, "4")
+                    {
+                        // When streaming is temporarily unavailable, short
+                        // HTTPS polls can still receive invitations and mail.
+                        for event in events {
+                            since = deliver(event).saturating_sub(1);
                         }
+                        retry = 15;
                     }
                 }
                 let jitter = rand::random::<u8>() % 30;

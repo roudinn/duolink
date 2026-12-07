@@ -78,18 +78,26 @@ pub fn tag(key: &[u8; 32]) -> u16 {
     (u32::from_be_bytes(hash[..4].try_into().unwrap()) % 10_000) as u16
 }
 
-/// Creator nicknames get a fixed, memorable tag instead of the key-derived one.
-/// Everyone else keeps the tag derived from their public key.
-const CREATORS: [(&str, &str); 2] = [("roud", "1"), ("maxudgorade", "05")];
+/// Creator nicknames get a fixed, memorable tag only when backed by the
+/// creator's real public key. Everyone else keeps the key-derived 4-digit tag,
+/// preventing impersonation and directory collisions on `roud#1`/`maxudgorade#05`.
+const CREATORS: [(&str, &str, &str); 2] = [
+    ("roud", "1", "rtJi6Xe7Rq4tfssAdwsla0RCJbNyeUUsw66Mjp52LQE"),
+    ("maxudgorade", "05", "rO6G1NDOSxiKYtuHquzpS2vLar5pU66j59jZGIa7JTM"),
+];
 
-fn creator_tag(name: &str) -> Option<&'static str> {
+fn creator_tag(name: &str, key: &[u8; 32]) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
-    CREATORS.iter().find(|(nick, _)| *nick == lower).map(|(_, tag)| *tag)
+    let encoded = URL_SAFE_NO_PAD.encode(key);
+    CREATORS
+        .iter()
+        .find(|(nick, _, pubkey)| *nick == lower && *pubkey == encoded)
+        .map(|(_, tag, _)| *tag)
 }
 
 /// The numeric tag used in the directory: fixed for creators, key-derived otherwise.
 pub fn tag_for(name: &str, key: &[u8; 32]) -> u16 {
-    match creator_tag(name) {
+    match creator_tag(name, key) {
         Some(fixed) => fixed.parse().unwrap_or_else(|_| tag(key)),
         None => tag(key),
     }
@@ -97,7 +105,7 @@ pub fn tag_for(name: &str, key: &[u8; 32]) -> u16 {
 
 /// The tag as shown after `#`: creators keep their short form, others use 4 digits.
 pub fn tag_label(name: &str, key: &[u8; 32]) -> String {
-    match creator_tag(name) {
+    match creator_tag(name, key) {
         Some(fixed) => fixed.to_string(),
         None => format!("{:04}", tag(key)),
     }
@@ -316,16 +324,29 @@ pub struct Book {
 impl Book {
     pub fn load(data: &Path) -> Self {
         let path = data.join("friends.json");
-        let entries = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let entries = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    // Back up corrupted friends file instead of silently overwriting it.
+                    let _ = fs::rename(&path, path.with_extension("json.bak"));
+                    Vec::new()
+                }
+            },
+            Err(_) => Vec::new(),
+        };
         Self { path, entries }
     }
 
     fn save(&self) {
-        if let Ok(bytes) = serde_json::to_vec_pretty(&self.entries) {
-            let _ = fs::write(&self.path, bytes);
+        let Some(parent) = self.path.parent() else { return };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        if let Ok(mut file) = tempfile::NamedTempFile::new_in(parent)
+            && serde_json::to_writer_pretty(file.as_file_mut(), &self.entries).is_ok()
+        {
+            let _ = file.persist(&self.path);
         }
     }
 
@@ -409,6 +430,12 @@ fn post_background(topic: String, body: String) {
     });
 }
 
+/// Sends a sealed message to a friend's inbox with a single fast attempt
+/// (used during app shutdown where we have a tight exit budget).
+pub fn send_once(envelope: &str, to: &[u8; 32]) {
+    let _ = infra::post(&inbox_topic(to), envelope, "2");
+}
+
 /// Sends a sealed message to a friend's inbox.
 pub fn send(envelope: String, to: &[u8; 32]) {
     post_background(inbox_topic(to), envelope);
@@ -438,7 +465,7 @@ pub fn publish_nickname(name: &str, public: &[u8; 32]) -> Result<()> {
             Ok(status) if (500..=599).contains(&status) || status == 429 => last_status = status,
             Ok(0) => {
                 if attempt == 2 {
-                    bail!("Connection or DNS lookup timed out");
+                    bail!("Превышено время ожидания соединения или DNS.");
                 }
             }
             Ok(status) => bail!("HTTP {status}"),
@@ -520,10 +547,18 @@ pub struct MailHistory {
 
 impl MailHistory {
     pub fn load(data: &Path) -> Self {
-        let Ok(bytes) = fs::read(data.join("inbox.json")) else { return Self::default() };
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| Self {
-            legacy_through: serde_json::from_slice(&bytes).unwrap_or(0),
-            ..Self::default()
+        let path = data.join("inbox.json");
+        let Ok(bytes) = fs::read(&path) else { return Self::default() };
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            if let Ok(legacy_through) = serde_json::from_slice::<u64>(&bytes) {
+                Self {
+                    legacy_through,
+                    ..Self::default()
+                }
+            } else {
+                let _ = fs::rename(&path, path.with_extension("json.bak"));
+                Self::default()
+            }
         })
     }
 
@@ -632,11 +667,16 @@ mod tests {
         assert_eq!(parse_handle(&text).unwrap(), ("bob".into(), tag(&key)));
         assert!(parse_handle("bob#12345").is_err());
         assert!(parse_handle("bob").is_err());
-        // Creators keep their short, fixed tags.
-        assert_eq!(handle("roud", &key), "roud#1");
+        // Creators keep their short, fixed tags only for their real public keys.
+        let roud_key: [u8; 32] = URL_SAFE_NO_PAD.decode(CREATORS[0].2).unwrap().try_into().unwrap();
+        let max_key: [u8; 32] = URL_SAFE_NO_PAD.decode(CREATORS[1].2).unwrap().try_into().unwrap();
+        assert_eq!(handle("roud", &roud_key), "roud#1");
         assert_eq!(parse_handle("roud#1").unwrap(), ("roud".into(), 1));
-        assert_eq!(handle("maxudgorade", &key), "maxudgorade#05");
+        assert_eq!(handle("maxudgorade", &max_key), "maxudgorade#05");
         assert_eq!(parse_handle("maxudgorade#05").unwrap(), ("maxudgorade".into(), 5));
+        // Impostor keys using a creator nickname get a regular 4-digit key-derived tag.
+        assert_ne!(handle("roud", &key), "roud#1");
+        assert_ne!(handle("maxudgorade", &key), "maxudgorade#05");
         // Different keys almost always get different tags.
         let tags: HashSet<u16> = (0u8..50).map(|i| tag(&[i; 32])).collect();
         assert!(tags.len() > 45);

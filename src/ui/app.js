@@ -14,6 +14,7 @@ let view = "play";
 let confirmRemove = null;
 let toastTimer;
 let pendingPlayState;
+let guestWasLive = false;
 const main = document.querySelector("main");
 const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 // Wide windows show the friends panel beside the main area at all times.
@@ -41,9 +42,11 @@ function avatar(el, name) {
 }
 
 function line(id, message, error = false) {
+  const el = $(id);
   text(id, message);
   show(id, Boolean(message));
-  $(id).classList.toggle("error", error);
+  el.classList.toggle("error", error);
+  el.setAttribute("role", error ? "alert" : "status");
 }
 
 /* ---------------- video preferences ---------------- */
@@ -55,8 +58,25 @@ function options() {
   return out;
 }
 
+function validateVideoField(id) {
+  const el = $(id);
+  const raw = el.value.trim();
+  if (!raw) {
+    el.removeAttribute("aria-invalid");
+    return;
+  }
+  const n = Number(raw);
+  let valid = /^\d+$/.test(raw) && Number.isSafeInteger(n) && n > 0;
+  if (valid && (id === "width" || id === "height")) valid = n % 2 === 0;
+  if (valid && id === "bitrate") valid = n <= 500;
+  if (valid) el.removeAttribute("aria-invalid");
+  else el.setAttribute("aria-invalid", "true");
+}
+
 function save() {
+  for (const id of NUMBERS) validateVideoField(id);
   try { localStorage.setItem(STORE, JSON.stringify(options())); } catch { /* unavailable */ }
+  if (state?.guest.videoError) send("clear_video_error");
 }
 
 function restore() {
@@ -117,6 +137,7 @@ function renderSession(who, pane, table) {
   show(`${who}-live`, active);
   if (!active) {
     line(`${who}-result`, notice(pane.message), pane.error);
+    line(`${who}-warning`, "", false);
     $(`${who}-details`).open = false;
     return;
   }
@@ -127,6 +148,15 @@ function renderSession(who, pane, table) {
     ([name, value]) => name === "Соединение" && value.startsWith("Интернет · ретрансляция · "),
   );
   line(`${who}-message`, relayed ? tr("Через сервер. Задержка может быть выше.") : notice(message));
+  const warnings = [];
+  for (const [name, value] of pane.facts) {
+    if (value === "Фоновая запись включена") {
+      warnings.push(pick("Фоновая запись Xbox Game Bar включена — она добавляет задержку.", "Xbox Game Bar background recording is on — it adds latency."));
+    } else if (name === "Отброшено пакетов" && Number.parseInt(value, 10) > 0) {
+      warnings.push(`${tr(name)}: ${value}`);
+    }
+  }
+  line(`${who}-warning`, warnings.join(" · "), warnings.length > 0);
   show(`${who}-details`, pane.facts.length > 0);
   renderFacts(`${who}-facts`, pane.facts);
   $(`${who}-stop`).disabled = pane.phase === "stopping";
@@ -232,8 +262,10 @@ function renderPlayers(players) {
     }
     const ping = typeof player.latency === "number"
       ? `${player.latency < 10 ? player.latency.toFixed(1) : Math.round(player.latency)} ${tr("мс")}` : "";
+    const place = player.place ? factValue("Соединение", player.place) : "";
+    const playingNote = [place, ping].filter(Boolean).join(" · ");
     const label = player.state === "waiting" ? tr("Хочет играть")
-      : player.state === "starting" ? tr("Открывает игру…") : ping;
+      : player.state === "starting" ? tr("Открывает игру…") : playingNote;
     if (entry.note.textContent !== label) entry.note.textContent = label;
     const title = player.state === "playing" && ping ? tr("Сетевой пинг (туда и обратно)") : "";
     if (entry.note.title !== title) entry.note.title = title;
@@ -360,8 +392,9 @@ function renderFriends(next) {
   $("add-button").disabled = next.lookingUp;
   text("add-button", tr(next.lookingUp ? "Ищем…" : "Добавить"));
 
-  // A running lobby takes more friends; a guest session or setup does not.
-  const lobbyOpen = next.host.phase !== "idle" || next.setup.phase !== "idle";
+  // A running lobby takes more friends; a stopping or guest session does not.
+  const lobbyOpen = (next.host.phase !== "idle" && next.host.phase !== "stopping")
+    || (next.setup.phase !== "idle" && next.setup.phase !== "stopping");
   const busy = next.guest.phase !== "idle" || (sessionBusy(next) && !lobbyOpen);
   const invited = new Set(lobbyOpen ? next.hostFor.map((f) => f.name) : []);
   const byName = (a, b) => a.name.localeCompare(b.name);
@@ -393,14 +426,15 @@ function renderFriends(next) {
 
 function renderSettings(next) {
   show("copy-friend-code", next.me.chosen);
-  show("network-row", Boolean(next.network));
-  text("network-note", next.network ? tr(next.network) : "");
+  text("network-note", next.network ? tr(next.network) : tr("Проверяем…"));
+  $("network-check").disabled = !next.network;
   show("discord-row", next.discord !== null);
   if (next.discord !== null) $("discord").checked = next.discord;
   $("autostart").checked = next.autostart;
   const u = next.update;
   const busy = sessionBusy(next);
   const ready = u.state === "ready";
+  const failedDetail = u.state === "failed" && typeof u.version === "string" ? u.version.trim() : "";
   const notes = {
     checking: tr("Проверяем…"),
     current: pick(`${next.version} · последняя версия`, `${next.version} · up to date`),
@@ -409,6 +443,7 @@ function renderSettings(next) {
     failed: tr("Не удалось обновить. Проверьте ещё раз."),
   };
   text("update-note", notes[u.state] ?? pick(`Версия ${next.version}`, `Version ${next.version}`));
+  $("update-note").title = failedDetail;
   text("update-check", tr(ready ? "Перезапустить" : "Проверить"));
   const updateButton = $("update-check");
   const updatePending = ["checking", "downloading"].includes(u.state);
@@ -474,8 +509,14 @@ function updateState(next) {
       next.host.phase !== "idle" ? "host-title" : next.guest.phase !== "idle" ? "guest-title" : "host-start";
     $(id).focus();
   }
-  if (prev?.guest.phase === "live" && next.guest.phase === "idle") guestCode.value = "";
-  if (next.host.phase === "approval" && prev?.host.phase !== "approval") {
+  if (next.guest.phase === "live") guestWasLive = true;
+  if (guestWasLive && next.guest.phase === "idle") {
+    guestCode.value = "";
+    guestWasLive = false;
+  }
+  const waitingBefore = (prev?.host.players ?? []).filter((p) => p.state === "waiting").length;
+  const waitingNow = next.host.players.filter((p) => p.state === "waiting").length;
+  if (waitingNow > waitingBefore && view !== "play") {
     go("play");
   }
   if (next.me.chosen && !prev?.me.chosen && view === "friends" && !settings.open) $("add-input").focus();
@@ -615,6 +656,7 @@ for (const id of FLAGS) $(id).addEventListener("change", save);
 language.addEventListener("change", () => {
   try { localStorage.setItem(languageKey, language.value); } catch { /* storage unavailable */ }
   applyLanguage();
+  send("set_language", { lang: language.value });
   line("settings-feedback", "");
   if (state) render(state);
 });
@@ -635,3 +677,4 @@ window.duo = {
 
 restore();
 send("ready");
+send("set_language", { lang: language.value });

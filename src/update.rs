@@ -25,7 +25,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-use crate::platform::{ProcessLock, system_tool};
+use crate::platform::{Process, ProcessLock, system_tool};
 
 const REPOSITORY: &str = "roudinn/duolink";
 const ASSET: &str = "DuoLink.exe";
@@ -67,13 +67,26 @@ pub(crate) fn update_lock(exe: &Path) -> Result<Option<ProcessLock>> {
     ProcessLock::try_acquire(&format!(r"Local\DuoLink.Update.{key:x}"))
 }
 
-/// Removes what a previous update left behind. Called on every start.
+/// Removes what a previous update left behind (including `.old-*.exe` and stale
+/// `.update-*` staging directories). Called on every start.
 pub fn cleanup() {
     if let Ok(exe) = std::env::current_exe()
         && updatable(&exe)
         && let Ok(Some(_lock)) = update_lock(&exe)
     {
         let _ = fs::remove_file(old_path(&exe));
+        if let Some(parent) = exe.parent()
+            && let Ok(entries) = fs::read_dir(parent)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if name.starts_with("duolink.old") && name.ends_with(".exe") {
+                    let _ = fs::remove_file(entry.path());
+                } else if name.starts_with(".update-") && entry.path().is_dir() {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
     }
 }
 
@@ -200,35 +213,35 @@ fn sha256(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-/// Downloads `release` into `target` over several connections at once.
-/// A connection slower than 100 KB/s for 4 s is dropped and opened again.
-fn download(release: &Release, target: &Path, progress: &dyn Fn(u8), stopping: &Mutex<bool>) -> Result<()> {
+/// Downloads `release` into `target` using `parts` parallel connections,
+/// wrapped in Job Objects so children are always cleaned up on exit/error.
+fn download_parts(release: &Release, target: &Path, parts: u64, progress: &dyn Fn(u8), stopping: &Mutex<bool>) -> Result<()> {
     let cancelled = || -> Result<()> {
         ensure!(!*stopping.lock().unwrap(), "Обновление отменено.");
         Ok(())
     };
-    let parts = if release.size >= 1 << 20 { PARTS } else { 1 };
     let chunk = release.size.div_ceil(parts).max(1);
     let files: Vec<PathBuf> = (0..parts).map(|i| target.with_extension(format!("part{i}"))).collect();
-    let mut running = Vec::new();
+    let mut running: Vec<Process> = Vec::new();
     for (i, file) in files.iter().enumerate() {
         let mut command = curl()?;
+        // Tolerate slow/throttled connections (~16 KB/s per stream for 15 s)
+        // instead of dropping <3.2 Mbps links every 4 seconds.
         command
-            .args(["--max-time", "300", "--retry", "5", "--retry-all-errors", "--retry-delay", "0"])
-            .args(["--speed-limit", "100000", "--speed-time", "4"]);
+            .args(["--max-time", "300", "--retry", "5", "--retry-all-errors", "--retry-delay", "1"])
+            .args(["--speed-limit", "16000", "--speed-time", "15"]);
         if parts > 1 {
             let start = i as u64 * chunk;
             let end = (start + chunk).min(release.size) - 1;
             command.args(["--range", &format!("{start}-{end}")]);
         }
-        let child = command
+        command
             .arg("--output")
             .arg(file)
             .arg(&release.url)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Не удалось запустить загрузку.")?;
+            .stderr(Stdio::null());
+        let child = Process::spawn(&mut command).context("Не удалось запустить загрузку.")?;
         running.push(child);
     }
     let result = (|| -> Result<()> {
@@ -236,7 +249,7 @@ fn download(release: &Release, target: &Path, progress: &dyn Fn(u8), stopping: &
             cancelled()?;
             let mut done = true;
             for child in &mut running {
-                match child.try_wait()? {
+                match child.status()? {
                     Some(status) => ensure!(status.success(), "Не удалось скачать обновление."),
                     None => done = false,
                 }
@@ -252,9 +265,9 @@ fn download(release: &Release, target: &Path, progress: &dyn Fn(u8), stopping: &
         }
     })();
     if result.is_err() {
-        for child in &mut running {
-            let _ = child.kill();
-            let _ = child.wait();
+        drop(running);
+        for file in &files {
+            let _ = fs::remove_file(file);
         }
     }
     result?;
@@ -264,6 +277,22 @@ fn download(release: &Release, target: &Path, progress: &dyn Fn(u8), stopping: &
         let _ = fs::remove_file(file);
     }
     Ok(())
+}
+
+fn download(release: &Release, target: &Path, progress: &dyn Fn(u8), stopping: &Mutex<bool>) -> Result<()> {
+    let parts = if release.size >= 1 << 20 { PARTS } else { 1 };
+    if parts > 1 {
+        match download_parts(release, target, parts, progress, stopping) {
+            Ok(()) => return Ok(()),
+            Err(_) if !*stopping.lock().unwrap() => {
+                // Fall back to a single stream if range requests or parallel
+                // streams were throttled/rejected.
+                return download_parts(release, target, 1, progress, stopping);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    download_parts(release, target, 1, progress, stopping)
 }
 
 fn install(exe: &Path, release: &Release, progress: &dyn Fn(u8), stopping: &Mutex<bool>) -> Result<()> {
@@ -284,7 +313,11 @@ fn install(exe: &Path, release: &Release, progress: &dyn Fn(u8), stopping: &Mute
     let stopping = stopping.lock().unwrap();
     ensure!(!*stopping, "Обновление отменено.");
     let old = old_path(exe);
-    let _ = fs::remove_file(&old);
+    let old = if fs::remove_file(&old).is_ok() || !old.exists() {
+        old
+    } else {
+        exe.with_extension(format!("old-{}.exe", std::process::id()))
+    };
     fs::rename(exe, &old).context("Не удалось освободить место для новой версии.")?;
     if let Err(error) = fs::rename(&staged, exe) {
         if let Err(rollback) = fs::rename(&old, exe) {
@@ -324,6 +357,7 @@ pub struct Updater {
     pub statuses: Receiver<Status>,
     trigger: Sender<()>,
     stopping: Arc<Mutex<bool>>,
+    worker: Option<thread::JoinHandle<()>>,
     /// Path of the exe as launched; after a swap it holds the new version.
     pub exe: PathBuf,
 }
@@ -340,13 +374,16 @@ impl Updater {
         let path = exe.clone();
         let stopping = Arc::new(Mutex::new(false));
         let worker_stopping = stopping.clone();
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             // Right away: an update found at launch installs before anything starts.
             let mut wait = Duration::ZERO;
             loop {
                 match triggers.recv_timeout(wait) {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+                if *worker_stopping.lock().unwrap() {
+                    return;
                 }
                 let status = check(
                     &path,
@@ -362,27 +399,41 @@ impl Updater {
                     return;
                 }
                 wake();
-                if ready {
+                if ready || *worker_stopping.lock().unwrap() {
                     return;
                 }
                 wait = RECHECK;
             }
         });
-        Some(Self { statuses, trigger, stopping, exe })
+        Some(Self { statuses, trigger, stopping, worker: Some(worker), exe })
     }
 
     pub fn check_now(&self) {
         let _ = self.trigger.send(());
     }
 
-    pub fn stop(&self) {
+    pub fn stop(&mut self) {
         *self.stopping.lock().unwrap() = true;
+        let _ = self.trigger.send(());
+        if let Some(worker) = self.worker.take() {
+            let deadline = std::time::Instant::now() + Duration::from_millis(600);
+            while !worker.is_finished() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
+        }
     }
 
     /// Starts the freshly installed exe. The caller then exits.
-    pub fn relaunch(&self) -> Result<()> {
-        Command::new(&self.exe)
-            .arg("--after-update")
+    pub fn relaunch(&self, tray: bool) -> Result<()> {
+        let mut command = Command::new(&self.exe);
+        command.arg("--after-update");
+        if tray {
+            command.arg("--tray");
+        }
+        command
             .current_dir(self.exe.parent().context("Нет папки программы.")?)
             .spawn()
             .context("Не удалось запустить новую версию.")?;

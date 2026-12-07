@@ -6,6 +6,7 @@ use std::{
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -95,12 +96,39 @@ fn firewall_state(powershell: &Path, program: &Path) -> Firewall {
     }
 }
 
+static ELEVATED_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn ps_quote(path: &Path) -> String {
+    // PowerShell double-quoted argument escaping (escape embedded quotes and trailing backslashes).
+    let raw = path.to_string_lossy();
+    let escaped = raw.replace('"', "\\\"");
+    if escaped.ends_with('\\') {
+        format!("\"{escaped}\\\"")
+    } else {
+        format!("\"{escaped}\"")
+    }
+}
+
 /// Checks the host's requirements and installs missing components.
 pub fn prepare(data: PathBuf) -> Session {
     Session::start(move |worker, _| run_install(worker, &data))
 }
 
 fn run_install(worker: &Worker, data: &Path) -> Result<String> {
+    if ELEVATED_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        bail!("Установка компонентов уже выполняется. Дождитесь завершения.");
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ELEVATED_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard;
+
     let powershell = system_tool("WindowsPowerShell\\v1.0\\powershell.exe")?;
     let program = std::env::current_exe()?;
     let firewall = firewall_state(&powershell, &program);
@@ -129,19 +157,17 @@ fn run_install(worker: &Worker, data: &Path) -> Result<String> {
     worker.status("Подтвердите в окне Windows…");
     let script = data.join("setup").join("install.ps1");
     write_script(&script, INSTALL_SCRIPT)?;
+    let log_path = data.join("logs").join("setup.log");
     let mut params = format!(
-        "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" -Log \"{}\"",
-        script.display(),
-        data.join("logs").join("setup.log").display()
+        "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File {} -Log {}",
+        ps_quote(&script),
+        ps_quote(&log_path)
     );
     if let Some(path) = &vigem {
-        params += &format!(" -ViGEm \"{}\" -ViGEmSha {}", path.display(), VIGEM.sha256);
+        params += &format!(" -ViGEm {} -ViGEmSha {}", ps_quote(path), VIGEM.sha256);
     }
     if matches!(firewall, Firewall::Missing) {
-        params += &format!(
-            " -Firewall -Port {TUNNEL_PORT} -Program \"{}\"",
-            program.display()
-        );
+        params += &format!(" -Firewall -Port {TUNNEL_PORT} -Program {}", ps_quote(&program));
     }
     let code = run_elevated(&powershell, &params, || worker.check())?;
     ensure!(matches!(code, 0 | 20), "Установка не удалась. Подробности в setup.log.");
@@ -292,9 +318,25 @@ fn register(exe: &Path) -> Result<()> {
 
 pub fn register_installed(exe: &Path) {
     let marker = exe.with_file_name(format!(".registered-{VERSION}"));
-    if !marker.exists() && register(exe).is_ok() {
-        let _ = fs::write(marker, b"");
+    if marker.exists() {
+        return;
     }
+    let exe = exe.to_path_buf();
+    std::thread::spawn(move || {
+        if register(&exe).is_ok() {
+            if let Some(parent) = exe.parent()
+                && let Ok(entries) = fs::read_dir(parent)
+            {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with(".registered-") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+            let _ = fs::write(marker, b"");
+        }
+    });
 }
 
 pub enum Launch {
@@ -350,8 +392,27 @@ fn prepare_installed_copy(current: &Path, target: &Path) -> Result<()> {
     let staging = tempfile::tempdir_in(folder)?;
     let staged = staging.path().join("DuoLink.exe");
     fs::copy(current, &staged).context("Не удалось скопировать DuoLink в папку программ.")?;
-    // Windows does not allow replacing an executable that is still running.
-    if let Err(error) = fs::rename(staged, target)
+    // Move any running installed executable aside first (Windows allows
+    // renaming a running image, just like update.rs), so launching a newer
+    // download replaces an older tray instance instead of silently reusing it.
+    if target.exists() {
+        let old = target.with_extension("old.exe");
+        let old = if fs::remove_file(&old).is_ok() || !old.exists() {
+            old
+        } else {
+            target.with_extension(format!("old-{}.exe", std::process::id()))
+        };
+        if fs::rename(target, &old).is_ok() {
+            if let Err(error) = fs::rename(&staged, target) {
+                let _ = fs::rename(&old, target);
+                if installed.is_none() {
+                    return Err(error).context("Не удалось установить DuoLink.");
+                }
+            }
+            return Ok(());
+        }
+    }
+    if let Err(error) = fs::rename(&staged, target)
         && installed.is_none()
     {
         return Err(error).context("Не удалось установить DuoLink.");
@@ -375,6 +436,7 @@ pub fn self_install() -> Result<Launch> {
     }
     prepare_installed_copy(&current, &target)?;
     Command::new(&target)
+        .args(std::env::args_os().skip(1))
         .current_dir(target.parent().unwrap())
         .spawn()
         .context("Не удалось запустить установленный DuoLink.")?;

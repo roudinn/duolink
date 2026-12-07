@@ -754,6 +754,37 @@ fn brand_windows(pid: u32) {
 const INSTANCE: &str = r"Local\DuoLink.App.v1";
 const SHOW: &str = r"Local\DuoLink.Show.v1";
 
+static SHOW_HANDLER: Mutex<Option<Box<dyn Fn() + Send + 'static>>> = Mutex::new(None);
+static SHOW_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts the `SHOW` event listener as soon as this process wins the
+/// single-instance lock, buffering any early request that arrives before
+/// WebView2 / the event loop finishes initializing.
+fn start_show_listener() {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    let name: Vec<u16> = SHOW.encode_utf16().chain(Some(0)).collect();
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    if event.is_null() {
+        return;
+    }
+    let event = Handle(event);
+    std::thread::spawn(move || {
+        let event = event;
+        loop {
+            if unsafe { WaitForSingleObject(event.0, INFINITE) } != 0 {
+                return;
+            }
+            let guard = SHOW_HANDLER.lock().unwrap();
+            if let Some(show) = guard.as_ref() {
+                show();
+            } else {
+                SHOW_PENDING.store(true, Ordering::Release);
+            }
+        }
+    });
+}
+
 /// One DuoLink per user. A second launch (shortcut, Start menu) brings the
 /// running window forward instead. After an update the new copy waits for
 /// the old one to finish exiting.
@@ -762,6 +793,7 @@ pub fn single_instance(after_update: bool) -> Option<ProcessLock> {
     let by = std::time::Instant::now() + std::time::Duration::from_secs(if after_update { 8 } else { 0 });
     loop {
         if let Ok(Some(lock)) = ProcessLock::try_acquire(INSTANCE) {
+            start_show_listener();
             return Some(lock);
         }
         if std::time::Instant::now() >= by {
@@ -781,22 +813,12 @@ pub fn single_instance(after_update: bool) -> Option<ProcessLock> {
 
 /// Calls `show` whenever another launch asks this instance to come forward.
 pub fn on_show_request(show: impl Fn() + Send + 'static) {
-    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-    let name: Vec<u16> = SHOW.encode_utf16().chain(Some(0)).collect();
-    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
-    if event.is_null() {
-        return;
+    use std::sync::atomic::Ordering;
+    let mut guard = SHOW_HANDLER.lock().unwrap();
+    if SHOW_PENDING.swap(false, Ordering::AcqRel) {
+        show();
     }
-    let event = Handle(event);
-    std::thread::spawn(move || {
-        let event = event;
-        loop {
-            if unsafe { WaitForSingleObject(event.0, INFINITE) } != 0 {
-                return;
-            }
-            show();
-        }
-    });
+    *guard = Some(Box::new(show));
 }
 
 

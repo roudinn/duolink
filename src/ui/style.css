@@ -24,6 +24,7 @@
   --accent-ink: #111113;
   --accent-hover: #e4e4e7;
   --accent-press: #d4d4d8;
+  --danger: #f87171;
   --pill: 999px;
   --card: 26px;
   --group: 22px;
@@ -84,8 +85,11 @@ main > #play { margin-block: auto; width: 100%; }
 .friend-handle .tag { flex: none; }
 .panel .group + .group { margin-top: 10px; }
 .panel .friend .btn.small { height: 32px; padding: 0 12px; font-size: 13px; }
-.panel .friend .x { width: 32px; height: 32px; }
-.panel .friend:not(:hover) .x:not(:focus-visible) { position: absolute; right: 6px; opacity: 0; pointer-events: none; }
+.panel .friend .x { width: 32px; height: 32px; opacity: 0; pointer-events: none; transition: opacity .15s; }
+.panel .friend:hover .x, .panel .friend:focus-within .x { opacity: 1; pointer-events: auto; }
+@media (hover: none) {
+  .panel .friend .x, .players .friend .x { opacity: 1; pointer-events: auto; }
+}
 .panel .empty { padding: 8px 12px; font-size: 14px; }
 .panel .me-chip { align-self: stretch; height: 44px; padding: 0 12px 0 5px; background: none; }
 .panel .me-chip:hover { background: var(--raised); }
@@ -153,7 +157,7 @@ main, .sheet { scrollbar-width: thin; scrollbar-color: #555 transparent; }
 .field::placeholder { color: var(--faint); }
 .field:focus, .inline:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 .field.mono { font-size: 14px; }
-.field[aria-invalid="true"] { border-color: var(--faint); }
+.field[aria-invalid="true"], .inline[aria-invalid="true"] { border-color: var(--danger); }
 .field-wrap { position: relative; }
 .field-wrap .field { padding-right: 54px; }
 .inner { position: absolute; top: 5px; right: 5px; display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--muted); transition: background .15s; }
@@ -162,7 +166,7 @@ main, .sheet { scrollbar-width: thin; scrollbar-color: #555 transparent; }
 .inline-form { display: flex; align-items: center; gap: 8px; }
 .inline-form .field { min-width: 0; }
 .line { color: var(--muted); font-size: 14px; }
-.line.error { color: var(--text); }
+.line.error { color: var(--danger); }
 
 /* notices */
 .notices { gap: 8px; margin-bottom: 14px; }
