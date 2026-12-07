@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::protocol::{Identity, Pin};
+use crate::protocol::Pin;
 
 const MAX_CONTROL_FRAME: usize = 24 * 1024 * 1024;
 const MAX_VIDEO_FRAME: usize = 4 * 1024 * 1024;
@@ -169,8 +169,12 @@ impl PeerMesh {
         my_public: [u8; 32],
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
-        let identity = Identity::generate("DuoLink Mesh")?;
-        let cert_fp = identity.fingerprint();
+        let cert = rcgen::generate_simple_self_signed(vec!["duolink".into()])?;
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
+        );
+        let cert_fp: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
         let socket = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         socket.set_nonblocking(true)?;
         let local_port = socket.local_addr()?.port();
@@ -182,7 +186,7 @@ impl PeerMesh {
             .enable_all()
             .build()?;
 
-        let server_cfg = build_server_config(&identity)?;
+        let server_cfg = build_server_config(cert_der, key_der)?;
         let endpoint = {
             let _guard = runtime.enter();
             Endpoint::new(
@@ -499,16 +503,16 @@ fn build_transport() -> TransportConfig {
     transport
 }
 
-fn build_server_config(identity: &Identity) -> Result<ServerConfig> {
+fn build_server_config(
+    cert_der: rustls::pki_types::CertificateDer<'static>,
+    key_der: rustls::pki_types::PrivateKeyDer<'static>,
+) -> Result<ServerConfig> {
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_no_client_auth()
-    .with_single_cert(
-        vec![identity.cert_der.clone()],
-        identity.key_der().clone_key().into(),
-    )?;
+    .with_single_cert(vec![cert_der], key_der)?;
     tls.alpn_protocols = vec![b"duolink-mesh-1".to_vec()];
     let mut cfg = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     cfg.transport_config(Arc::new(build_transport()));
