@@ -790,10 +790,20 @@ fn start_show_listener() {
 /// the old one to finish exiting.
 pub fn single_instance(after_update: bool) -> Option<ProcessLock> {
     use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    let custom_dir = std::env::var_os("DUOLINK_DATA_DIR");
+    let mutex_name = if let Some(dir) = &custom_dir {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(dir.to_string_lossy().as_bytes());
+        format!("{INSTANCE}.{:x}", hash)
+    } else {
+        INSTANCE.to_owned()
+    };
     let by = std::time::Instant::now() + std::time::Duration::from_secs(if after_update { 8 } else { 0 });
     loop {
-        if let Ok(Some(lock)) = ProcessLock::try_acquire(INSTANCE) {
-            start_show_listener();
+        if let Ok(Some(lock)) = ProcessLock::try_acquire(&mutex_name) {
+            if custom_dir.is_none() {
+                start_show_listener();
+            }
             return Some(lock);
         }
         if std::time::Instant::now() >= by {
