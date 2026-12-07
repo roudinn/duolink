@@ -2627,6 +2627,7 @@ fn asset(path: &str, attachments: &Path) -> Response<Cow<'static, [u8]>> {
     };
     Response::builder()
         .header("Content-Type", content_type)
+        .header("Cache-Control", "no-store")
         .header("X-Content-Type-Options", "nosniff")
         .body(Cow::Borrowed(body))
         .unwrap()
