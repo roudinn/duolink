@@ -1210,6 +1210,12 @@ fn guest(
         worker.status("Меряем канал…");
         tunnel.measure(PROBE_MBPS, Duration::from_millis(700))
     };
+    if !tunnel.alive() {
+        if let Some(reason) = drain_closed(&mut wire) {
+            return Ok(reason);
+        }
+        bail!("Связь с хостом потеряна.");
+    }
     let path_kbps = if relayed {
         Some((f64::from(RELAY_VIDEO_KBPS) / PATH_SHARE).ceil() as u32)
     } else {
@@ -1242,10 +1248,15 @@ fn guest(
         None if tunnel.same_machine => 5,
         None => DEFAULT_FEC,
     };
-    wire.send(&Request::Measured {
+    if let Err(error) = wire.send(&Request::Measured {
         fec,
         bandwidth: Some(StreamBandwidth { path_kbps, manual_kbps: preferences.bitrate }),
-    }).context("Не удалось связаться с хостом.")?;
+    }) {
+        if let Some(reason) = drain_closed(&mut wire) {
+            return Ok(reason);
+        }
+        return Err(error).context("Не удалось связаться с хостом.");
+    }
     worker.status("Ждём, пока хост разрешит…");
     let mut next_rtt = Instant::now() + Duration::from_secs(2);
     let mut next_latency = Instant::now();
@@ -1283,10 +1294,8 @@ fn guest(
         }
         if !tunnel.alive() || last_pong.elapsed() > SILENCE {
             // The host may have said goodbye just before the tunnel closed.
-            for _ in 0..5 {
-                if let Ok(Some(Reply::Closed { reason })) = wire.poll::<Reply>() {
-                    return Ok(reason);
-                }
+            if let Some(reason) = drain_closed(&mut wire) {
+                return Ok(reason);
             }
             bail!("Связь с хостом потеряна.");
         }
@@ -1395,6 +1404,25 @@ fn guest(
         }
         thread::sleep(Duration::from_millis(8));
     }
+}
+
+/// Drains any buffered control replies on a closing link to recover the host's goodbye reason.
+fn drain_closed<S: io::Read + io::Write>(wire: &mut Wire<S>) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_millis(60);
+    for _ in 0..32 {
+        match wire.poll::<Reply>() {
+            Ok(Some(Reply::Closed { reason })) => return Some(reason),
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => break,
+        }
+    }
+    None
 }
 
 #[cfg(test)]

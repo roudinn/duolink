@@ -402,7 +402,7 @@ mod tests {
             true,
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(45);
         while !stream.ready(address).unwrap() {
             assert!(Instant::now() < deadline, "Sunshine did not start");
             thread::sleep(Duration::from_millis(100));

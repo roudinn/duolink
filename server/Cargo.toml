@@ -3,6 +3,7 @@ name = "duolink-server"
 version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
+license = "MIT"
 publish = false
 
 [dependencies]

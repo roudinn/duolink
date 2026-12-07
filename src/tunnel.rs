@@ -1516,10 +1516,10 @@ impl HostTunnel {
             if ports.managed && !ports.closing && !ports.control.iter().any(|port| live_ports.contains(port)) {
                 ports.closing = true;
                 let conn = link.conn.clone();
-                // Give the final control reply one short opportunity to arrive.
-                // Closing does not depend on cooperation from the guest.
+                // Give the final control reply enough time to reach the guest
+                // even across high-RTT links or during initial bandwidth probing.
                 let close = async move {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
                     conn.close(VarInt::from_u32(0), b"removed");
                 };
                 if let Some(runtime) = &self.runtime { runtime.spawn(close); }

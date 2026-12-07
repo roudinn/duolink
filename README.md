@@ -9,6 +9,7 @@
     <img alt="Windows 10 и 11, x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-303036?style=flat-square">
     <a href="https://github.com/roudinn/duolink/releases/latest"><img alt="Последний релиз" src="https://img.shields.io/github/v/release/roudinn/duolink?style=flat-square&amp;color=303036"></a>
     <img alt="Rust 1.88+" src="https://img.shields.io/badge/Rust-1.88%2B-303036?style=flat-square">
+    <a href="LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/License-MIT-303036?style=flat-square"></a>
   </p>
   <h3><a href="https://github.com/roudinn/duolink/releases/latest/download/DuoLink.exe">Скачать DuoLink для Windows</a></h3>
   <p><strong><a href="https://pay.cloudtips.ru/p/2d792cfa">Поддержать DuoLink</a></strong></p>
