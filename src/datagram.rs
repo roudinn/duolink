@@ -1,4 +1,8 @@
-use std::{collections::VecDeque, sync::{Arc, Mutex}};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use bytes::{Bytes, BytesMut};
 use quinn::{Connection, SendDatagramError};
@@ -7,9 +11,13 @@ use tokio::sync::Notify;
 // The local socket buffer also has room for oversized packets so Windows can
 // report them without ending the forwarding task.
 pub(crate) const LOCAL_PACKET: usize = 2048;
-const VIDEO_QUEUE: usize = 512;
+/// Keep video queue tight (~1-2 frames) so stale video is head-dropped instead
+/// of building hundreds of milliseconds of bufferbloat.
+const VIDEO_QUEUE: usize = 96;
 const URGENT_QUEUE: usize = 128;
 const URGENT_RESERVE: usize = 8 * 1024;
+/// Drop a stalled video packet if Quinn's send buffer stays saturated this long.
+const VIDEO_WAIT_LIMIT: Duration = Duration::from_millis(8);
 
 /// Each producer owns its slabs. Quinn gets reference-counted slices, and a
 /// slab can be reused once all its slices have left the send queue.
@@ -20,7 +28,7 @@ pub(crate) struct PacketPool {
 
 impl PacketPool {
     pub fn new(video: bool) -> Self {
-        let (count, size) = if video { (8, 128 << 10) } else { (3, 32 << 10) };
+        let (count, size) = if video { (16, 32 << 10) } else { (8, 16 << 10) };
         let slabs = (0..count).map(|_| {
             let mut slab = BytesMut::with_capacity(size);
             // Promote the slab to shared storage once, before receiving UDP.
@@ -43,6 +51,17 @@ impl PacketPool {
         }
         None
     }
+
+    /// Allocates directly on the heap if all slabs are temporarily pinned.
+    pub fn packet_or_alloc(&mut self, port: u16, payload: &[u8]) -> Bytes {
+        if let Some(packet) = self.packet(port, payload) {
+            return packet;
+        }
+        let mut buf = Vec::with_capacity(2 + payload.len());
+        buf.extend_from_slice(&port.to_be_bytes());
+        buf.extend_from_slice(payload);
+        Bytes::from(buf)
+    }
 }
 
 /// Audio, ENet and pings can enter Quinn even while a video send waits
@@ -57,7 +76,7 @@ pub(crate) struct DatagramSender {
 struct Queues {
     urgent: VecDeque<Bytes>,
     video: VecDeque<Bytes>,
-    video_room: usize,
+    video_in_flight: bool,
 }
 
 impl DatagramSender {
@@ -67,7 +86,7 @@ impl DatagramSender {
             queues: Mutex::new(Queues {
                 urgent: VecDeque::with_capacity(URGENT_QUEUE),
                 video: VecDeque::with_capacity(VIDEO_QUEUE),
-                video_room: 0,
+                video_in_flight: false,
             }),
             ready: Notify::new(),
             urgent: Notify::new(),
@@ -75,25 +94,47 @@ impl DatagramSender {
     }
 
     pub fn enqueue(&self, pool: &mut PacketPool, port: u16, payload: &[u8], urgent: bool) {
-        let Some(packet) = pool.packet(port, payload) else {
-            super::tunnel::record_drop();
-            return;
+        // Urgent traffic (audio, controller input) must never be silently
+        // tail-dropped if a slab is still pinned by an earlier queued packet.
+        let packet = if urgent {
+            pool.packet_or_alloc(port, payload)
+        } else {
+            let Some(packet) = pool.packet(port, payload) else {
+                super::tunnel::record_drop();
+                return;
+            };
+            packet
         };
         let mut queues = self.queues.lock().unwrap();
-        if !urgent && queues.urgent.is_empty() && queues.video.is_empty() {
-            // Quinn charges for the payload and its Bytes handle. Leave room
-            // for urgent sends and refresh the available space once per batch.
+        if !urgent && !queues.video_in_flight && queues.urgent.is_empty() && queues.video.is_empty() {
+            // Claim in-flight status before dropping the lock so neither
+            // run() nor another producer can overtake this video packet, and
+            // never call into Quinn's state mutex while holding queues.
+            queues.video_in_flight = true;
+            drop(queues);
             let cost = packet.len() + std::mem::size_of::<Bytes>();
-            if queues.video_room < cost {
-                queues.video_room = self.conn.datagram_send_buffer_space().saturating_sub(URGENT_RESERVE);
-            }
-            if queues.video_room >= cost {
-                queues.video_room -= cost;
+            if self.conn.datagram_send_buffer_space() >= cost + URGENT_RESERVE {
                 let _ = sent_ok(self.conn.send_datagram(packet));
+                let mut queues = self.queues.lock().unwrap();
+                queues.video_in_flight = false;
+                let has_more = !queues.urgent.is_empty() || !queues.video.is_empty();
+                drop(queues);
+                if has_more {
+                    self.ready.notify_one();
+                }
                 return;
             }
+            let mut queues = self.queues.lock().unwrap();
+            queues.video_in_flight = false;
+            if queues.video.len() == VIDEO_QUEUE {
+                queues.video.pop_front();
+                super::tunnel::record_drop();
+            }
+            queues.video.push_front(packet);
+            drop(queues);
+            self.ready.notify_one();
+            return;
         }
-        queues.video_room = 0;
         let (queue, limit) = if urgent { (&mut queues.urgent, URGENT_QUEUE) } else { (&mut queues.video, VIDEO_QUEUE) };
         if queue.len() == limit {
             queue.pop_front();
@@ -113,8 +154,18 @@ impl DatagramSender {
             let ready = self.ready.notified();
             let next = {
                 let mut queues = self.queues.lock().unwrap();
-                queues.urgent.pop_front().map(|packet| (packet, true))
-                    .or_else(|| queues.video.pop_front().map(|packet| (packet, false)))
+                if let Some(packet) = queues.urgent.pop_front() {
+                    Some((packet, true))
+                } else if !queues.video_in_flight {
+                    if let Some(packet) = queues.video.pop_front() {
+                        queues.video_in_flight = true;
+                        Some((packet, false))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             };
             let Some((packet, urgent)) = next else {
                 tokio::select! {
@@ -122,30 +173,54 @@ impl DatagramSender {
                     _ = conn.closed() => return,
                 }
             };
-            if urgent || conn.datagram_send_buffer_space() >= packet.len() + URGENT_RESERVE {
-                if !sent_ok(conn.send_datagram(packet)) { return }
-            } else if !self.send_video(conn, packet).await {
-                return;
+            if urgent {
+                if !sent_ok(conn.send_datagram(packet)) {
+                    return;
+                }
+            } else {
+                let ok = self.send_video(conn, packet).await;
+                self.queues.lock().unwrap().video_in_flight = false;
+                if !ok {
+                    return;
+                }
             }
             tokio::task::consume_budget().await;
         }
     }
 
+    /// Sends a video datagram without consuming `URGENT_RESERVE`.
+    /// While Quinn's buffer is saturated, urgent traffic keeps flowing and
+    /// stale video packets are dropped promptly instead of queueing behind
+    /// `send_datagram_wait`.
     async fn send_video(&self, conn: &Connection, packet: Bytes) -> bool {
-        let send = conn.send_datagram_wait(packet);
-        tokio::pin!(send);
+        let needed = packet.len() + std::mem::size_of::<Bytes>() + URGENT_RESERVE;
+        let deadline = Instant::now() + VIDEO_WAIT_LIMIT;
         loop {
-            let urgent = self.urgent.notified();
-            let packet = self.queues.lock().unwrap().urgent.pop_front();
-            if let Some(packet) = packet {
-                if !sent_ok(conn.send_datagram(packet)) { return false }
-                tokio::task::consume_budget().await;
-                continue;
+            if conn.close_reason().is_some() {
+                return false;
             }
+            loop {
+                let urgent = self.queues.lock().unwrap().urgent.pop_front();
+                let Some(urgent) = urgent else { break };
+                if !sent_ok(conn.send_datagram(urgent)) {
+                    return false;
+                }
+                tokio::task::consume_budget().await;
+            }
+            if conn.datagram_send_buffer_space() >= needed {
+                return sent_ok(conn.send_datagram(packet));
+            }
+            let backlog = self.queues.lock().unwrap().video.len();
+            if Instant::now() >= deadline || backlog >= VIDEO_QUEUE / 2 {
+                super::tunnel::record_drop();
+                return true;
+            }
+            let urgent = self.urgent.notified();
             tokio::select! {
                 biased;
+                _ = conn.closed() => return false,
                 _ = urgent => continue,
-                result = &mut send => return sent_ok(result),
+                _ = tokio::time::sleep(Duration::from_millis(1)) => continue,
             }
         }
     }

@@ -100,19 +100,25 @@ impl Invite {
             count > 0 && count <= MAX_CANDIDATES && bytes.len() == 49 + 7 * count,
             "Повреждённый код приглашения."
         );
-        let candidates = bytes[49..]
-            .chunks_exact(7)
-            .map(|chunk| {
-                Some(Candidate {
-                    kind: PathKind::from_byte(chunk[0])?,
-                    addr: SocketAddrV4::new(
-                        Ipv4Addr::new(chunk[1], chunk[2], chunk[3], chunk[4]),
-                        u16::from_be_bytes([chunk[5], chunk[6]]),
-                    ),
-                })
-            })
-            .collect::<Option<Vec<_>>>()
-            .context("Повреждённый код приглашения.")?;
+        let mut candidates = Vec::with_capacity(count);
+        for chunk in bytes[49..].chunks_exact(7) {
+            let Some(kind) = PathKind::from_byte(chunk[0]) else {
+                bail!("Повреждённый код приглашения.");
+            };
+            let ip = Ipv4Addr::new(chunk[1], chunk[2], chunk[3], chunk[4]);
+            let port = u16::from_be_bytes([chunk[5], chunk[6]]);
+            if ip.is_unspecified() || port == 0 {
+                continue;
+            }
+            let candidate = Candidate {
+                kind,
+                addr: SocketAddrV4::new(ip, port),
+            };
+            if !candidates.iter().any(|existing: &Candidate| existing.addr == candidate.addr) {
+                candidates.push(candidate);
+            }
+        }
+        ensure!(!candidates.is_empty(), "Повреждённый код приглашения.");
         Ok(Self {
             token: bytes[..16].try_into()?,
             fingerprint: bytes[16..48].try_into()?,
@@ -163,7 +169,8 @@ impl Identity {
 
     pub fn server_config(&self) -> Result<Arc<ServerConfig>> {
         Ok(Arc::new(
-            ServerConfig::builder()
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
                 .with_no_client_auth()
                 .with_single_cert(vec![self.cert_der.clone()], self.key_der.clone_key().into())?,
         ))
@@ -230,7 +237,9 @@ impl ServerCertVerifier for Pin {
 
 pub fn client_config(invite: &Invite) -> Arc<ClientConfig> {
     Arc::new(
-        ClientConfig::builder()
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3 supported")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Pin(invite.fingerprint)))
             .with_no_client_auth(),
@@ -350,18 +359,24 @@ impl<S: Read + Write> Wire<S> {
             return Ok(Some(message));
         }
         let mut block = [0; 2048];
-        match self.stream.read(&mut block) {
-            Ok(0) => bail!("Соединение закрыто."),
-            Ok(count) => self.buffer.extend_from_slice(&block[..count]),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                return Ok(None);
+        loop {
+            match self.stream.read(&mut block) {
+                Ok(0) => bail!("Соединение закрыто."),
+                Ok(count) => {
+                    self.buffer.extend_from_slice(&block[..count]);
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => return Err(error.into()),
         }
         self.take_frame()
     }
@@ -387,14 +402,17 @@ pub fn valid_pem(certificate: &str) -> bool {
     let Some(last) = lines.next_back() else {
         return false;
     };
+    let mut body_lines = 0usize;
     last == "-----END CERTIFICATE-----"
         && certificate.len() <= 4096
         && lines.all(|line| {
+            body_lines += 1;
             !line.is_empty()
                 && line
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
         })
+        && body_lines > 0
 }
 
 #[cfg(test)]

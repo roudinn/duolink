@@ -21,8 +21,9 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket as StdUdpSocket},
     sync::{
         Arc, Mutex, mpsc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },    thread,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -30,8 +31,8 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use quinn::{
-    ClientConfig, Connection, Endpoint, EndpointConfig, MtuDiscoveryConfig, ServerConfig, TokioRuntime,
-    TransportConfig, VarInt,
+    AckFrequencyConfig, ClientConfig, Connection, Endpoint, EndpointConfig, MtuDiscoveryConfig,
+    ServerConfig, TokioRuntime, TransportConfig, VarInt,
     congestion::{Controller, ControllerFactory},
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
@@ -146,19 +147,43 @@ fn parse_stun(message: &[u8], txid: &[u8; 12]) -> Option<SocketAddrV4> {
 }
 
 fn stun_servers() -> Vec<SocketAddr> {
-    // Resolve everything up front so a stalled DNS lookup of one host cannot
-    // delay the rest of discovery.
-    STUN_SERVERS
-        .iter()
-        .filter_map(|host| host.to_socket_addrs().ok()?.find(SocketAddr::is_ipv4))
-        .collect()
+    // Resolve all STUN hostnames in parallel with a tight budget so a slow DNS
+    // lookup cannot stall lobby creation or guest connect.
+    let (tx, rx) = mpsc::channel();
+    for &host in &STUN_SERVERS {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            if let Ok(mut addrs) = host.to_socket_addrs()
+                && let Some(addr) = addrs.find(SocketAddr::is_ipv4)
+            {
+                let _ = tx.send(addr);
+            }
+        });
+    }
+    drop(tx);
+    let deadline = Instant::now() + Duration::from_millis(400);
+    let mut resolved = Vec::with_capacity(STUN_SERVERS.len());
+    while resolved.len() < STUN_SERVERS.len() {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(left) {
+            Ok(addr) => resolved.push(addr),
+            Err(_) => break,
+        }
+    }
+    resolved
 }
 
-/// All STUN origins in polling order: public servers first (they are the
-/// fallback that must work when our VPS is unreachable), the VPS second.
+/// All STUN origins in polling order, deduplicated so duplicate IPs never
+/// stall `stun_batch` until its full timeout.
 fn stun_origins() -> Vec<SocketAddr> {
-    let mut servers = stun_servers();
-    servers.extend(infra::STUN.map(SocketAddr::V4));
+    let mut servers = Vec::with_capacity(STUN_SERVERS.len() + infra::STUN.len());
+    for addr in stun_servers().into_iter().chain(infra::STUN.map(SocketAddr::V4)) {
+        if !servers.contains(&addr) {
+            servers.push(addr);
+        }
+    }
     servers
 }
 
@@ -195,35 +220,47 @@ fn stun_batch(socket: &StdUdpSocket, servers: &[SocketAddr], wait: Duration) -> 
     let mut requests: Vec<_> = servers.iter().map(|&server| {
         let mut transaction = [0; 12];
         OsRng.fill_bytes(&mut transaction);
-        (server, transaction, None)
+        (server, transaction, None::<SocketAddrV4>)
     }).collect();
+    if requests.is_empty() {
+        return Vec::new();
+    }
     let mut buffer = [0; 512];
-    // One shared deadline across every server, so a single silent origin (our
-    // VPS when it is down) cannot stall the rest of the batch.
-    let deadline = Instant::now() + wait;
+    let enough = requests.len().min(2);
+    let per_attempt = (wait / 2).max(Duration::from_millis(100));
+    let overall_deadline = Instant::now() + wait;
     for _ in 0..2 {
         for (server, transaction, answer) in &requests {
             if answer.is_none() {
                 let _ = socket.send_to(&stun_request(transaction), server);
             }
         }
-        while requests.iter().any(|request| request.2.is_none())
-            && let Some(left) = deadline.checked_duration_since(Instant::now())
+        let attempt_deadline = (Instant::now() + per_attempt).min(overall_deadline);
+        while requests.iter().filter(|r| r.2.is_some()).count() < enough
+            && let Some(left) = attempt_deadline.checked_duration_since(Instant::now())
         {
             if socket.set_read_timeout(Some(left.max(Duration::from_millis(1)))).is_err() {
                 break;
             }
             match socket.recv_from(&mut buffer) {
                 Ok((count, from)) => {
-                    if let Some((_, transaction, answer)) = requests.iter_mut().find(|request| request.0 == from) {
-                        *answer = parse_stun(&buffer[..count], transaction).or(*answer);
+                    for (server, transaction, answer) in &mut requests {
+                        if *server == from
+                            && answer.is_none()
+                            && let Some(mapped) = parse_stun(&buffer[..count], transaction)
+                        {
+                            *answer = Some(mapped);
+                            break;
+                        }
                     }
                 }
                 Err(error) if reset(&error) => {}
                 Err(_) => break,
             }
         }
-        if requests.iter().all(|request| request.2.is_some()) {
+        if requests.iter().filter(|r| r.2.is_some()).count() >= enough
+            || Instant::now() >= overall_deadline
+        {
             break;
         }
     }
@@ -290,7 +327,15 @@ impl PortMapping {
 
 impl Drop for PortMapping {
     fn drop(&mut self) {
-        self.remove();
+        // Avoid blocking session teardown on a slow UPnP SOAP response.
+        let kind = std::mem::replace(&mut self.kind, PortMappingKind::NatPmp);
+        let port = self.port;
+        thread::spawn(move || {
+            let mut mapping = PortMapping { kind, port };
+            mapping.remove();
+            // Do not re-run Drop recursively.
+            std::mem::forget(mapping);
+        });
     }
 }
 
@@ -512,10 +557,12 @@ fn punch(socket: &StdUdpSocket, targets: Vec<SocketAddrV4>, for_how_long: Durati
 
 /// Video is paced by the encoder's bitrate, not by loss: a congestion window
 /// would only queue frames and add latency. FEC in Sunshine covers loss.
+/// Exceed `u32::MAX` so `quinn-proto`'s pacer takes its unpaced fast path
+/// instead of pausing large (>308 KiB) keyframes on a timer.
 #[derive(Clone)]
 struct Unthrottled;
 
-const WINDOW: u64 = 256 << 20;
+const WINDOW: u64 = (u32::MAX as u64) + 1;
 
 impl Controller for Unthrottled {
     fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
@@ -540,22 +587,31 @@ impl ControllerFactory for Unthrottled {
     }
 }
 
-fn transport() -> Arc<TransportConfig> {
+fn transport(host: bool) -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     let mut discovery = MtuDiscoveryConfig::default();
     discovery.upper_bound(MAX_QUIC_UDP_PAYLOAD);
+    let mut ack = AckFrequencyConfig::default();
+    // Cut reverse-path ACK PPS ~4x during high-rate video while keeping
+    // low-rate control/ENet ACK delay bounded to 5 ms.
+    ack.ack_eliciting_threshold(VarInt::from_u32(8));
+    ack.max_ack_delay(Some(Duration::from_millis(5)));
     config
         // Rides out a short Wi-Fi dropout; a clean disconnect is still instant.
         .max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()))
         .keep_alive_interval(Some(Duration::from_millis(500)))
+        // Faster Initial PTO (~120-180 ms) so NAT hole-punching retries land
+        // well inside ROUTE_WINDOW (500 ms).
+        .initial_rtt(Duration::from_millis(60))
         .initial_mtu(1200)
         .mtu_discovery_config(Some(discovery))
-        // Quinn's receive queue is separate from the 4 MiB Winsock buffer.
-        // Give it headroom when the receiver decodes or forwards a frame burst.
-        .datagram_receive_buffer_size(Some(16 << 20))
-        // Keep Quinn's FIFO shallow. Media waiting for capacity is scheduled
-        // by DatagramSender, which can put audio and input ahead of video.
-        .datagram_send_buffer_size(192 << 10)
+        .ack_frequency_config(Some(ack))
+        // Bound stale receive backlog: 2 MiB on guest (~1s at 16 Mbps),
+        // 256 KiB on host (tiny input/control traffic).
+        .datagram_receive_buffer_size(Some(if host { 256 << 10 } else { 2 << 20 }))
+        // Keep Quinn's FIFO shallow so DatagramSender can prioritize audio and
+        // input without 192 KiB of queued video ahead of them.
+        .datagram_send_buffer_size(64 << 10)
         .max_concurrent_bidi_streams(VarInt::from_u32(64))
         .congestion_controller_factory(Arc::new(Unthrottled));
     Arc::new(config)
@@ -578,7 +634,7 @@ fn server_config(identity: &Identity) -> Result<ServerConfig> {
         .with_single_cert(vec![identity.cert_der.clone()], identity.key_der().into())?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    config.transport_config(transport());
+    config.transport_config(transport(true));
     Ok(config)
 }
 
@@ -590,7 +646,7 @@ fn client_config(fingerprint: [u8; 32]) -> Result<ClientConfig> {
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(transport());
+    config.transport_config(transport(false));
     Ok(config)
 }
 
@@ -626,9 +682,14 @@ async fn probe_send(conn: Connection, mut reply: quinn::SendStream, mut recv: qu
     if !probes.streaming.load(Ordering::Acquire)
         && let Ok(_guard) = probes.running.try_lock()
     {
+        // Cap per-tick bursts so a coarse timer tick cannot dump hundreds of
+        // KiB into a home router FIFO and artificially inflate FEC.
+        let max_burst = (24 * 1024).max(size as u64 * 4);
         while !probes.streaming.load(Ordering::Acquire) && start.elapsed() < time {
             let due = (start.elapsed().as_secs_f64() * rate) as u64;
-            while sent < due && !probes.streaming.load(Ordering::Acquire) {
+            let tick_cap = sent.saturating_add(max_burst);
+            let target = due.min(tick_cap);
+            while sent < target && !probes.streaming.load(Ordering::Acquire) {
                 if conn.datagram_send_buffer_space() < payload.len() + 8 * 1024 || conn.send_datagram(payload.clone()).is_err() {
                     break;
                 }
@@ -764,27 +825,43 @@ pub struct Bandwidth {
 }
 
 fn runtime() -> Result<Runtime> {
+    let workers = thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     Ok(tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(workers)
         .on_thread_start(prioritize_thread)
         .thread_name("duolink-net")
         .enable_all()
         .build()?)
 }
 
-/// Joins a QUIC stream pair and a TCP socket until either side closes.
+/// Joins a QUIC stream pair and a TCP socket until either side closes or resets.
 async fn pipe(tcp: TcpStream, mut send: quinn::SendStream, mut recv: quinn::RecvStream) {
     let _ = tcp.set_nodelay(true);
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     let upstream = async {
-        let _ = tokio::io::copy(&mut tcp_read, &mut send).await;
+        let res = tokio::io::copy(&mut tcp_read, &mut send).await;
         let _ = send.finish();
+        res
     };
     let downstream = async {
-        let _ = tokio::io::copy(&mut recv, &mut tcp_write).await;
+        let res = tokio::io::copy(&mut recv, &mut tcp_write).await;
         let _ = tcp_write.shutdown().await;
+        res
     };
-    tokio::join!(upstream, downstream);
+    tokio::pin!(upstream);
+    tokio::pin!(downstream);
+    tokio::select! {
+        res = &mut upstream => {
+            if res.is_ok() {
+                let _ = downstream.await;
+            }
+        }
+        res = &mut downstream => {
+            if res.is_ok() {
+                let _ = upstream.await;
+            }
+        }
+    }
 }
 
 fn tag(port: u16, payload: &[u8]) -> Bytes {
@@ -799,8 +876,40 @@ fn reset(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::ConnectionReset
 }
 
+fn transient_udp(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::ConnectionAborted
+    ) || matches!(
+        error.raw_os_error(),
+        Some(
+            windows_sys::Win32::Networking::WinSock::WSAENETRESET
+                | windows_sys::Win32::Networking::WinSock::WSAECONNABORTED
+        )
+    )
+}
+
 fn oversized(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE)
+}
+
+fn pack_addr(addr: SocketAddr) -> u64 {
+    match addr {
+        SocketAddr::V4(v4) => ((u32::from(*v4.ip()) as u64) << 16) | u64::from(v4.port()) | (1 << 48),
+        SocketAddr::V6(_) => 0,
+    }
+}
+
+fn unpack_addr(packed: u64) -> Option<SocketAddr> {
+    if packed == 0 {
+        return None;
+    }
+    let ip = Ipv4Addr::from(((packed >> 16) & 0xffff_ffff) as u32);
+    let port = (packed & 0xffff) as u16;
+    Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
 }
 
 /// Host side: Sunshine's ports reached through 127.0.0.1.
@@ -823,15 +932,42 @@ async fn serve_host(conn: Connection, pinger: Arc<Pinger>, ports: Arc<Mutex<Link
         let socket = Arc::new(socket);
         sockets.insert(port, socket.clone());
         let sender = sender.clone();
+        let conn = conn.clone();
         tasks.spawn(async move {
             let mut buffer = [0; LOCAL_PACKET];
             let mut pool = PacketPool::new(port == VIDEO_PORT);
-            loop {
-                match socket.recv(&mut buffer).await {
-                    Ok(count) => sender.enqueue(&mut pool, port, &buffer[..count], port != VIDEO_PORT),
-                    Err(error) if reset(&error) => {}
-                    Err(error) if oversized(&error) => record_drop(),
-                    Err(_) => break,
+            if port == VIDEO_PORT {
+                // Drain ready loopback video bursts in small batches so Quinn
+                // can coalesce UDP GSO segments instead of waking per packet.
+                loop {
+                    if socket.readable().await.is_err() {
+                        conn.close(VarInt::from_u32(4), b"udp-closed");
+                        break;
+                    }
+                    for _ in 0..16 {
+                        match socket.try_recv(&mut buffer) {
+                            Ok(count) => sender.enqueue(&mut pool, port, &buffer[..count], false),
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(error) if transient_udp(&error) => {}
+                            Err(error) if oversized(&error) => record_drop(),
+                            Err(_) => {
+                                conn.close(VarInt::from_u32(4), b"udp-closed");
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else {
+                loop {
+                    match socket.recv(&mut buffer).await {
+                        Ok(count) => sender.enqueue(&mut pool, port, &buffer[..count], true),
+                        Err(error) if transient_udp(&error) => {}
+                        Err(error) if oversized(&error) => record_drop(),
+                        Err(_) => {
+                            conn.close(VarInt::from_u32(4), b"udp-closed");
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -853,7 +989,12 @@ async fn serve_host(conn: Connection, pinger: Arc<Pinger>, ports: Arc<Mutex<Link
                     continue;
                 }
                 if let Some(socket) = sockets.get(&port) {
-                    let _ = socket.send(&datagram[2..]).await;
+                    let payload = &datagram[2..];
+                    if let Err(error) = socket.try_send(payload)
+                        && error.kind() == std::io::ErrorKind::WouldBlock
+                    {
+                        let _ = socket.send(payload).await;
+                    }
                 }
             }
         });
@@ -918,7 +1059,10 @@ async fn serve_guest(
                 tokio::spawn(async move {
                     let Ok((mut send, recv)) = conn.open_bi().await else { return };
                     if send.write_all(&port.to_be_bytes()).await.is_ok() {
-                        pipe(tcp, send, recv).await;
+                        tokio::select! {
+                            _ = pipe(tcp, send, recv) => {}
+                            _ = conn.closed() => {}
+                        }
                     }
                 });
             }
@@ -927,22 +1071,29 @@ async fn serve_guest(
     let mut routes = HashMap::new();
     for (port, socket) in sockets {
         let socket = Arc::new(socket);
-        let client = Arc::new(Mutex::new(None::<SocketAddr>));
+        let client = Arc::new(AtomicU64::new(0));
         routes.insert(port, (socket.clone(), client.clone()));
         let sender = sender.clone();
+        let conn = conn.clone();
         tasks.spawn(async move {
             let mut buffer = [0; LOCAL_PACKET];
             let mut pool = PacketPool::new(false);
             loop {
                 match socket.recv_from(&mut buffer).await {
                     Ok((count, from)) => {
-                        *client.lock().unwrap() = Some(from);
+                        let packed = pack_addr(from);
+                        if client.load(Ordering::Relaxed) != packed {
+                            client.store(packed, Ordering::Relaxed);
+                        }
                         // Guest-to-host packets on the video port are keepalives.
                         sender.enqueue(&mut pool, port, &buffer[..count], true);
                     }
-                    Err(error) if reset(&error) => {}
+                    Err(error) if transient_udp(&error) => {}
                     Err(error) if oversized(&error) => record_drop(),
-                    Err(_) => break,
+                    Err(_) => {
+                        conn.close(VarInt::from_u32(4), b"udp-closed");
+                        break;
+                    }
                 }
             }
         });
@@ -965,25 +1116,25 @@ async fn serve_guest(
             continue;
         }
         if let Some((socket, client)) = routes.get(&port) {
-            let target = *client.lock().unwrap();
-            if let Some(target) = target {
+            if let Some(target) = unpack_addr(client.load(Ordering::Relaxed)) {
                 let payload = &datagram[2..];
-                // Loopback video usually writes immediately. Keep draining the
-                // QUIC receive buffer across bursts while yielding periodically.
+                // Never block the shared QUIC receive loop on a full Moonlight
+                // video loopback buffer: dropping overflow video keeps audio,
+                // gamepad input and RTT echoes responsive.
                 let result = if port == VIDEO_PORT {
                     video_batch += 1;
                     if video_batch == 64 {
                         video_batch = 0;
                         tokio::task::consume_budget().await;
                     }
+                    socket.try_send_to(payload, target)
+                } else {
                     match socket.try_send_to(payload, target) {
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             socket.send_to(payload, target).await
                         }
                         result => result,
                     }
-                } else {
-                    socket.send_to(payload, target).await
                 };
                 match result {
                     Ok(_) => {
@@ -1066,16 +1217,23 @@ fn lan_addresses() -> Vec<Ipv4Addr> {
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size: u32 = 32 * 1024;
     let mut buffer: Vec<u64> = Vec::new();
+    let mut ok = false;
     for _ in 0..3 {
         buffer.resize(size as usize / 8 + 1, 0);
         let status = unsafe {
             GetAdaptersAddresses(AF_INET as u32, flags, std::ptr::null(), buffer.as_mut_ptr().cast(), &mut size)
         };
         match status {
-            0 => break,
+            0 => {
+                ok = true;
+                break;
+            }
             ERROR_BUFFER_OVERFLOW => continue,
             _ => return Vec::new(),
         }
+    }
+    if !ok || size == 0 {
+        return Vec::new();
     }
     let mut found = Vec::new();
     let mut adapter = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
@@ -1159,6 +1317,7 @@ pub fn describe(kind: PathKind, addr: SocketAddr) -> &'static str {
 pub struct HostTunnel {
     runtime: Option<Runtime>,
     endpoint: Endpoint,
+    token: [u8; 16],
     pub candidates: Vec<Candidate>,
     pub reflexive: Reflexive,
     forwarded: AtomicBool,
@@ -1167,6 +1326,7 @@ pub struct HostTunnel {
     links: Arc<Mutex<Vec<Link>>>,
     probes: Arc<ProbeGate>,
     alive: Arc<AtomicBool>,
+    keepalive: Option<thread::JoinHandle<()>>,
     _signal: Option<Subscription>,
 }
 
@@ -1234,27 +1394,43 @@ impl HostTunnel {
 
         let alive = Arc::new(AtomicBool::new(true));
         // Keep our NAT mapping (and so the reflexive candidate) open while we wait.
-        if let Some(server) = reflexive.server {
+        let keepalive = if let Some(server) = reflexive.server {
             let socket = punch_socket.try_clone()?;
             let alive = alive.clone();
-            thread::spawn(move || {
+            Some(thread::spawn(move || {
                 while alive.load(Ordering::Relaxed) {
-                    for _ in 0..150 {
-                        if !alive.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(100));
+                    thread::park_timeout(Duration::from_secs(15));
+                    if !alive.load(Ordering::Relaxed) {
+                        return;
                     }
                     let _ = socket.send_to(&stun_request(&[7; 12]), server);
                 }
-            });
-        }
+            }))
+        } else {
+            None
+        };
         let signal = if reflexive.addr.is_some() {
             HostNetwork { mapping: reflexive.mapping, forwarded: mapping.is_some() }.publish(token);
             let active = alive.clone();
+            let punch_workers = Arc::new(AtomicUsize::new(0));
             Some(Subscription::start(topic(&token, false), 0, move |event| {
-                if let Some(guest) = unseal(&token, &event.message) {
-                    punch(&punch_socket, guest, Duration::from_secs(12), active.clone());
+                if let Some(guest) = unseal(&token, &event.message)
+                    && punch_workers.load(Ordering::Relaxed) < 8
+                    && let Ok(socket) = punch_socket.try_clone()
+                {
+                    let workers = punch_workers.clone();
+                    let active = active.clone();
+                    workers.fetch_add(1, Ordering::Relaxed);
+                    thread::spawn(move || {
+                        let until = Instant::now() + Duration::from_secs(12);
+                        while active.load(Ordering::Relaxed) && Instant::now() < until {
+                            for target in &guest {
+                                let _ = socket.send_to(&[0], target);
+                            }
+                            thread::sleep(Duration::from_millis(80));
+                        }
+                        workers.fetch_sub(1, Ordering::Relaxed);
+                    });
                 }
             }))
         } else {
@@ -1265,6 +1441,7 @@ impl HostTunnel {
         Ok(Self {
             runtime: Some(runtime),
             endpoint,
+            token,
             candidates,
             reflexive,
             forwarded: AtomicBool::new(forwarded),
@@ -1273,6 +1450,7 @@ impl HostTunnel {
             links,
             probes,
             alive,
+            keepalive,
             _signal: signal,
         })
     }
@@ -1285,18 +1463,27 @@ impl HostTunnel {
     /// Picks up a port mapping that finished after the invite was already shown.
     /// Returns true when the router just became reachable through a forwarded port.
     pub fn refresh(&mut self) -> bool {
-        let received = self
-            .mapping_rx
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-            .flatten();
+        let mut slot = self.mapping_rx.lock().unwrap();
+        let received = match slot.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(value)) => {
+                *slot = None;
+                value
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                *slot = None;
+                None
+            }
+            _ => None,
+        };
+        drop(slot);
         let Some((addr, mapping)) = received else {
             return false;
         };
         *self.mapping.lock().unwrap() = Some(mapping);
         self.forwarded.store(true, Ordering::Relaxed);
+        if self.reflexive.addr.is_some() {
+            HostNetwork { mapping: self.reflexive.mapping, forwarded: true }.publish(self.token);
+        }
         // The code is already in the guest's hands, but keeping the candidate
         // here lets any later reconnect in the same session try the forwarded port.
         if !self.candidates.iter().any(|c| c.addr == addr) {
@@ -1397,6 +1584,9 @@ impl Drop for HostTunnel {
         }
         let _guard = self.runtime.as_ref().map(Runtime::enter);
         self.alive.store(false, Ordering::Relaxed);
+        if let Some(keepalive) = self.keepalive.take() {
+            keepalive.thread().unpark();
+        }
         self.endpoint.close(VarInt::from_u32(0), b"closed");
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(Duration::from_millis(300));
@@ -1405,7 +1595,13 @@ impl Drop for HostTunnel {
 }
 
 async fn accept(endpoint: Endpoint, token: [u8; 16], links: Arc<Mutex<Vec<Link>>>, probes: Arc<ProbeGate>) {
+    // Bound concurrent unauthenticated handshakes to prevent task/memory floods.
+    let pending = Arc::new(tokio::sync::Semaphore::new(16));
     while let Some(incoming) = endpoint.accept().await {
+        let Ok(permit) = pending.clone().try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
         let links = links.clone();
         let probes = probes.clone();
         tokio::spawn(async move {
@@ -1417,6 +1613,7 @@ async fn accept(endpoint: Endpoint, token: [u8; 16], links: Arc<Mutex<Vec<Link>>
                 Some((send, presented))
             })
             .await;
+            drop(permit);
             let Ok(Some((mut send, presented))) = handshake else {
                 conn.close(VarInt::from_u32(2), b"timeout");
                 return;
@@ -1459,7 +1656,7 @@ impl MeasuredRoute {
 
 /// Time the same datagrams that carry the live ping, before any stream traffic.
 async fn measure_route(conn: &Connection) -> (usize, Duration) {
-    let wait = (conn.rtt() * 2).clamp(Duration::from_millis(60), Duration::from_millis(250));
+    let wait = (conn.rtt() * 2).clamp(Duration::from_millis(60), Duration::from_millis(500));
     let mut rtts = [Duration::ZERO; ROUTE_PINGS];
     let mut count = 0;
     for sequence in 0..ROUTE_PINGS as u8 {
@@ -1516,6 +1713,7 @@ async fn choose_route(
     config: ClientConfig,
     token: [u8; 16],
     candidates: &[Candidate],
+    timeout: Duration,
     failure: impl FnOnce() -> String,
     check: impl Fn() -> Result<()>,
 ) -> Result<MeasuredRoute> {
@@ -1526,7 +1724,7 @@ async fn choose_route(
             continue;
         };
         attempts.spawn(async move {
-            let Ok(Ok(conn)) = tokio::time::timeout(CONNECT_TIMEOUT, connecting).await else {
+            let Ok(Ok(conn)) = tokio::time::timeout(timeout, connecting).await else {
                 return RouteAttempt::Unavailable;
             };
             match authenticate(&conn, token).await {
@@ -1540,10 +1738,9 @@ async fn choose_route(
         });
     }
 
-    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT + Duration::from_secs(1);
+    let deadline = tokio::time::Instant::now() + timeout + Duration::from_secs(1);
     let mut compare_by = deadline;
     let mut poll = tokio::time::interval(Duration::from_millis(100));
-    let mut refused = false;
     let mut routes = Vec::<MeasuredRoute>::new();
     while !attempts.is_empty() {
         tokio::select! {
@@ -1557,12 +1754,18 @@ async fn choose_route(
             }
             next = attempts.join_next() => match next {
                 Some(Ok(RouteAttempt::Measured(route))) if route.conn.close_reason().is_none() => {
+                    let fast_lan = route.kind == PathKind::Local
+                        && route.echo_count == ROUTE_PINGS
+                        && route.rtt < Duration::from_millis(5);
                     if routes.is_empty() {
                         compare_by = deadline.min(tokio::time::Instant::now() + ROUTE_WINDOW);
                     }
                     routes.push(route);
+                    if fast_lan {
+                        break;
+                    }
                 }
-                Some(Ok(RouteAttempt::Refused)) => refused = true,
+                Some(Ok(RouteAttempt::Refused)) => return Err(InviteRefused.into()),
                 _ => {}
             }
         }
@@ -1571,13 +1774,7 @@ async fn choose_route(
     routes.into_iter()
         .filter(|route| route.conn.close_reason().is_none())
         .min_by_key(MeasuredRoute::rank)
-        .ok_or_else(|| {
-            if refused {
-                InviteRefused.into()
-            } else {
-                anyhow::anyhow!(failure())
-            }
-        })
+        .ok_or_else(|| anyhow::anyhow!(failure()))
 }
 
 async fn connect_relay(
@@ -1601,7 +1798,7 @@ async fn connect_relay(
         }
     };
     let route = choose_route(
-        endpoint, config, token, &[Candidate { kind: PathKind::Relay, addr }],
+        endpoint, config, token, &[Candidate { kind: PathKind::Relay, addr }], CONNECT_TIMEOUT,
         || "Не удалось подключиться через ретрансляцию.".to_owned(), check,
     ).await;
     if route.is_err() {
@@ -1689,36 +1886,38 @@ impl GuestTunnel {
             Ok(())
         };
         let route = runtime.block_on(choose_route(
-            &endpoint, config.clone(), token, candidates, || failure_hint(reflexive.mapping, host_network.get()), &check,
+            &endpoint, config.clone(), token, candidates, CONNECT_TIMEOUT,
+            || failure_hint(reflexive.mapping, host_network.get()), &check,
         ));
         punching.store(false, Ordering::Relaxed);
         let MeasuredRoute { kind, conn, rtt: idle_rtt, .. } = match route {
             Ok(route) => route,
             Err(error) if error.is::<InviteRefused>() => return Err(error),
-            Err(_) => {
+            Err(direct_error) => {
                 check()?;
                 if relay_url.is_empty() {
-                    // No relay server: go straight to the aggressive direct punch.
-                    show_hint("Сервер ретрансляции недоступен. Пробуем пробиться напрямую…");
-                } else {
-                    show_hint("Напрямую подключиться не удалось. Пробуем через сервер…");
+                    // No relay configured: return the actionable NAT diagnosis
+                    // immediately instead of hanging another 20 s.
+                    return Err(direct_error);
                 }
-                match if relay_url.is_empty() {
-                    Err(anyhow::anyhow!("no relay"))
-                } else {
-                    runtime.block_on(connect_relay(&endpoint, config.clone(), token, port, relay_url, check))
-                } {
+                show_hint("Напрямую подключиться не удалось. Пробуем через сервер…");
+                match runtime.block_on(connect_relay(&endpoint, config.clone(), token, port, relay_url, &check)) {
                     Ok(route) => route,
                     Err(error) if error.is::<crate::relay::RelayFull>() => return Err(error),
                     Err(_) => {
-                        // Сервер ретрансляции недоступен. Делаем ещё одну, более
-                        // агрессивную попытку пробиться напрямую ко всем адресам хоста.
+                        // Relay unreachable: re-publish guest candidates and try
+                        // one short bounded direct punch before failing.
                         check()?;
                         show_hint("Сервер ретрансляции недоступен. Пробуем пробиться напрямую…");
+                        if internet {
+                            let mut mine: Vec<SocketAddrV4> = reflexive.addr.into_iter().collect();
+                            mine.extend(lan_addresses().into_iter().take(8).map(|ip| SocketAddrV4::new(ip, port)));
+                            publish(topic(&token, false), seal(&token, &mine));
+                        }
                         let punching = Arc::new(AtomicBool::new(true));
                         punch(&punch_socket, candidates.iter().map(|c| c.addr).collect(), LAST_RESORT, punching.clone());
                         let route = runtime.block_on(choose_route(
-                            &endpoint, config, token, candidates,
+                            &endpoint, config, token, candidates, LAST_RESORT,
                             || failure_hint(reflexive.mapping, host_network.get()), &check,
                         ));
                         punching.store(false, Ordering::Relaxed);
@@ -1792,6 +1991,7 @@ impl GuestTunnel {
             tokio::time::timeout(time + Duration::from_secs(3), async {
                 let (mut send, mut recv) = conn.open_bi().await.ok()?;
                 send.write_all(&request).await.ok()?;
+                let _ = send.finish();
                 let mut total = [0u8; 8];
                 recv.read_exact(&mut total).await.ok()?;
                 Some(u64::from_be_bytes(total))
@@ -1937,6 +2137,7 @@ mod tests {
             let host = HostTunnel {
                 runtime: None,
                 endpoint,
+                token,
                 candidates: Vec::new(),
                 reflexive: Reflexive::default(),
                 forwarded: AtomicBool::new(false),
@@ -1945,6 +2146,7 @@ mod tests {
                 links,
                 probes,
                 alive: Arc::new(AtomicBool::new(true)),
+                keepalive: None,
                 _signal: None,
             };
             let join = async || {

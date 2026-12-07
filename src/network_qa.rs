@@ -76,7 +76,9 @@ fn route_selection_compares_media_rtt() {
         assert_eq!(echoes, ROUTE_PINGS);
         first.close(VarInt::from_u32(0), b"sampled");
 
-        let winner = choose_route(&client, config, token, &candidates, || "no route".into(), || Ok(()))
+        let winner = choose_route(
+            &client, config, token, &candidates, CONNECT_TIMEOUT, || "no route".into(), || Ok(()),
+        )
             .await.unwrap();
         assert_eq!(winner.kind, PathKind::Public);
         assert_eq!(winner.echo_count, ROUTE_PINGS);
