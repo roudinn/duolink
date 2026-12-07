@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use axum::serve::ListenerExt;
 use tokio::net::TcpListener;
 
 fn unix_time() -> i64 {
@@ -18,8 +19,36 @@ fn unix_time() -> i64 {
         .as_secs() as i64
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<()> {
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(16)
+        .enable_all()
+        .build()?;
+    runtime.block_on(run())
+}
+
+async fn run() -> Result<()> {
     let state_dir =
         PathBuf::from(env::var_os("DUOLINK_STATE_DIR").context("DUOLINK_STATE_DIR is required")?);
     std::fs::create_dir_all(&state_dir)?;
@@ -37,24 +66,51 @@ async fn main() -> Result<()> {
         stun_a.local_addr()?,
         stun_b.local_addr()?
     );
-    let cleanup = signal.clone();
+    let http = http.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let cleanup = signal.clone();
+    let mut cleanup_stop = shutdown_rx.clone();
+    let cleanup_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
         loop {
-            interval.tick().await;
-            if cleanup.cleanup().await.is_err() {
-                eprintln!("signal store cleanup failed");
+            tokio::select! {
+                _ = interval.tick() => {
+                    if cleanup.cleanup().await.is_err() {
+                        eprintln!("signal store cleanup failed");
+                    }
+                }
+                _ = cleanup_stop.changed() => break,
             }
         }
     });
-    tokio::try_join!(
-        async {
+
+    let mut http_stop = shutdown_rx.clone();
+    let stun_a_stop = shutdown_rx.clone();
+    let stun_b_stop = shutdown_rx.clone();
+    let result = tokio::try_join!(
+        async move {
             axum::serve(http, signal.router().merge(relay::router()))
+                .with_graceful_shutdown(async move {
+                    let _ = http_stop.changed().await;
+                })
                 .await
                 .map_err(anyhow::Error::from)
         },
-        stun::serve(stun_a),
-        stun::serve(stun_b),
-    )?;
+        stun::serve(stun_a, stun_a_stop),
+        stun::serve(stun_b, stun_b_stop),
+    );
+    let _ = cleanup_task.await;
+    result?;
     Ok(())
 }

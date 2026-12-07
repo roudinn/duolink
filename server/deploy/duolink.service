@@ -1,7 +1,9 @@
 [Unit]
-Description=DuoLink signaling and STUN
+Description=DuoLink signaling, STUN and relay
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 ExecStart=/opt/duolink/duolink-server
@@ -18,7 +20,16 @@ PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=
 UMask=0077
 LimitNOFILE=8192
 MemoryMax=192M

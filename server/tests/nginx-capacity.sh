@@ -35,6 +35,7 @@ stream {
     server {
         listen 127.0.0.1:19443;
         proxy_pass 127.0.0.1:9464;
+        proxy_protocol on;
     }
 }
 http { include $test_dir/duolink.conf; }
