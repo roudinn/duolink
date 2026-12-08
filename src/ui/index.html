@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.7">
-  <script src="/i18n.js?v=1.16.7" defer></script>
-  <script src="/sounds.js?v=1.16.7" defer></script>
-  <script src="/app.js?v=1.16.7" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.8">
+  <script src="/i18n.js?v=1.16.8" defer></script>
+  <script src="/sounds.js?v=1.16.8" defer></script>
+  <script src="/app.js?v=1.16.8" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -73,7 +73,7 @@
 
         <div id="call-dock" class="call-dock" hidden>
           <button type="button" class="call-dock-info" data-action="focus_call_chat" title="Перейти в звонок">
-            <span class="dot live"></span>
+            <span class="call-dock-status"><span class="dot live"></span>Голосовая связь</span>
             <span id="call-dock-title" class="call-dock-title"></span>
           </button>
           <div class="call-dock-actions">
@@ -86,10 +86,10 @@
         <div class="panel-foot">
           <form id="add-form" class="inline-form">
             <input id="add-input" class="field" placeholder="ник#0000 или DLF-…" autocomplete="off" spellcheck="false" maxlength="200" aria-label="Ник с тегом или код друга">
-            <button type="submit" id="add-button" class="btn">Добавить</button>
+            <button type="submit" id="add-button" class="round add-btn" title="Добавить друга" aria-label="Добавить друга"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
           </form>
           <button type="button" id="me-chip" class="me-chip" data-action="copy_handle" title="Скопировать свой ник">
-            <span id="me-avatar" class="avatar small" aria-hidden="true"></span>
+            <span class="avatar-wrap"><span id="me-avatar" class="avatar small" aria-hidden="true"></span><span class="dot live"></span></span>
             <span class="me-name"><b id="me-name"></b><span id="me-tag" class="tag"></span></span>
             <svg aria-hidden="true"><use href="#i-copy"/></svg>
           </button>

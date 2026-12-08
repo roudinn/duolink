@@ -340,9 +340,11 @@ function friendRow(friend, busy, invited, activeChat) {
   tag.textContent = `#${friend.tag}`;
   name.append(nick, tag);
   who.append(name);
-  if (friend.status === "friend" && friend.lastPreview) {
+  if (friend.status === "friend") {
     const sub = document.createElement("small");
-    sub.textContent = friend.lastPreview;
+    sub.className = "friend-sub";
+    sub.textContent = friend.lastPreview
+      || (friend.inCall ? tr("В звонке") : friend.online ? tr("В сети") : tr("Офлайн"));
     who.append(sub);
   }
   row.append(wrap, who);
@@ -369,8 +371,15 @@ function friendRow(friend, busy, invited, activeChat) {
       badge.textContent = String(friend.unread > 99 ? "99+" : friend.unread);
       row.append(badge);
     }
-    const invite = button(invited ? "Позвать снова" : "Позвать", "invite_friend", friend.id, false, busy);
-    if (busy) invite.title = tr("Сначала завершите сессию");
+    const invite = document.createElement("button");
+    invite.type = "button";
+    invite.className = "round x";
+    invite.dataset.action = "invite_friend";
+    invite.dataset.id = friend.id;
+    invite.disabled = busy;
+    invite.title = busy ? tr("Сначала завершите сессию") : tr(invited ? "Позвать снова" : "Позвать в игру");
+    invite.setAttribute("aria-label", invite.title);
+    invite.innerHTML = '<svg aria-hidden="true"><use href="#i-gamepad"/></svg>';
     row.append(invite, removeButton(friend));
   }
   return row;
@@ -456,7 +465,7 @@ function renderFriends(next) {
   avatar($("me-avatar"), next.me.name);
   $("me-chip").setAttribute("aria-label", `${tr("Скопировать свой ник")} ${next.me.name}#${next.me.tag}`);
   $("add-button").disabled = next.lookingUp;
-  text("add-button", tr(next.lookingUp ? "Ищем…" : "Добавить"));
+  $("add-button").title = tr(next.lookingUp ? "Ищем…" : "Добавить друга");
 
   // A running lobby takes more friends; a stopping or guest session does not.
   const lobbyOpen = (next.host.phase !== "idle" && next.host.phase !== "stopping")
