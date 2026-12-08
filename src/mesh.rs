@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket as StdUdpSocket},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -248,26 +248,26 @@ impl PeerMesh {
             .ok();
 
         // Keep the router's NAT port mapping alive forever by sending a 20-byte STUN ping
-        // from the same UDP socket every 20 seconds (prevents 30-60s router NAT expiry!).
+        // from the same UDP socket every 20 seconds (async DNS with lazy retry if offline at launch).
         if let Some(ka_sock) = shared.punch_sock.as_ref().and_then(|s| s.try_clone().ok()) {
             runtime.spawn(async move {
-                let stun_targets: Vec<SocketAddr> = [
-                    "stun.l.google.com:19302",
-                    "stun.cloudflare.com:3478",
-                ]
-                .iter()
-                .filter_map(|h| h.to_socket_addrs().ok().and_then(|mut it| it.find(|a| a.is_ipv4())))
-                .collect();
-                if stun_targets.is_empty() {
-                    return;
-                }
+                let mut stun_targets: Vec<SocketAddr> = Vec::new();
                 let mut pkt = [0u8; 20];
                 pkt[..2].copy_from_slice(&0x0001u16.to_be_bytes());
                 pkt[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
                 let mut interval = tokio::time::interval(Duration::from_secs(20));
-                interval.tick().await; // skip immediate tick (discover just ran)
+                interval.tick().await;
                 loop {
                     interval.tick().await;
+                    if stun_targets.is_empty() {
+                        for host in ["stun.l.google.com:19302", "stun.cloudflare.com:3478"] {
+                            if let Ok(addrs) = tokio::net::lookup_host(host).await
+                                && let Some(v4) = addrs.into_iter().find(|a| a.is_ipv4())
+                            {
+                                stun_targets.push(v4);
+                            }
+                        }
+                    }
                     for &addr in &stun_targets {
                         let _ = ka_sock.send_to(&pkt, addr);
                     }
@@ -360,6 +360,19 @@ impl PeerMesh {
             .map(|e| e.conn.rtt().as_secs_f64() * 1000.0)
     }
 
+    /// Closes and removes any active P2P connection to `peer` (e.g. when unfriended).
+    pub fn disconnect(&self, peer: &[u8; 32]) {
+        let removed = self
+            .shared
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer);
+        if let Some(entry) = removed {
+            entry.conn.close(VarInt::from_u32(0), b"removed");
+        }
+    }
+
     /// Initiates NAT hole punching + QUIC connection to a friend.
     pub fn connect(&self, peer: [u8; 32], addrs: Vec<String>, cert_fp_b64: String) {
         if peer == self.shared.my_public || self.is_online(&peer) {
@@ -406,10 +419,9 @@ impl PeerMesh {
                     if let Ok(connecting) = ep.connect_with(cfg.clone(), addr, "duolink")
                         && let Ok(Ok(conn)) =
                             tokio::time::timeout(Duration::from_secs(3), connecting).await
+                        && handle_client_connection(shared.clone(), conn, peer, peer_fp).await
                     {
-                        if handle_client_connection(shared.clone(), conn, peer, peer_fp).await {
-                            return;
-                        }
+                        return;
                     }
                     if attempt < 2 {
                         tokio::time::sleep(Duration::from_millis(600)).await;
@@ -653,17 +665,28 @@ async fn handle_client_connection(
 }
 
 async fn register_and_pump(shared: Arc<Shared>, peer: [u8; 32], conn: Connection) {
-    {
+    let was_already_connected = {
         let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
-        peers.insert(
+        let old = peers.insert(
             peer,
             PeerEntry {
                 conn: conn.clone(),
                 video_in_flight: Arc::new(AtomicUsize::new(0)),
             },
         );
+        if let Some(prev) = old {
+            let alive = prev.conn.close_reason().is_none();
+            if alive && prev.conn.stable_id() != conn.stable_id() {
+                prev.conn.close(VarInt::from_u32(0), b"replaced");
+            }
+            alive
+        } else {
+            false
+        }
+    };
+    if !was_already_connected {
+        shared.emit(MeshEvent::PeerConnected(peer));
     }
-    shared.emit(MeshEvent::PeerConnected(peer));
 
     let s_bi = shared.clone();
     let c_bi = conn.clone();

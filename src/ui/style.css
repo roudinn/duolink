@@ -139,8 +139,8 @@ main > #play { margin-block: auto; width: 100%; }
 .primary-icon { color: var(--accent); }
 
 .select-wrap.wide-select { flex: 0 0 180px; }
-.meter { width: 140px; height: 6px; border-radius: var(--pill); background: var(--raised); overflow: hidden; }
-.meter-fill { height: 100%; width: 0%; background: var(--accent); transition: width 70ms linear; }
+.meter { width: 100%; height: 6px; border-radius: var(--pill); background: var(--raised); position: relative; overflow: visible; }
+.meter-fill { height: 100%; width: 0%; border-radius: inherit; background: var(--online); transition: width 70ms linear; }
 #group-name { width: 180px; margin-left: auto; }
 .member-check { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 46px; padding: 6px 14px; border-top: 1px solid var(--sep); cursor: pointer; }
 .member-check:first-child { border-top: 0; }
@@ -189,19 +189,24 @@ dialog::backdrop { background: rgb(0 0 0 / .68); backdrop-filter: blur(6px); }
   .players .friend .x { opacity: 1; pointer-events: auto; }
 }
 .panel .empty { padding: 8px 12px; font-size: 14px; }
-.panel .me-chip { align-self: stretch; height: 44px; padding: 0 12px 0 5px; background: none; }
-.panel .me-chip:hover { background: var(--raised); }
 .me-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
 #friends-tab { display: none; }
 
 /* narrow window: one column */
 @media (max-width: 720px) {
-  .layout { grid-template-columns: 1fr; }
+  .layout { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr); }
   main { min-width: 0; padding: 0 14px 16px; }
+  main:not(:has(> :not([hidden]))) { display: none; }
   main:has(> #chat:not([hidden])) { padding: 0 10px 10px; }
   .panel { margin: 0 12px 12px; }
   #chat-back { display: grid; }
   #friends-tab { display: inline-flex; }
+  .chat-cta { padding: 0 9px; }
+  .chat-cta span { display: none; }
+  .screen-grid.multi { grid-template-columns: 1fr; }
+}
+@media (max-width: 480px) {
+  .picker-grid { grid-template-columns: 1fr; }
 }
 
 /* views */
@@ -400,7 +405,7 @@ dialog h2 { font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
 .dialog-feedback { padding: 12px 24px; border-top: 1px solid var(--sep); color: var(--muted); font-size: 14px; }
 .sheet > *, .view > *, .stack > * { flex-shrink: 0; }
 
-#toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 48px); padding: 12px 20px; border-radius: var(--group); text-align: center; background: var(--press); box-shadow: 0 10px 30px rgb(0 0 0 / .5); font-size: 14px; font-weight: 500; animation: toast 200ms var(--ease-out); }
+#toast { position: fixed; z-index: 120; left: 50%; bottom: 24px; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 48px); padding: 12px 20px; border-radius: var(--group); text-align: center; background: var(--press); box-shadow: 0 10px 30px rgb(0 0 0 / .5); font-size: 14px; font-weight: 500; animation: toast 200ms var(--ease-out); }
 @keyframes toast { from { opacity: 0; transform: translate(-50%, 8px); } }
 
 /* Feedback for controls and panels that change state in place. */
@@ -782,4 +787,33 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
 .chat-view.is-dragover {
   outline: 2px dashed var(--accent);
   outline-offset: -6px;
+}
+
+/* Alignment when chat + incoming call banner are both visible */
+main:has(> #chat:not([hidden])) > #incoming-call {
+  margin: 0 0 10px;
+}
+main:has(> #chat:not([hidden])) > #invites {
+  max-width: none;
+  width: 100%;
+  margin: 0 0 10px;
+}
+.call-grid { max-height: 220px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #3f3f46 transparent; }
+
+/* Purposeful, subtle micro-animations (respecting prefers-reduced-motion) */
+@keyframes msg-in { from { opacity: 0; transform: translateY(5px); } }
+@keyframes card-in { from { opacity: 0; transform: scale(.94); } }
+@keyframes tile-in { from { opacity: 0; transform: scale(.97); } }
+@keyframes menu-pop { from { opacity: 0; transform: translateY(-4px) scale(.96); } }
+@keyframes dock-in { from { opacity: 0; transform: translateY(8px); } }
+
+.msg { animation: msg-in 160ms var(--ease-out); }
+.call-card { animation: card-in 180ms var(--ease-out); }
+.screen-tile { animation: tile-in 200ms var(--ease-out); }
+.peer-menu:not([hidden]) { animation: menu-pop 140ms var(--ease-out); }
+.call-dock:not([hidden]) { animation: dock-in 180ms var(--ease-out); }
+.chat-welcome { animation: enter 220ms var(--ease-out); }
+
+@media (hover: none) {
+  .screen-tile .screen-bar { opacity: 1; }
 }

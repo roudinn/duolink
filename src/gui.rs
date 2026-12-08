@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.10";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.10";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.12";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.12";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -690,6 +690,8 @@ struct App {
     #[serde(skip)]
     typing_map: HashMap<(String, [u8; 32]), Instant>,
     #[serde(skip)]
+    declined_calls: HashMap<String, Instant>,
+    #[serde(skip)]
     pending_nickname: Option<String>,
     #[serde(skip)]
     retry_nickname_at: Option<Instant>,
@@ -816,6 +818,7 @@ impl App {
             active_call: None,
             last_knock: HashMap::new(),
             typing_map: HashMap::new(),
+            declined_calls: HashMap::new(),
             pending_nickname: None,
             retry_nickname_at: None,
             nick_retry_count: 0,
@@ -1300,29 +1303,21 @@ impl App {
     }
 
     fn stop_screen_share(&mut self) {
-        if let Some(call) = self.active_call.as_mut() {
-            if call.sharer.take().is_some() {
-                call.streams.remove(&self.identity.public);
-                let mut w = call.watching_screen.lock().unwrap_or_else(|e| e.into_inner());
-                if *w == Some(self.identity.public) {
-                    *w = call.streams.keys().next().copied();
-                    let next_target = *w;
-                    drop(w);
-                    self.set_watching_screen(next_target);
-                } else {
-                    drop(w);
-                }
-                if let Some(call) = self.active_call.as_ref()
-                    && let Some(mesh) = &self.mesh
-                {
-                    for peer in call.peers.keys() {
-                        mesh.send_packet(
-                            *peer,
-                            MeshPacket::ScreenStop {
-                                call_id: call.call_id.clone(),
-                            },
-                        );
-                    }
+        if let Some(call) = self.active_call.as_mut()
+            && call.sharer.take().is_some()
+        {
+            call.streams.remove(&self.identity.public);
+            if let Some(bridge) = &self.screen_bridge {
+                bridge.remove_stream(stream_id_for(&self.identity.public));
+            }
+            if let Some(mesh) = &self.mesh {
+                for peer in call.peers.keys() {
+                    mesh.send_packet(
+                        *peer,
+                        MeshPacket::ScreenStop {
+                            call_id: call.call_id.clone(),
+                        },
+                    );
                 }
             }
         }
@@ -1461,6 +1456,9 @@ impl App {
             Message::FriendRemove => {
                 self.book.remove(&from);
                 self.invitations.retain(|invite| invite.key != from);
+                if let Some(mesh) = &self.mesh {
+                    mesh.disconnect(&from);
+                }
             }
             Message::Rename { name } => {
                 if let Some(friend) = known {
@@ -1608,6 +1606,13 @@ impl App {
                     } else {
                         dm_chat_id(&from)
                     };
+                    let declined = self
+                        .declined_calls
+                        .get(&cid)
+                        .is_some_and(|exp| Instant::now() < *exp);
+                    if declined {
+                        return Ok(());
+                    }
                     let already_ringing = self
                         .incoming_call
                         .as_ref()
@@ -1840,6 +1845,9 @@ impl App {
                 if let Some((_, key)) = self.friend(&id).filter(|(_, key)| !self.sending_requests.contains(key)) {
                     self.book.remove(&key);
                     self.invitations.retain(|invite| invite.key != key);
+                    if let Some(mesh) = &self.mesh {
+                        mesh.disconnect(&key);
+                    }
                     self.tell(&key, &Message::FriendRemove);
                     self.sync();
                 }
@@ -2102,6 +2110,8 @@ impl App {
                 if self.incoming_call.as_ref().is_some_and(|c| c.chat_id == chat_id) {
                     self.incoming_call = None;
                 }
+                self.declined_calls
+                    .insert(chat_id, Instant::now() + Duration::from_secs(60));
             }
             Action::CallLeave => {
                 self.stop_active_call();
@@ -2177,18 +2187,30 @@ impl App {
                 self.sync_call_view();
             }
             Action::CallPeerVolume { id, volume } => {
-                if let Some((_, key)) = self.friend(&id)
-                    && let Some(call) = self.active_call.as_ref()
-                {
-                    call.voice.set_peer_volume(key, volume);
+                if let Some(call) = self.active_call.as_ref() {
+                    let key = call
+                        .peers
+                        .keys()
+                        .find(|k| friends::short_id(k) == id)
+                        .copied()
+                        .or_else(|| self.friend(&id).map(|(_, k)| k));
+                    if let Some(key) = key {
+                        call.voice.set_peer_volume(key, volume);
+                    }
                 }
                 self.sync_call_view();
             }
             Action::CallPeerMute { id, muted } => {
-                if let Some((_, key)) = self.friend(&id)
-                    && let Some(call) = self.active_call.as_ref()
-                {
-                    call.voice.set_peer_muted(key, muted);
+                if let Some(call) = self.active_call.as_ref() {
+                    let key = call
+                        .peers
+                        .keys()
+                        .find(|k| friends::short_id(k) == id)
+                        .copied()
+                        .or_else(|| self.friend(&id).map(|(_, k)| k));
+                    if let Some(key) = key {
+                        call.voice.set_peer_muted(key, muted);
+                    }
                 }
                 self.sync_call_view();
             }
@@ -2563,14 +2585,20 @@ impl App {
                                 s.set_viewers(list);
                             }
                             call.streams.remove(&peer);
-                            let need_switch = *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner()) == Some(peer);
-                            if need_switch {
-                                let next_target = call.streams.keys().next().copied();
-                                self.set_watching_screen(next_target);
+                            if let Some(bridge) = &self.screen_bridge {
+                                bridge.remove_stream(stream_id_for(&peer));
                             }
                         }
                     }
                     MeshEvent::Packet { from, packet } => {
+                        let allowed_peer = self
+                            .book
+                            .find(&from)
+                            .is_some_and(|f| f.status == Status::Friend)
+                            || self.chat.groups().iter().any(|g| g.member_keys().contains(&from));
+                        if !allowed_peer {
+                            continue;
+                        }
                         match packet {
                             MeshPacket::Chat { id, chat_id, body, ts } => {
                                 let cid = if chat_id.starts_with("grp:") {
@@ -2608,7 +2636,8 @@ impl App {
                                         .and_then(|e| e.to_str())
                                         .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
                                         .unwrap_or("bin");
-                                    let stored = format!("{id}.{safe_ext}");
+                                    // Always generate a local UUID filename to prevent path traversal via peer `id`.
+                                    let stored = format!("{}.{safe_ext}", Uuid::new_v4().simple());
                                     if fs::write(self.chat.attachments_dir().join(&stored), &bytes).is_ok() {
                                         let cid = if chat_id.starts_with("grp:") {
                                             chat_id
@@ -2696,10 +2725,11 @@ impl App {
                                     && call.call_id == call_id
                                 {
                                     let is_new = !call.peers.contains_key(&from);
+                                    let already_sharing = call.streams.contains_key(&from);
                                     call.peers.entry(from).or_insert(PeerCallState {
                                         muted: false,
                                         deafened: false,
-                                        sharing: false,
+                                        sharing: already_sharing,
                                     });
                                     let list: Vec<[u8; 32]> = call.peers.keys().copied().collect();
                                     call.voice.set_peers(list.clone());
@@ -2723,6 +2753,17 @@ impl App {
                                                 chat_id: call.chat_id.clone(),
                                             },
                                         );
+                                        if call.muted || call.deafened || call.sharer.is_some() {
+                                            mesh.send_packet(
+                                                from,
+                                                MeshPacket::CallState {
+                                                    call_id: call.call_id.clone(),
+                                                    muted: call.muted,
+                                                    deafened: call.deafened,
+                                                    sharing: call.sharer.is_some(),
+                                                },
+                                            );
+                                        }
                                     }
                                     structural = true;
                                 } else {
@@ -2731,17 +2772,23 @@ impl App {
                                     } else {
                                         dm_chat_id(&from)
                                     };
-                                    let who = self.peer_name(&from);
-                                    let title = self.chat_title(&cid);
-                                    self.incoming_call = Some(IncomingCallView {
-                                        chat_id: cid,
-                                        from_name: who,
-                                        title,
-                                        at: friends::now(),
-                                        expires_at: Instant::now() + Duration::from_secs(35),
-                                    });
-                                    self.attention = true;
-                                    structural = true;
+                                    let declined = self
+                                        .declined_calls
+                                        .get(&cid)
+                                        .is_some_and(|exp| Instant::now() < *exp);
+                                    if !declined {
+                                        let who = self.peer_name(&from);
+                                        let title = self.chat_title(&cid);
+                                        self.incoming_call = Some(IncomingCallView {
+                                            chat_id: cid,
+                                            from_name: who,
+                                            title,
+                                            at: friends::now(),
+                                            expires_at: Instant::now() + Duration::from_secs(35),
+                                        });
+                                        self.attention = true;
+                                        structural = true;
+                                    }
                                 }
                             }
                             MeshPacket::CallLeave { call_id } => {
@@ -2763,10 +2810,8 @@ impl App {
                                         s.set_viewers(list);
                                     }
                                     call.streams.remove(&from);
-                                    let need_switch = *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner()) == Some(from);
-                                    if need_switch {
-                                        let next_target = call.streams.keys().next().copied();
-                                        self.set_watching_screen(next_target);
+                                    if let Some(bridge) = &self.screen_bridge {
+                                        bridge.remove_stream(stream_id_for(&from));
                                     }
                                     structural = true;
                                 }
@@ -2885,6 +2930,18 @@ impl App {
             self.incoming_call = None;
             structural = true;
         }
+
+        // Auto-stop screen share cleanly if the shared window was closed by the user.
+        if self
+            .active_call
+            .as_ref()
+            .and_then(|c| c.sharer.as_ref())
+            .is_some_and(|s| !s.is_running())
+        {
+            self.stop_screen_share();
+            structural = true;
+        }
+        self.declined_calls.retain(|_, exp| *exp > Instant::now());
 
         if self.active_call.is_some() {
             self.sync_call_view();
@@ -3241,7 +3298,13 @@ pub fn run(hidden: bool) -> Result<()> {
             };
             ControlFlow::WaitUntil(Instant::now() + interval)
         } else {
-            app.next_invite_expiry().into_iter().chain(app.next_announce).chain(app.retry_nickname_at).min()
+            app.next_invite_expiry()
+                .into_iter()
+                .chain(app.next_announce)
+                .chain(app.retry_nickname_at)
+                .chain(app.incoming_call.as_ref().map(|ic| ic.expires_at))
+                .chain(app.typing_map.values().copied().min())
+                .min()
                 .map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
         };
     });

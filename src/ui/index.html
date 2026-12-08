@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.10">
-  <script src="/i18n.js?v=1.16.10" defer></script>
-  <script src="/sounds.js?v=1.16.10" defer></script>
-  <script src="/app.js?v=1.16.10" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.12">
+  <script src="/i18n.js?v=1.16.12" defer></script>
+  <script src="/sounds.js?v=1.16.12" defer></script>
+  <script src="/app.js?v=1.16.12" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -26,12 +26,13 @@
     <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3m-3 0h6"/></symbol>
     <symbol id="i-mic-off" viewBox="0 0 24 24"><path d="M15 9V6a3 3 0 0 0-5.1-2.1M9 9v2a3 3 0 0 0 5.1 2.1M5 11a7 7 0 0 0 11.9 5M12 18v3m-3 0h6M3 3l18 18"/></symbol>
     <symbol id="i-headset" viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 16 0v5a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3M4 13h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-headset-off" viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 11.8-7M20 13v5a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-1M4 13h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM3 3l18 18"/></symbol>
     <symbol id="i-screen" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8m-4-4v4"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></symbol>
     <symbol id="i-gamepad" viewBox="0 0 24 24"><rect x="2.5" y="7" width="19" height="10" rx="5"/><path d="M8 10v4m-2-2h4m5.5-1h.01M17.5 13h.01"/></symbol>
     <symbol id="i-fullscreen" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></symbol>
-    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3v4m0 10v4M3 12h4m10 0h4m-2.6-6.4-2.8 2.8m-7.2 7.2-2.8 2.8m0-12.8 2.8 2.8m7.2 7.2 2.8 2.8"/></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
   </svg>
 
   <header class="bar">
@@ -125,7 +126,7 @@
           <div class="chat-head-tools">
             <button type="button" id="chat-call-btn" class="btn small primary chat-cta" data-action="chat_call" title="Позвонить"><svg aria-hidden="true"><use href="#i-phone"/></svg><span>Позвонить</span></button>
             <button type="button" id="chat-game-btn" class="btn small chat-cta" data-action="chat_invite_game" title="Позвать в игру (кооп-стрим DuoLink)"><svg aria-hidden="true"><use href="#i-gamepad"/></svg><span>Играть</span></button>
-            <button type="button" id="chat-leave-group" class="round" data-action="chat_leave_group" title="Выйти из группы" aria-label="Выйти из группы" hidden><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+            <button type="button" id="chat-leave-group" class="round" data-action="chat_leave_group" title="Выйти из группы" aria-label="Выйти из группы" hidden><svg aria-hidden="true"><use href="#i-logout"/></svg></button>
           </div>
         </header>
 

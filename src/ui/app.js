@@ -379,16 +379,7 @@ function friendRow(friend, busy, invited, activeChat) {
     callBtn.title = tr("Позвонить");
     callBtn.setAttribute("aria-label", callBtn.title);
     callBtn.innerHTML = '<svg aria-hidden="true"><use href="#i-phone"/></svg>';
-    const invite = document.createElement("button");
-    invite.type = "button";
-    invite.className = "round x";
-    invite.dataset.action = "invite_friend";
-    invite.dataset.id = friend.id;
-    invite.disabled = busy;
-    invite.title = busy ? tr("Сначала завершите сессию") : tr(invited ? "Позвать снова" : "Позвать в игру");
-    invite.setAttribute("aria-label", invite.title);
-    invite.innerHTML = '<svg aria-hidden="true"><use href="#i-gamepad"/></svg>';
-    row.append(callBtn, invite, removeButton(friend));
+  row.append(callBtn, removeButton(friend));
   }
   return row;
 }
@@ -683,13 +674,29 @@ function formatTime(ts) {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+function setToggleIcon(btnId, active, iconOn, iconOff, labelOn, labelOff) {
+  const btn = $(btnId);
+  if (!btn) return;
+  btn.classList.toggle("danger", active);
+  btn.setAttribute("aria-pressed", String(Boolean(active)));
+  const title = active ? labelOff : labelOn;
+  btn.title = title;
+  btn.setAttribute("aria-label", title);
+  const use = btn.querySelector("use");
+  if (use) use.setAttribute("href", active ? iconOff : iconOn);
+}
+
 function renderCall(next) {
   const c = next.call;
   show("call-dock", Boolean(c));
   if (c) {
     text("call-dock-title", c.title);
-    $("dock-mute").classList.toggle("danger", c.muted);
-    $("dock-deafen").classList.toggle("danger", c.deafened);
+    setToggleIcon("dock-mute", c.muted, "#i-mic", "#i-mic-off",
+      pick("Выключить микрофон (Ctrl+Shift+M)", "Mute mic (Ctrl+Shift+M)"),
+      pick("Включить микрофон (Ctrl+Shift+M)", "Unmute mic (Ctrl+Shift+M)"));
+    setToggleIcon("dock-deafen", c.deafened, "#i-headset", "#i-headset-off",
+      pick("Выключить звук (Ctrl+Shift+D)", "Deafen (Ctrl+Shift+D)"),
+      pick("Включить звук (Ctrl+Shift+D)", "Undeafen (Ctrl+Shift+D)"));
   }
   const meter = $("voice-meter-fill");
   const meterVal = next.micTesting ? (next.micTestLevel ?? 0) : (c?.micLevel ?? 0);
@@ -708,6 +715,18 @@ function renderCall(next) {
   const screenGrid = $("screen-grid");
   const hasStreams = streams.length > 0 && Boolean(c.screenUrl);
   show("screen-grid", hasStreams);
+  show("call-resizer", hasStreams);
+  // Only apply custom dragged height when screen shares are visible (never leave a blank gap in audio-only calls).
+  const stageEl = $("call-stage");
+  if (hasStreams) {
+    const saved = Number(localStorage.getItem("duolink.stageHeight") || "0");
+    if (saved >= 180) {
+      stageEl.style.setProperty("--stage-h", `${Math.min(saved, Math.round(window.innerHeight * 0.82))}px`);
+      stageEl.classList.add("has-height");
+    }
+  } else {
+    stageEl.classList.remove("has-height");
+  }
   if (hasStreams) {
     ensureScreenSocket(c.screenUrl);
     screenGrid.classList.toggle("multi", streams.length > 1);
@@ -741,7 +760,7 @@ function renderCall(next) {
           vol.type = "range";
           vol.min = "0";
           vol.max = "200";
-          vol.value = "100";
+          vol.value = String(screenVolPct);
           vol.className = "tile-vol";
           vol.title = tr("Громкость демки");
           bar.append(vol);
@@ -763,9 +782,14 @@ function renderCall(next) {
     stopScreenPlayer();
   }
 
-  $("call-mute").classList.toggle("danger", c.muted);
-  $("call-deafen").classList.toggle("danger", c.deafened);
+  setToggleIcon("call-mute", c.muted, "#i-mic", "#i-mic-off",
+    pick("Выключить микрофон (Ctrl+Shift+M)", "Mute mic (Ctrl+Shift+M)"),
+    pick("Включить микрофон (Ctrl+Shift+M)", "Unmute mic (Ctrl+Shift+M)"));
+  setToggleIcon("call-deafen", c.deafened, "#i-headset", "#i-headset-off",
+    pick("Выключить звук (Ctrl+Shift+D)", "Deafen (Ctrl+Shift+D)"),
+    pick("Включить звук (Ctrl+Shift+D)", "Undeafen (Ctrl+Shift+D)"));
   $("call-screen").classList.toggle("is-on", c.sharing);
+  $("call-screen").setAttribute("aria-pressed", String(Boolean(c.sharing)));
 
   // Flicker-free participant grid: only rebuild DOM when participant roster changes;
   // update speaking glow, RTT, mute & LIVE badges in-place!
@@ -840,7 +864,9 @@ function renderChat(next) {
 
   const list = next.messages || [];
   const box = $("chat-messages");
-  const key = JSON.stringify([language.value, cid, list, inThisCall]);
+  // Only include inThisCall in memo key when chat is empty (welcome card buttons),
+  // so existing messages & images never flash when starting/ending a call.
+  const key = JSON.stringify([language.value, cid, list, list.length === 0 ? inThisCall : 0]);
   if (box.dataset.key === key) return;
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
   box.dataset.key = key;
@@ -973,7 +999,7 @@ function renderSettings(next) {
   if (next.voicePrefs) {
     const fillSelect = (id, list, current) => {
       const sel = $(id);
-      const key = JSON.stringify(list);
+      const key = JSON.stringify([language.value, list]);
       if (sel.dataset.key !== key) {
         sel.dataset.key = key;
         const opts = [Object.assign(document.createElement("option"), { value: "", textContent: tr("По умолчанию") })];
@@ -998,7 +1024,7 @@ function renderSettings(next) {
     show("voice-sens-row", !autoSens);
     const sensDb = Math.round(next.voicePrefs.sensitivityDb ?? -45);
     if (document.activeElement !== $("voice-sens")) $("voice-sens").value = String(sensDb);
-    text("voice-sens-val", `${sensDb} дБ`);
+    text("voice-sens-val", `${sensDb} ${pick("дБ", "dB")}`);
     const mark = $("voice-thresh-mark");
     show("voice-thresh-mark", !autoSens);
     if (!autoSens) {
@@ -1017,6 +1043,10 @@ let pickerSourceId = null;
 let pickerRes = 1080;
 let pickerFps = 60;
 let peerMenuId = null;
+let screenVolPct = 100;
+let pttDown = false;
+let confirmLeaveGroup = null;
+let confirmLeaveTimer = null;
 
 function closePeerMenu() {
   peerMenuId = null;
@@ -1120,8 +1150,10 @@ function playStateSounds(prev, next) {
   } else if (pc && nc) {
     if (pc.muted !== nc.muted) sfx.play(nc.muted ? "mute" : "unmute");
     if (pc.deafened !== nc.deafened) sfx.play(nc.deafened ? "deafen" : "undeafen");
-    if (!pc.screenSharer && nc.screenSharer) sfx.play("screenStart");
-    else if (pc.screenSharer && !nc.screenSharer) sfx.play("screenStop");
+    const prevStreams = (pc.streams || []).length;
+    const nextStreams = (nc.streams || []).length;
+    if (nextStreams > prevStreams) sfx.play("screenStart");
+    else if (nextStreams < prevStreams) sfx.play("screenStop");
 
     const prevPeers = (pc.participants || []).filter((p) => !p.isSelf).length;
     const nextPeers = (nc.participants || []).filter((p) => !p.isSelf).length;
@@ -1137,10 +1169,11 @@ function playStateSounds(prev, next) {
   } else if (
     next.activeChat
     && prev.activeChat === next.activeChat
-    && (next.messages || []).length > (prev.messages || []).length
+    && (next.messages || []).length > 0
   ) {
-    const last = next.messages[next.messages.length - 1];
-    if (last && last.senderName !== next.me?.name && last.kind !== "call") {
+    const prevLast = prev.messages?.at(-1);
+    const nextLast = next.messages.at(-1);
+    if (nextLast && nextLast.id !== prevLast?.id && nextLast.senderName !== next.me?.name && nextLast.kind !== "call") {
       sfx.play("message");
     }
   }
@@ -1271,17 +1304,24 @@ document.addEventListener("click", (e) => {
       case "open_group_modal": {
         const list = $("group-member-list");
         const accepted = (state?.friends || []).filter((f) => f.status === "friend");
-        list.replaceChildren(...accepted.map((f) => {
-          const lbl = document.createElement("label");
-          lbl.className = "member-check";
-          const span = document.createElement("span");
-          span.textContent = `${f.name}#${f.tag}`;
-          const cb = document.createElement("input");
-          cb.type = "checkbox";
-          cb.value = f.id;
-          lbl.append(span, cb);
-          return lbl;
-        }));
+        if (accepted.length === 0) {
+          const empty = document.createElement("p");
+          empty.className = "picker-empty";
+          empty.textContent = tr("Нет друзей для добавления в группу.");
+          list.replaceChildren(empty);
+        } else {
+          list.replaceChildren(...accepted.map((f) => {
+            const lbl = document.createElement("label");
+            lbl.className = "member-check";
+            const span = document.createElement("span");
+            span.textContent = `${f.name}#${f.tag}`;
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.value = f.id;
+            lbl.append(span, cb);
+            return lbl;
+          }));
+        }
         $("group-name").value = "";
         $("group-modal").showModal();
         $("group-name").focus();
@@ -1309,7 +1349,23 @@ document.addEventListener("click", (e) => {
       }
       case "chat_leave_group": {
         const gid = state?.activeChat?.startsWith("grp:") ? state.activeChat.slice(4) : null;
-        if (gid) send("leave_group", { group_id: gid });
+        if (!gid) break;
+        const btn = $("chat-leave-group");
+        if (confirmLeaveGroup !== gid) {
+          confirmLeaveGroup = gid;
+          btn.classList.add("danger");
+          clearTimeout(confirmLeaveTimer);
+          confirmLeaveTimer = setTimeout(() => {
+            confirmLeaveGroup = null;
+            btn.classList.remove("danger");
+          }, 4000);
+          toast(tr("Нажмите ещё раз, чтобы выйти из группы"));
+        } else {
+          confirmLeaveGroup = null;
+          clearTimeout(confirmLeaveTimer);
+          btn.classList.remove("danger");
+          send("leave_group", { group_id: gid });
+        }
         break;
       }
       case "accept_call":
@@ -1443,15 +1499,27 @@ document.addEventListener("click", (e) => {
     return;
   }
   if (!e.target.closest("#peer-menu")) closePeerMenu();
+  const liveCard = e.target.closest(".call-card[data-sharing='1']");
+  if (liveCard && liveCard.dataset.peerId) {
+    const s = state?.call?.streams?.find((x) => x.id === liveCard.dataset.peerId);
+    const tile = s && document.querySelector(`.screen-tile[data-stream-id="${s.streamId}"]`);
+    if (tile) {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      else tile.requestFullscreen?.().catch(() => {});
+    }
+    return;
+  }
   const chatRow = e.target.closest("[data-open-chat]");
   if (chatRow && !e.target.closest("button")) {
     send("open_chat", { chat_id: chatRow.dataset.openChat });
     if (!wide()) go("play");
+    setTimeout(() => $("chat-input")?.focus(), 40);
   }
 });
 
-// Double-click any screen tile to toggle true fullscreen.
+// Double-click any screen tile to toggle true fullscreen (ignore bottom controls bar).
 $("screen-grid").addEventListener("dblclick", (e) => {
+  if (e.target.closest(".screen-bar")) return;
   const tile = e.target.closest(".screen-tile");
   if (!tile) return;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -1459,7 +1527,8 @@ $("screen-grid").addEventListener("dblclick", (e) => {
 });
 $("screen-grid").addEventListener("input", (e) => {
   if (e.target.classList.contains("tile-vol")) {
-    send("call_screen_volume", { volume: Number(e.target.value) / 100 });
+    screenVolPct = Number(e.target.value);
+    send("call_screen_volume", { volume: screenVolPct / 100 });
   }
 });
 
@@ -1467,11 +1536,6 @@ $("screen-grid").addEventListener("input", (e) => {
 (() => {
   const stage = $("call-stage");
   const resizer = $("call-resizer");
-  const saved = Number(localStorage.getItem("duolink.stageHeight") || "0");
-  if (saved >= 180) {
-    stage.style.setProperty("--stage-h", `${saved}px`);
-    stage.classList.add("has-height");
-  }
   let dragging = false;
   let startY = 0;
   let startH = 0;
@@ -1584,7 +1648,7 @@ function pushVoicePrefs() {
   const gainPct = Number($("voice-gain").value);
   const sensDb = Number($("voice-sens").value);
   text("voice-gain-val", `${gainPct}%`);
-  text("voice-sens-val", `${sensDb} дБ`);
+  text("voice-sens-val", `${sensDb} ${pick("дБ", "dB")}`);
   send("set_voice_prefs", {
     prefs: {
       ...state.voicePrefs,
@@ -1616,7 +1680,8 @@ $("chat-composer").addEventListener("submit", (e) => {
 });
 
 function uploadChatFile(file) {
-  if (!file || !state?.activeChat) return;
+  const chatId = state?.activeChat;
+  if (!file || !chatId) return;
   if (file.size > 16 * 1024 * 1024) {
     return toast(tr("Файл больше 16 МБ."));
   }
@@ -1626,7 +1691,7 @@ function uploadChatFile(file) {
     const comma = res.indexOf(",");
     const data_b64 = comma >= 0 ? res.slice(comma + 1) : res;
     send("send_file", {
-      chat_id: state.activeChat,
+      chat_id: chatId,
       name: file.name || `screenshot-${Date.now()}.png`,
       mime: file.type || "application/octet-stream",
       data_b64,
@@ -1699,27 +1764,33 @@ $("group-form").addEventListener("submit", (e) => {
   e.preventDefault();
   const name = $("group-name").value.trim();
   const members = [...$("group-member-list").querySelectorAll("input:checked")].map((i) => i.value);
+  if (!name) return toast(tr("Название группы — от 1 до 32 символов."));
+  if (members.length === 0) return toast(tr("Выберите хотя бы одного друга."));
   send("create_group", { name, members });
   $("group-modal").close();
 });
 $("group-modal").addEventListener("click", (e) => { if (e.target === $("group-modal")) $("group-modal").close(); });
 
-// Push-to-Talk key (V) when PTT is enabled.
+// Push-to-Talk key (V) when PTT is enabled (guarded against input typing & window blur).
+function releasePtt() {
+  if (!pttDown) return;
+  pttDown = false;
+  window.duoSounds?.play("pttUp");
+  send("call_set_ptt", { pressed: false });
+}
 document.addEventListener("keydown", (e) => {
   if (!state?.call || !state.voicePrefs?.ptt || e.repeat) return;
   if (e.target.closest("input, textarea, select")) return;
   if (e.code === (state.voicePrefs.pttKey || "KeyV")) {
+    pttDown = true;
     window.duoSounds?.play("pttDown");
     send("call_set_ptt", { pressed: true });
   }
 });
 document.addEventListener("keyup", (e) => {
-  if (!state?.call || !state.voicePrefs?.ptt) return;
-  if (e.code === (state.voicePrefs.pttKey || "KeyV")) {
-    window.duoSounds?.play("pttUp");
-    send("call_set_ptt", { pressed: false });
-  }
+  if (e.code === (state?.voicePrefs?.pttKey || "KeyV")) releasePtt();
 });
+window.addEventListener("blur", releasePtt);
 for (const id of [...NUMBERS, "codec"]) $(id).addEventListener("input", save);
 for (const id of FLAGS) $(id).addEventListener("change", save);
 language.addEventListener("change", () => {

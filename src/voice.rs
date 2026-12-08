@@ -105,7 +105,24 @@ impl Default for VoicePrefs {
 
 /* -------------------------------------------------------------------- DSP */
 
-/// Second-order 85 Hz Butterworth high-pass filter @ 48 kHz: cleanly removes desk thumps,
+/// Continuous C1-smooth soft limiter: linear up to `threshold`, smooth asymptotic knee to 1.0.
+/// Eliminates the jump discontinuity of naive `if |v| > t { v.tanh() }`.
+#[inline]
+fn soft_limit(v: f32, threshold: f32) -> f32 {
+    let a = v.abs();
+    if a <= threshold {
+        v
+    } else {
+        let head = 1.0 - threshold;
+        v.signum() * (threshold + head * ((a - threshold) / head).tanh())
+    }
+}
+
+/// First-order per-sample smoothing coefficient for time constant `tau_sec` at 48 kHz.
+#[inline]
+fn smooth_coeff(tau_sec: f32) -> f32 {
+    1.0 - (-1.0 / (tau_sec * RATE as f32)).exp()
+}
 /// PC fan rumble and 50/60 Hz hum before RNNoise so neural suppression stays razor-sharp.
 struct HighPass85 {
     x1: f32,
@@ -216,7 +233,12 @@ impl EchoSuppressor {
             1.0
         };
 
-        let coeff = if target < self.gain { 0.40 } else { 0.14 };
+        // Per-sample exponential coefficients for 48 kHz (~8 ms attack, ~90 ms release).
+        let coeff = if target < self.gain {
+            smooth_coeff(0.008)
+        } else {
+            smooth_coeff(0.090)
+        };
         for s in near.iter_mut() {
             self.gain += (target - self.gain) * coeff;
             *s *= self.gain;
@@ -335,9 +357,14 @@ impl MicProcessor {
         }
         let open = self.hold_frames > 0;
 
-        // Instant open (attack ~2 ms — never clips word beginnings), smooth release (~160 ms).
+        // True 48 kHz per-sample envelopes: fast ~2 ms attack (never clips word starts),
+        // silky ~160 ms release (never chops word endings).
         let target = if open { 1.0 } else { 0.0 };
-        let step = if target > self.gate_gain { 0.55 } else { 0.015 };
+        let step = if target > self.gate_gain {
+            smooth_coeff(0.002)
+        } else {
+            smooth_coeff(0.160)
+        };
         for s in frame.iter_mut() {
             self.gate_gain += (target - self.gate_gain) * step;
             *s *= self.gate_gain;
@@ -354,14 +381,12 @@ impl MicProcessor {
                 self.agc_gain += (desired - self.agc_gain) * rate;
             }
             for s in frame.iter_mut() {
-                let v = *s * self.agc_gain;
-                *s = if v.abs() > 0.85 { v.tanh() } else { v };
+                *s = soft_limit(*s * self.agc_gain, 0.85);
             }
         } else {
             self.agc_gain = 1.0;
             for s in frame.iter_mut() {
-                let v = *s;
-                *s = if v.abs() > 0.90 { v.tanh() } else { v };
+                *s = soft_limit(*s, 0.90);
             }
         }
 
@@ -508,7 +533,7 @@ struct VoiceState {
     peer_audio: HashMap<[u8; 32], PeerAudio>,
     peer_volumes: HashMap<[u8; 32], f32>,
     peer_mutes: HashSet<[u8; 32]>,
-    screen_audio: Option<PeerAudio>,
+    screen_audio: HashMap<[u8; 32], PeerAudio>,
     screen_volume: f32,
     far_ref: VecDeque<[f32; FRAME_10MS]>,
 }
@@ -534,7 +559,7 @@ impl VoiceEngine {
             peer_audio: HashMap::new(),
             peer_volumes: HashMap::new(),
             peer_mutes: HashSet::new(),
-            screen_audio: None,
+            screen_audio: HashMap::new(),
             screen_volume: 1.0,
             far_ref: VecDeque::with_capacity(8),
         }));
@@ -549,14 +574,14 @@ impl VoiceEngine {
                 return;
             }
             if is_screen {
-                if guard.screen_audio.is_none() {
-                    guard.screen_audio = PeerAudio::new();
-                }
                 let screen_vol = guard.screen_volume;
-                if let Some(sa) = guard.screen_audio.as_mut() {
+                let entry = guard.screen_audio.entry(from).or_insert_with(|| {
+                    let mut sa = PeerAudio::new().expect("Opus decoder");
                     sa.volume = screen_vol;
-                    sa.push(seq, data.to_vec());
-                }
+                    sa
+                });
+                entry.volume = screen_vol;
+                entry.push(seq, data.to_vec());
             } else {
                 let vol = guard.peer_volumes.get(&from).copied().unwrap_or(1.0);
                 let muted = guard.peer_mutes.contains(&from);
@@ -673,7 +698,7 @@ impl VoiceEngine {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let clamped = vol.clamp(0.0, 2.0);
         s.screen_volume = clamped;
-        if let Some(sa) = s.screen_audio.as_mut() {
+        for sa in s.screen_audio.values_mut() {
             sa.volume = clamped;
         }
     }
@@ -772,8 +797,8 @@ pub fn list_devices() -> (Vec<AudioDevice>, Vec<AudioDevice>) {
             eConsole, eRender,
         },
         System::Com::{
-            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-            STGM_READ,
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            CoUninitialize, STGM_READ,
         },
     };
 
@@ -787,7 +812,11 @@ pub fn list_devices() -> (Vec<AudioDevice>, Vec<AudioDevice>) {
                     .GetDefaultAudioEndpoint(flow, eConsole)
                     .ok()
                     .and_then(|d| d.GetId().ok())
-                    .and_then(|pw| pw.to_string().ok())
+                    .and_then(|pw| {
+                        let s = pw.to_string().ok();
+                        CoTaskMemFree(Some(pw.0.cast()));
+                        s
+                    })
                     .unwrap_or_default();
                 let Ok(coll) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
                     return Vec::new();
@@ -797,7 +826,9 @@ pub fn list_devices() -> (Vec<AudioDevice>, Vec<AudioDevice>) {
                 for i in 0..count {
                     let Ok(dev) = coll.Item(i) else { continue };
                     let Ok(id_pw) = dev.GetId() else { continue };
-                    let Ok(id) = id_pw.to_string() else { continue };
+                    let id_res = id_pw.to_string();
+                    CoTaskMemFree(Some(id_pw.0.cast()));
+                    let Ok(id) = id_res else { continue };
                     let name = dev
                         .OpenPropertyStore(STGM_READ)
                         .ok()
@@ -1040,8 +1071,10 @@ fn run_mic_test(
                                         .decode_to_slice(&opus_buf[..n], &mut dec_pcm, false)
                                         .is_ok()
                                 {
-                                    let pad = ren_client.GetCurrentPadding().unwrap_or(0) as usize;
-                                    let free = (buf_frames as usize).saturating_sub(pad);
+                                    let Ok(pad) = ren_client.GetCurrentPadding() else {
+                                        break;
+                                    };
+                                    let free = (buf_frames as usize).saturating_sub(pad as usize);
                                     if free >= FRAME_20MS
                                         && let Ok(rptr) = render.GetBuffer(FRAME_20MS as u32)
                                     {
@@ -1406,22 +1439,20 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                                     }
                                 }
                             }
-                            if let Some(sa) = s.screen_audio.as_mut()
-                                && sa.pop_20ms(&mut peer_buf)
-                            {
-                                any = true;
-                                for (m, &p) in mix.iter_mut().zip(peer_buf.iter()) {
-                                    *m += p;
+                            for sa in s.screen_audio.values_mut() {
+                                if sa.pop_20ms(&mut peer_buf) {
+                                    any = true;
+                                    for (m, &p) in mix.iter_mut().zip(peer_buf.iter()) {
+                                        *m += p;
+                                    }
                                 }
                             }
                         }
-                        for chunk in mix.chunks_exact(FRAME_10MS) {
+                        for chunk in mix.as_chunks::<FRAME_10MS>().0 {
                             if s.far_ref.len() >= 8 {
                                 s.far_ref.pop_front();
                             }
-                            let mut arr = [0.0f32; FRAME_10MS];
-                            arr.copy_from_slice(chunk);
-                            s.far_ref.push_back(arr);
+                            s.far_ref.push_back(*chunk);
                         }
                     }
 
@@ -1430,11 +1461,7 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                             std::slice::from_raw_parts_mut(ptr as *mut f32, FRAME_20MS * 2);
                         if any {
                             for (i, &sample) in mix.iter().enumerate() {
-                                let v = if sample.abs() > 0.9 {
-                                    sample.tanh()
-                                } else {
-                                    sample
-                                };
+                                let v = soft_limit(sample, 0.92);
                                 out[i * 2] = v;
                                 out[i * 2 + 1] = v;
                             }

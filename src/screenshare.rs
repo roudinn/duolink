@@ -52,6 +52,7 @@ pub struct ShareSource {
 #[derive(Debug, Clone, Copy)]
 struct MonitorInfo {
     idx: u32,
+    hmon: isize,
     left: i32,
     top: i32,
     width: i32,
@@ -105,6 +106,7 @@ fn enumerate_monitors() -> Vec<MonitorInfo> {
                 if w > 0 && h > 0 {
                     list.push(MonitorInfo {
                         idx: list.len() as u32,
+                        hmon: hmon.0 as isize,
                         left: r.left,
                         top: r.top,
                         width: w,
@@ -285,7 +287,7 @@ pub struct ScreenBridge {
     pub url: String,
     tx: broadcast::Sender<Bytes>,
     last_keyframes: Arc<Mutex<HashMap<u64, Bytes>>>,
-    runtime: Option<tokio::runtime::Runtime>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl ScreenBridge {
@@ -299,6 +301,7 @@ impl ScreenBridge {
         listener.set_nonblocking(true)?;
         let (tx, _) = broadcast::channel::<Bytes>(64);
         let last_keyframes: Arc<Mutex<HashMap<u64, Bytes>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let tx_bg = tx.clone();
         let kf_bg = last_keyframes.clone();
         let expected_token = token.clone();
@@ -312,7 +315,12 @@ impl ScreenBridge {
                     let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
                         return;
                     };
-                    while let Ok((stream, _)) = listener.accept().await {
+                    loop {
+                        let accepted = tokio::select! {
+                            _ = &mut shutdown_rx => break,
+                            res = listener.accept() => res,
+                        };
+                        let Ok((stream, _)) = accepted else { break };
                         let _ = stream.set_nodelay(true);
                         let mut rx = tx_bg.subscribe();
                         let kf_slot = kf_bg.clone();
@@ -321,6 +329,7 @@ impl ScreenBridge {
                             let mut authorized = false;
                             let ws = tokio_tungstenite::accept_hdr_async(
                                 stream,
+                                #[allow(clippy::result_large_err)]
                                 |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
                                  resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
                                     if req
@@ -375,7 +384,7 @@ impl ScreenBridge {
             url: format!("ws://127.0.0.1:{port}/?token={token}"),
             tx,
             last_keyframes,
-            runtime: None,
+            shutdown: Some(shutdown_tx),
         })
     }
 
@@ -432,8 +441,8 @@ impl ScreenBridge {
 
 impl Drop for ScreenBridge {
     fn drop(&mut self) {
-        if let Some(rt) = self.runtime.take() {
-            rt.shutdown_timeout(Duration::from_millis(50));
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
         }
     }
 }
@@ -576,6 +585,10 @@ impl ScreenSharer {
 
     pub fn request_keyframe(&self) {
         self.force_keyframe.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
     }
 }
 
@@ -758,15 +771,15 @@ fn ensure_sps_pps_on_keyframe(frame: &[u8], cached_sps_pps: &mut Option<Vec<u8>>
     let nals = parse_annex_b_nals(frame);
     let has_idr = nals.iter().any(|n| n.nal_type == 5);
     let has_sps = nals.iter().any(|n| n.nal_type == 7);
-    if has_idr && !has_sps {
-        if let Some(params) = cached_sps_pps.as_ref() {
-            let mut combined = Vec::with_capacity(params.len() + frame.len());
-            combined.extend_from_slice(params);
-            combined.extend_from_slice(frame);
-            return (combined, true);
-        }
+    if has_idr && !has_sps
+        && let Some(params) = cached_sps_pps.as_ref()
+    {
+        let mut combined = Vec::with_capacity(params.len() + frame.len());
+        combined.extend_from_slice(params);
+        combined.extend_from_slice(frame);
+        return (combined, true);
     }
-    (frame.to_vec(), has_idr || has_sps)
+    (frame.to_vec(), has_idr)
 }
 
 /* ------------------------------------------- GDI / PrintWindow Capture */
@@ -929,11 +942,15 @@ impl H264Encoder {
         }
         let mut found: Option<IMFTransform> = None;
         if count > 0 && !activates.is_null() {
-            let slice = unsafe { std::slice::from_raw_parts(activates, count as usize) };
-            for act in slice.iter().flatten() {
-                if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
-                    found = Some(mft);
-                    break;
+            let slice = unsafe { std::slice::from_raw_parts_mut(activates, count as usize) };
+            for act_slot in slice.iter_mut() {
+                if let Some(act) = act_slot.take() {
+                    if found.is_none()
+                        && let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() }
+                    {
+                        found = Some(mft);
+                    }
+                    drop(act);
                 }
             }
             unsafe { CoTaskMemFree(Some(activates as *const _)) };
@@ -1151,8 +1168,9 @@ fn run_share_loop(
                 ID3D11Texture2D,
             },
             Dxgi::{
-                Common::DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ERROR_WAIT_TIMEOUT,
-                DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication,
+                Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB},
+                DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput1,
+                IDXGIOutputDuplication,
             },
         },
         Media::MediaFoundation::{MF_VERSION, MFShutdown, MFStartup, MFSTARTUP_NOSOCKET},
@@ -1230,7 +1248,19 @@ fn run_share_loop(
                 let context = context.context("D3D11 context")?;
                 let dxgi_dev: IDXGIDevice = device.cast()?;
                 let adapter = dxgi_dev.GetAdapter()?;
-                let output = adapter.EnumOutputs(mon.idx)?;
+                // Match exact HMONITOR instead of assuming GDI enum order == DXGI output order.
+                let mut matched_output = None;
+                let mut out_idx = 0u32;
+                while let Ok(out) = adapter.EnumOutputs(out_idx) {
+                    if let Ok(desc) = out.GetDesc()
+                        && (desc.Monitor.0 as isize) == mon.hmon
+                    {
+                        matched_output = Some(out);
+                        break;
+                    }
+                    out_idx += 1;
+                }
+                let output = matched_output.context("DXGI output for monitor not found")?;
                 let output1: IDXGIOutput1 = output.cast()?;
                 let dupl = output1.DuplicateOutput(&device)?;
                 Ok(DxgiState {
@@ -1297,57 +1327,69 @@ fn run_share_loop(
                     let mut resource = None;
                     match d.dupl.AcquireNextFrame(16, &mut info, &mut resource) {
                         Ok(()) => {
+                            let mut hdr_mismatch = false;
                             if let Some(res) = resource
                                 && let Ok(tex) = res.cast::<ID3D11Texture2D>()
                             {
                                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                                 tex.GetDesc(&mut desc);
-                                if d.staging.as_ref().is_none_or(|(_, sw, sh)| {
-                                    *sw != desc.Width || *sh != desc.Height
-                                }) {
-                                    let mut sdesc = desc;
-                                    sdesc.Usage = D3D11_USAGE_STAGING;
-                                    sdesc.BindFlags = 0;
-                                    sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                                    sdesc.MiscFlags = 0;
-                                    sdesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                                    let mut stex = None;
-                                    if d.device
-                                        .CreateTexture2D(&sdesc, None, Some(&mut stex))
-                                        .is_ok()
-                                        && let Some(stex) = stex
-                                    {
-                                        d.staging = Some((stex, desc.Width, desc.Height));
+                                if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                                    && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                                {
+                                    // HDR desktop (FP16 / R10G10B10A2): fall back to GDI tonemapped capture.
+                                    hdr_mismatch = true;
+                                } else {
+                                    if d.staging.as_ref().is_none_or(|(_, sw, sh)| {
+                                        *sw != desc.Width || *sh != desc.Height
+                                    }) {
+                                        let mut sdesc = desc;
+                                        sdesc.Usage = D3D11_USAGE_STAGING;
+                                        sdesc.BindFlags = 0;
+                                        sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                                        sdesc.MiscFlags = 0;
+                                        sdesc.Format = desc.Format;
+                                        let mut stex = None;
+                                        if d.device
+                                            .CreateTexture2D(&sdesc, None, Some(&mut stex))
+                                            .is_ok()
+                                            && let Some(stex) = stex
+                                        {
+                                            d.staging = Some((stex, desc.Width, desc.Height));
+                                        }
                                     }
-                                }
-                                if let Some((ref stex, sw, sh)) = d.staging {
-                                    d.context.CopyResource(stex, &tex);
-                                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                                    if d.context
-                                        .Map(stex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                                        .is_ok()
-                                    {
-                                        let pitch = mapped.RowPitch as usize;
-                                        let bytes = std::slice::from_raw_parts(
-                                            mapped.pData as *const u8,
-                                            pitch * sh as usize,
-                                        );
-                                        bgra_to_nv12(
-                                            bytes,
-                                            pitch,
-                                            sw as usize,
-                                            sh as usize,
-                                            &mut nv12_buf,
-                                            out_w as usize,
-                                            out_h as usize,
-                                        );
-                                        d.context.Unmap(stex, 0);
-                                        captured_new = true;
-                                        have_frame = true;
+                                    if let Some((ref stex, sw, sh)) = d.staging {
+                                        d.context.CopyResource(stex, &tex);
+                                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                        if d.context
+                                            .Map(stex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                            .is_ok()
+                                        {
+                                            let pitch = mapped.RowPitch as usize;
+                                            let bytes = std::slice::from_raw_parts(
+                                                mapped.pData as *const u8,
+                                                pitch * sh as usize,
+                                            );
+                                            bgra_to_nv12(
+                                                bytes,
+                                                pitch,
+                                                sw as usize,
+                                                sh as usize,
+                                                &mut nv12_buf,
+                                                out_w as usize,
+                                                out_h as usize,
+                                            );
+                                            d.context.Unmap(stex, 0);
+                                            captured_new = true;
+                                            have_frame = true;
+                                        }
                                     }
                                 }
                             }
                             let _ = d.dupl.ReleaseFrame();
+                            if hdr_mismatch {
+                                dxgi = None;
+                                need_gdi = true;
+                            }
                         }
                         Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                             // If we haven't captured any frame yet on a static desktop, grab 1 frame via GDI!
@@ -1437,6 +1479,8 @@ fn run_share_loop(
             }
         }
 
+        // Signal stop so audio_worker & GUI know immediately if a shared window was closed.
+        running.store(false, Ordering::Relaxed);
         bridge.remove_stream(self_stream_id);
         drop(dxgi);
         drop(gdi);
@@ -1482,6 +1526,13 @@ fn run_screen_audio_loop(
 
     #[implement(IActivateAudioInterfaceCompletionHandler)]
     struct Done(HANDLE);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
     impl IActivateAudioInterfaceCompletionHandler_Impl for Done_Impl {
         fn ActivateCompleted(
             &self,
@@ -1530,7 +1581,6 @@ fn run_screen_audio_loop(
                 &handler,
             )?;
             let waited = WaitForSingleObject(ev, 3_000) == WAIT_OBJECT_0;
-            let _ = CloseHandle(ev);
             if !waited {
                 return Err(anyhow!("loopback activation timeout"));
             }
@@ -1598,7 +1648,7 @@ fn run_screen_audio_loop(
 
                 while pcm_accum.len() >= 960 {
                     let frame: Vec<i16> = pcm_accum.drain(..960).collect();
-                    let silent = frame.iter().all(|&s| s.abs() < 4);
+                    let silent = frame.iter().all(|&s| s.unsigned_abs() < 4);
                     if !silent {
                         let u16_frame: Vec<u16> = frame.iter().map(|&s| s as u16).collect();
                         if let Ok(n) = opus_enc.encode_to(&u16_frame, &mut opus_out)
