@@ -3,13 +3,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket as StdUdpSocket},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
     },
-    thread,
     time::Duration,
 };
 
@@ -129,6 +128,7 @@ struct Shared {
     cert_fp: [u8; 32],
     peers: Mutex<HashMap<[u8; 32], PeerEntry>>,
     candidates: Mutex<Vec<String>>,
+    punch_sock: Option<StdUdpSocket>,
     voice_sink: Mutex<Option<VoiceSink>>,
     video_sink: Mutex<Option<VideoSink>>,
     events_tx: Sender<MeshEvent>,
@@ -191,6 +191,9 @@ impl PeerMesh {
         initial_candidates.dedup();
         socket.set_read_timeout(None)?;
         socket.set_nonblocking(true)?;
+        // Non-blocking clone on the exact same UDP port: used strictly for send_to()
+        // NAT keepalives & UDP hole-punching (never mutates FIONBIO).
+        let punch_sock = socket.try_clone().ok();
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -216,11 +219,40 @@ impl PeerMesh {
             cert_fp,
             peers: Mutex::new(HashMap::new()),
             candidates: Mutex::new(initial_candidates),
+            punch_sock,
             voice_sink: Mutex::new(None),
             video_sink: Mutex::new(None),
             events_tx,
             wake,
         });
+
+        // Keep the router's NAT port mapping alive forever by sending a 20-byte STUN ping
+        // from the same UDP socket every 20 seconds (prevents 30-60s router NAT expiry!).
+        if let Some(ka_sock) = shared.punch_sock.as_ref().and_then(|s| s.try_clone().ok()) {
+            runtime.spawn(async move {
+                let stun_targets: Vec<SocketAddr> = [
+                    "stun.l.google.com:19302",
+                    "stun.cloudflare.com:3478",
+                ]
+                .iter()
+                .filter_map(|h| h.to_socket_addrs().ok().and_then(|mut it| it.find(|a| a.is_ipv4())))
+                .collect();
+                if stun_targets.is_empty() {
+                    return;
+                }
+                let mut pkt = [0u8; 20];
+                pkt[..2].copy_from_slice(&0x0001u16.to_be_bytes());
+                pkt[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+                let mut interval = tokio::time::interval(Duration::from_secs(20));
+                interval.tick().await; // skip immediate tick (discover just ran)
+                loop {
+                    interval.tick().await;
+                    for &addr in &stun_targets {
+                        let _ = ka_sock.send_to(&pkt, addr);
+                    }
+                }
+            });
+        }
 
         let accept_ep = endpoint.clone();
         let accept_shared = shared.clone();
@@ -337,7 +369,7 @@ impl PeerMesh {
             let shared = self.shared.clone();
             let cfg = client_cfg.clone();
             rt.spawn(async move {
-                for attempt in 0..2 {
+                for attempt in 0..3 {
                     if shared
                         .peers
                         .lock()
@@ -347,16 +379,19 @@ impl PeerMesh {
                     {
                         return;
                     }
+                    if let Some(ref punch) = shared.punch_sock {
+                        let _ = punch.send_to(b"DLP!", addr);
+                    }
                     if let Ok(connecting) = ep.connect_with(cfg.clone(), addr, "duolink")
                         && let Ok(Ok(conn)) =
-                            tokio::time::timeout(Duration::from_secs(4), connecting).await
+                            tokio::time::timeout(Duration::from_secs(3), connecting).await
                     {
                         if handle_client_connection(shared.clone(), conn, peer, peer_fp).await {
                             return;
                         }
                     }
-                    if attempt == 0 {
-                        tokio::time::sleep(Duration::from_millis(800)).await;
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
                     }
                 }
             });
@@ -742,6 +777,7 @@ pub fn call_id_hash(call_id: &str) -> u32 {
 mod tests {
     use super::*;
     use rand::rngs::OsRng;
+    use std::thread;
 
     #[test]
     fn two_peers_authenticate_exchange_chat_voice_and_video() {

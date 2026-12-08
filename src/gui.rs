@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.4";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.4";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.5";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.5";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -386,6 +386,7 @@ struct ActiveCall {
     screen_fps: u32,
     voice: VoiceEngine,
     sharer: Option<ScreenSharer>,
+    last_retry: Instant,
 }
 
 #[derive(Clone, Serialize)]
@@ -1146,6 +1147,7 @@ impl App {
             screen_fps: 60,
             voice,
             sharer: None,
+            last_retry: Instant::now(),
         });
         self.sync();
         Ok(())
@@ -1481,18 +1483,24 @@ impl App {
                 if let Some(mesh) = &self.mesh {
                     mesh.connect(from, addrs, cert_fp);
                 }
+                if call_id.is_some() {
+                    // Always reply immediately for active call hole-punching.
+                    self.last_knock.remove(&from);
+                }
                 self.knock_peer(from, None, None);
                 if let Some(raw_cid) = chat_id
                     && call_id.is_some()
                 {
-                    // For 1:1 DMs, the sender's chat_id is `dm:<my_id>`, so map it to
-                    // our local DM chat with the sender (`dm:<sender_id>`).
                     let cid = if raw_cid.starts_with("grp:") {
                         raw_cid
                     } else {
                         dm_chat_id(&from)
                     };
-                    if self.active_call.as_ref().is_none_or(|c| c.chat_id != cid) {
+                    let already_ringing = self
+                        .incoming_call
+                        .as_ref()
+                        .is_some_and(|ic| ic.chat_id == cid);
+                    if self.active_call.as_ref().is_none_or(|c| c.chat_id != cid) && !already_ringing {
                         let who = self.peer_name(&from);
                         let title = self.chat_title(&cid);
                         let now = friends::now();
@@ -2636,6 +2644,41 @@ impl App {
                             MeshPacket::Typing { .. } | MeshPacket::Relay { .. } => {}
                         }
                     }
+                }
+            }
+        }
+
+        // Periodic call handshake retry: if a call is active and any peer hasn't joined yet,
+        // keep sending CallJoin (if QUIC is up) or PeerKnock (to complete NAT hole-punching).
+        let retry_info = self.active_call.as_mut().and_then(|c| {
+            if c.last_retry.elapsed() >= Duration::from_millis(2500) {
+                c.last_retry = Instant::now();
+                let joined: HashSet<[u8; 32]> = c.peers.keys().copied().collect();
+                Some((c.call_id.clone(), c.chat_id.clone(), joined))
+            } else {
+                None
+            }
+        });
+        if let Some((call_id, chat_id, joined)) = retry_info {
+            let recipients = self.chat_recipients(&chat_id);
+            for peer in recipients {
+                if joined.contains(&peer) {
+                    continue;
+                }
+                let online = self.mesh.as_ref().is_some_and(|m| m.is_online(&peer));
+                if online {
+                    if let Some(mesh) = &self.mesh {
+                        mesh.send_packet(
+                            peer,
+                            MeshPacket::CallJoin {
+                                call_id: call_id.clone(),
+                                chat_id: chat_id.clone(),
+                            },
+                        );
+                    }
+                } else {
+                    self.last_knock.remove(&peer);
+                    self.knock_peer(peer, Some(call_id.clone()), Some(chat_id.clone()));
                 }
             }
         }
