@@ -508,10 +508,9 @@ function renderFriends(next) {
 /* ---------------- chat, voice & 1080p60 screen share ---------------- */
 
 let screenSocket = null;
-let screenDecoder = null;
 let activeScreenUrl = null;
-let activeScreenCodec = null;
-let screenNeedKeyframe = true;
+/** @type {Map<string, { decoder: VideoDecoder | null, codec: string | null, needKeyframe: boolean, expectedFrameId: number | null }>} */
+const streamDecoders = new Map();
 
 function extractAvcCodecFromAnnexB(data) {
   for (let i = 0; i + 7 < data.length; i++) {
@@ -533,39 +532,72 @@ function extractAvcCodecFromAnnexB(data) {
 
 function stopScreenPlayer() {
   activeScreenUrl = null;
-  activeScreenCodec = null;
   if (screenSocket) {
     try { screenSocket.close(); } catch {}
     screenSocket = null;
   }
-  if (screenDecoder) {
-    try { screenDecoder.close(); } catch {}
-    screenDecoder = null;
+  for (const st of streamDecoders.values()) {
+    if (st.decoder) {
+      try { st.decoder.close(); } catch {}
+    }
   }
-  screenNeedKeyframe = true;
+  streamDecoders.clear();
 }
 
-function configureScreenDecoder(codec, width, height) {
-  if (!screenDecoder || screenDecoder.state === "closed") return false;
+function getOrCreateStreamState(sid) {
+  let st = streamDecoders.get(sid);
+  if (!st) {
+    st = { decoder: null, codec: null, needKeyframe: true, expectedFrameId: null };
+    streamDecoders.set(sid, st);
+  }
+  if (!st.decoder || st.decoder.state === "closed") {
+    st.codec = null;
+    st.needKeyframe = true;
+    st.expectedFrameId = null;
+    st.decoder = new VideoDecoder({
+      output(frame) {
+        const canvas = document.querySelector(`#screen-grid canvas[data-stream-id="${sid}"]`);
+        if (canvas) {
+          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+            canvas.width = frame.displayWidth;
+            canvas.height = frame.displayHeight;
+          }
+          const ctx = canvas.getContext("2d");
+          if (ctx) ctx.drawImage(frame, 0, 0);
+        }
+        frame.close();
+      },
+      error() {
+        st.needKeyframe = true;
+        st.codec = null;
+        st.expectedFrameId = null;
+      },
+    });
+  }
+  return st;
+}
+
+function configureStreamDecoder(st, codec, width, height) {
+  if (!st.decoder || st.decoder.state === "closed") return false;
   for (const hw of ["prefer-hardware", "no-preference"]) {
     try {
-      screenDecoder.configure({
+      st.decoder.configure({
         codec,
         codedWidth: width || 1920,
         codedHeight: height || 1080,
         hardwareAcceleration: hw,
         optimizeForLatency: true,
       });
-      activeScreenCodec = codec;
+      st.codec = codec;
       return true;
     } catch {
-      // try next acceleration mode
+      // try next mode
     }
   }
   return false;
 }
 
-function ensureScreenPlayer(url, width, height) {
+function ensureScreenSocket(url) {
   if (!url) {
     stopScreenPlayer();
     return;
@@ -578,64 +610,51 @@ function ensureScreenPlayer(url, width, height) {
     return;
   }
 
-  const canvas = $("screen-canvas");
-  const ctx = canvas.getContext("2d");
-  canvas.width = width || 1920;
-  canvas.height = height || 1080;
-
-  const createDecoder = () => new VideoDecoder({
-    output(frame) {
-      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-        canvas.width = frame.displayWidth;
-        canvas.height = frame.displayHeight;
-      }
-      ctx.drawImage(frame, 0, 0);
-      frame.close();
-    },
-    error() {
-      screenNeedKeyframe = true;
-      activeScreenCodec = null;
-    },
-  });
-  screenDecoder = createDecoder();
-
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
   ws.onmessage = (ev) => {
     const buf = new Uint8Array(ev.data);
-    if (buf.length <= 13) return;
+    // Wire format: [flags:1][stream_id:8][frame_id:4][ts_ms:8][w:2][h:2][annex_b...]
+    if (buf.length <= 25) return;
     const key = (buf[0] & 1) !== 0;
-    const viewData = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-    const tsMs = Number(viewData.getBigUint64(1, false));
-    const frameW = viewData.getUint16(9, false) || width || 1920;
-    const frameH = viewData.getUint16(11, false) || height || 1080;
-    const nal = buf.subarray(13);
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const sid = dv.getBigUint64(1, false).toString(16).padStart(16, "0");
+    const frameId = dv.getUint32(9, false);
+    const tsMs = Number(dv.getBigUint64(13, false));
+    const frameW = dv.getUint16(21, false) || 1920;
+    const frameH = dv.getUint16(23, false) || 1080;
+    const nal = buf.subarray(25);
 
-    if (!screenDecoder || screenDecoder.state === "closed") {
-      screenDecoder = createDecoder();
-      activeScreenCodec = null;
-      screenNeedKeyframe = true;
-    }
+    const st = getOrCreateStreamState(sid);
 
     if (key) {
-      const codec = extractAvcCodecFromAnnexB(nal) || activeScreenCodec || "avc1.4D402A";
-      if (screenDecoder.state !== "configured" || activeScreenCodec !== codec) {
-        if (!configureScreenDecoder(codec, frameW, frameH)) return;
+      const codec = extractAvcCodecFromAnnexB(nal) || st.codec || "avc1.4D402A";
+      if (st.decoder.state !== "configured" || st.codec !== codec) {
+        if (!configureStreamDecoder(st, codec, frameW, frameH)) return;
       }
+      st.needKeyframe = false;
+      st.expectedFrameId = (frameId + 1) >>> 0;
+    } else {
+      if (st.decoder.state !== "configured" || st.needKeyframe) return;
+      // Strict continuity guard: never feed a P-frame if a preceding P-frame was dropped
+      // or arrived out of order (completely eliminates green/smeared H.264 artifacts!).
+      if (st.expectedFrameId !== null && frameId !== st.expectedFrameId) {
+        st.needKeyframe = true;
+        st.expectedFrameId = null;
+        return;
+      }
+      st.expectedFrameId = (frameId + 1) >>> 0;
     }
 
-    if (screenDecoder.state !== "configured") return;
-    if (screenNeedKeyframe && !key) return;
-    screenNeedKeyframe = false;
-
     try {
-      screenDecoder.decode(new EncodedVideoChunk({
+      st.decoder.decode(new EncodedVideoChunk({
         type: key ? "key" : "delta",
         timestamp: tsMs * 1000,
         data: nal,
       }));
     } catch {
-      screenNeedKeyframe = true;
+      st.needKeyframe = true;
+      st.expectedFrameId = null;
     }
   };
   screenSocket = ws;
@@ -667,46 +686,63 @@ function renderCall(next) {
     return;
   }
 
-  // Multi-stream switcher tabs (Discord-style)
+  // Simultaneous multi-stream grid: rebuild DOM ONLY when stream list changes (zero flicker!).
   const streams = c.streams || [];
-  const tabsEl = $("stream-tabs");
-  show("stream-tabs", streams.length > 0);
-  if (streams.length > 0) {
-    const tabEls = streams.map((s) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `stream-tab${c.watchingId === s.id ? " is-active" : ""}`;
-      btn.dataset.action = "watch_screen";
-      btn.dataset.id = s.id;
-      const dot = document.createElement("span");
-      dot.className = "live-dot";
-      const lbl = document.createElement("span");
-      lbl.textContent = s.isSelf ? `${s.name} (${tr("Вы")})` : `${s.name} · ${s.height}p${s.fps}`;
-      btn.append(dot, lbl);
-      return btn;
-    });
-    if (c.watchingId) {
-      const hideBtn = document.createElement("button");
-      hideBtn.type = "button";
-      hideBtn.className = "stream-tab";
-      hideBtn.dataset.action = "watch_screen";
-      hideBtn.dataset.id = "";
-      hideBtn.textContent = tr("Свернуть");
-      tabEls.push(hideBtn);
+  const screenGrid = $("screen-grid");
+  const hasStreams = streams.length > 0 && Boolean(c.screenUrl);
+  show("screen-grid", hasStreams);
+  if (hasStreams) {
+    ensureScreenSocket(c.screenUrl);
+    screenGrid.classList.toggle("multi", streams.length > 1);
+    const sKey = streams.map((s) => `${s.streamId}:${s.width}x${s.height}@${s.fps}`).join("|");
+    if (screenGrid.dataset.key !== sKey) {
+      screenGrid.dataset.key = sKey;
+      // Close decoders for streams that stopped.
+      const alive = new Set(streams.map((s) => s.streamId));
+      for (const [sid, st] of streamDecoders.entries()) {
+        if (!alive.has(sid)) {
+          try { st.decoder?.close(); } catch {}
+          streamDecoders.delete(sid);
+        }
+      }
+      screenGrid.replaceChildren(...streams.map((s) => {
+        const tile = document.createElement("div");
+        tile.className = "screen-tile";
+        tile.dataset.streamId = s.streamId;
+        const canvas = document.createElement("canvas");
+        canvas.dataset.streamId = s.streamId;
+        canvas.width = s.width || 1920;
+        canvas.height = s.height || 1080;
+        const bar = document.createElement("div");
+        bar.className = "screen-bar";
+        const lbl = document.createElement("span");
+        lbl.className = "screen-label";
+        lbl.textContent = `${s.isSelf ? `${s.name} (${tr("Вы")})` : s.name} · ${s.width}×${s.height} · ${s.fps} FPS`;
+        bar.append(lbl);
+        if (!s.isSelf) {
+          const vol = document.createElement("input");
+          vol.type = "range";
+          vol.min = "0";
+          vol.max = "200";
+          vol.value = "100";
+          vol.className = "tile-vol";
+          vol.title = tr("Громкость демки");
+          bar.append(vol);
+        }
+        const fsBtn = document.createElement("button");
+        fsBtn.type = "button";
+        fsBtn.className = "round small";
+        fsBtn.dataset.action = "tile_fullscreen";
+        fsBtn.title = tr("На весь экран");
+        fsBtn.innerHTML = '<svg aria-hidden="true"><use href="#i-fullscreen"/></svg>';
+        bar.append(fsBtn);
+        tile.append(canvas, bar);
+        return tile;
+      }));
     }
-    tabsEl.replaceChildren(...tabEls);
-  }
-
-  const watchingStream = streams.find((s) => s.id === c.watchingId);
-  const hasScreen = Boolean(c.watchingId && c.screenUrl);
-  show("screen-wrap", hasScreen);
-  if (hasScreen) {
-    const isSelfStream = Boolean(watchingStream?.isSelf);
-    const labelWho = isSelfStream ? tr("Вы (превью)") : (c.screenSharer || "");
-    text("screen-label", `${labelWho} · ${c.screenWidth}×${c.screenHeight} · ${c.screenFps} FPS`);
-    show("screen-vol", !isSelfStream);
-    ensureScreenPlayer(c.screenUrl, c.screenWidth, c.screenHeight);
   } else {
+    screenGrid.dataset.key = "";
+    screenGrid.replaceChildren();
     stopScreenPlayer();
   }
 
@@ -714,35 +750,50 @@ function renderCall(next) {
   $("call-deafen").classList.toggle("danger", c.deafened);
   $("call-screen").classList.toggle("is-on", c.sharing);
 
+  // Flicker-free participant grid: only rebuild DOM when participant roster changes;
+  // update speaking glow, RTT, mute & LIVE badges in-place!
   const grid = $("call-grid");
-  grid.replaceChildren(...c.participants.map((p) => {
-    const card = document.createElement("div");
-    card.className = `call-card${p.speaking ? " speaking" : ""}`;
-    card.dataset.peerId = p.id;
-    card.dataset.isSelf = p.isSelf ? "1" : "0";
-    card.dataset.sharing = p.sharing ? "1" : "0";
-    if (!p.isSelf) card.title = tr("ПКМ — громкость и мут");
-    if (p.sharing) {
+  const rosterKey = c.participants.map((p) => `${p.id}:${p.name}:${p.isSelf}`).join("|");
+  if (grid.dataset.key !== rosterKey) {
+    grid.dataset.key = rosterKey;
+    grid.replaceChildren(...c.participants.map((p) => {
+      const card = document.createElement("div");
+      card.className = "call-card";
+      card.dataset.peerId = p.id;
+      card.dataset.isSelf = p.isSelf ? "1" : "0";
+      if (!p.isSelf) card.title = tr("ПКМ — громкость и мут");
       const badge = document.createElement("span");
       badge.className = "live-badge";
       badge.textContent = "LIVE";
-      card.append(badge);
+      badge.hidden = !p.sharing;
+      const av = document.createElement("span");
+      av.className = "avatar";
+      avatar(av, p.name);
+      const name = document.createElement("b");
+      name.textContent = p.name;
+      const note = document.createElement("small");
+      card.append(badge, av, name, note);
+      return card;
+    }));
+  }
+  for (const p of c.participants) {
+    const card = grid.querySelector(`.call-card[data-peer-id="${p.id}"]`);
+    if (!card) continue;
+    card.classList.toggle("speaking", Boolean(p.speaking));
+    card.dataset.sharing = p.sharing ? "1" : "0";
+    const badge = card.querySelector(".live-badge");
+    if (badge) badge.hidden = !p.sharing;
+    const note = card.querySelector("small");
+    if (note) {
+      const parts = [];
+      if (p.localMuted) parts.push(tr("Замучен вами"));
+      else if (p.muted) parts.push(tr("Без микр."));
+      if (!p.isSelf && Math.abs((p.volume ?? 1) - 1) > 0.04) parts.push(`${Math.round(p.volume * 100)}%`);
+      if (typeof p.rttMs === "number") parts.push(`${Math.round(p.rttMs)} ${tr("мс")}`);
+      const nextText = parts.join(" · ");
+      if (note.textContent !== nextText) note.textContent = nextText;
     }
-    const av = document.createElement("span");
-    av.className = "avatar";
-    avatar(av, p.name);
-    const name = document.createElement("b");
-    name.textContent = p.name;
-    const note = document.createElement("small");
-    const parts = [];
-    if (p.localMuted) parts.push(tr("Замучен вами"));
-    else if (p.muted) parts.push(tr("Без микр."));
-    if (!p.isSelf && Math.abs((p.volume ?? 1) - 1) > 0.04) parts.push(`${Math.round(p.volume * 100)}%`);
-    if (typeof p.rttMs === "number") parts.push(`${Math.round(p.rttMs)} ${tr("мс")}`);
-    note.textContent = parts.join(" · ");
-    card.append(av, name, note);
-    return card;
-  }));
+  }
 }
 
 function renderChat(next) {
@@ -1262,8 +1313,13 @@ document.addEventListener("click", (e) => {
         send("call_stop_screen");
         $("screen-picker").close();
         break;
+      case "tile_fullscreen": {
+        const tile = b.closest(".screen-tile");
+        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+        else tile?.requestFullscreen?.().catch(() => {});
+        break;
+      }
       case "watch_screen":
-        screenNeedKeyframe = true;
         send("call_watch_screen", { id: id || null });
         break;
       case "focus_call_chat":
@@ -1283,8 +1339,9 @@ document.addEventListener("click", (e) => {
       }
       case "peer_menu_watch":
         if (peerMenuId) {
-          screenNeedKeyframe = true;
-          send("call_watch_screen", { id: peerMenuId });
+          const s = state?.call?.streams?.find((x) => x.id === peerMenuId);
+          const tile = s && document.querySelector(`.screen-tile[data-stream-id="${s.streamId}"]`);
+          tile?.requestFullscreen?.().catch(() => {});
         }
         closePeerMenu();
         break;
@@ -1296,9 +1353,9 @@ document.addEventListener("click", (e) => {
         break;
       }
       case "screen_fullscreen": {
-        const wrap = $("screen-wrap");
+        const tile = document.querySelector(".screen-tile");
         if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-        else wrap.requestFullscreen?.().catch(() => {});
+        else tile?.requestFullscreen?.().catch(() => {});
         break;
       }
       case "pick_file": $("chat-file").click(); break;
@@ -1336,18 +1393,62 @@ document.addEventListener("click", (e) => {
     return;
   }
   if (!e.target.closest("#peer-menu")) closePeerMenu();
-  const liveCard = e.target.closest(".call-card[data-sharing='1']");
-  if (liveCard && liveCard.dataset.peerId) {
-    screenNeedKeyframe = true;
-    send("call_watch_screen", { id: liveCard.dataset.peerId });
-    return;
-  }
   const chatRow = e.target.closest("[data-open-chat]");
   if (chatRow && !e.target.closest("button")) {
     send("open_chat", { chat_id: chatRow.dataset.openChat });
     if (!wide()) go("play");
   }
 });
+
+// Double-click any screen tile to toggle true fullscreen.
+$("screen-grid").addEventListener("dblclick", (e) => {
+  const tile = e.target.closest(".screen-tile");
+  if (!tile) return;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  else tile.requestFullscreen?.().catch(() => {});
+});
+$("screen-grid").addEventListener("input", (e) => {
+  if (e.target.classList.contains("tile-vol")) {
+    send("call_screen_volume", { volume: Number(e.target.value) / 100 });
+  }
+});
+
+// Draggable resizer between call/screen stage and chat messages.
+(() => {
+  const stage = $("call-stage");
+  const resizer = $("call-resizer");
+  const saved = Number(localStorage.getItem("duolink.stageHeight") || "0");
+  if (saved >= 180) {
+    stage.style.setProperty("--stage-h", `${saved}px`);
+    stage.classList.add("has-height");
+  }
+  let dragging = false;
+  let startY = 0;
+  let startH = 0;
+  resizer.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    startY = e.clientY;
+    startH = stage.getBoundingClientRect().height;
+    resizer.classList.add("is-dragging");
+    resizer.setPointerCapture(e.pointerId);
+  });
+  resizer.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const maxH = Math.round(window.innerHeight * 0.82);
+    const nextH = Math.max(180, Math.min(maxH, Math.round(startH + (e.clientY - startY))));
+    stage.style.setProperty("--stage-h", `${nextH}px`);
+    stage.classList.add("has-height");
+  });
+  const endDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    resizer.classList.remove("is-dragging");
+    const h = Math.round(stage.getBoundingClientRect().height);
+    try { localStorage.setItem("duolink.stageHeight", String(h)); } catch {}
+  };
+  resizer.addEventListener("pointerup", endDrag);
+  resizer.addEventListener("pointercancel", endDrag);
+})();
 
 document.addEventListener("contextmenu", (e) => {
   const card = e.target.closest(".call-card");
@@ -1455,9 +1556,6 @@ for (const id of ["voice-input", "voice-output", "voice-noise", "voice-agc", "vo
 for (const id of ["voice-gain", "voice-sens"]) {
   $(id).addEventListener("input", pushVoicePrefs);
 }
-$("screen-vol").addEventListener("input", (e) => {
-  send("call_screen_volume", { volume: Number(e.target.value) / 100 });
-});
 
 $("chat-composer").addEventListener("submit", (e) => {
   e.preventDefault();

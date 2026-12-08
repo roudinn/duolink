@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.6">
-  <script src="/i18n.js?v=1.16.6" defer></script>
-  <script src="/sounds.js?v=1.16.6" defer></script>
-  <script src="/app.js?v=1.16.6" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.7">
+  <script src="/i18n.js?v=1.16.7" defer></script>
+  <script src="/sounds.js?v=1.16.7" defer></script>
+  <script src="/app.js?v=1.16.7" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -130,15 +130,7 @@
         </header>
 
         <div id="call-stage" class="call-stage" hidden>
-          <div id="stream-tabs" class="stream-tabs" hidden></div>
-          <div id="screen-wrap" class="screen-wrap" hidden>
-            <canvas id="screen-canvas" width="1920" height="1080"></canvas>
-            <div class="screen-bar">
-              <span id="screen-label" class="screen-label"></span>
-              <input id="screen-vol" type="range" min="0" max="200" value="100" title="Громкость демки" aria-label="Громкость демки">
-              <button type="button" class="round small" data-action="screen_fullscreen" title="На весь экран" aria-label="На весь экран"><svg aria-hidden="true"><use href="#i-fullscreen"/></svg></button>
-            </div>
-          </div>
+          <div id="screen-grid" class="screen-grid" hidden></div>
           <div id="call-grid" class="call-grid"></div>
           <div class="call-controls">
             <button type="button" id="call-mute" class="round" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
@@ -146,6 +138,7 @@
             <button type="button" id="call-screen" class="round" data-action="open_screen_picker" title="Демка экрана или игры" aria-label="Демка экрана"><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
             <button type="button" class="round danger" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
           </div>
+          <div id="call-resizer" class="call-resizer" title="Потяните, чтобы изменить размер области звонка"><span></span></div>
         </div>
 
         <div id="chat-messages" class="chat-messages"></div>

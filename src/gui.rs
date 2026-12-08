@@ -42,15 +42,15 @@ use crate::{
     platform::{data_dir, open},
     presence::{Presence, Status as PresenceStatus},
     protocol::Invite,
-    screenshare::{ScreenBridge, ScreenSharer, ShareConfig, ShareSource},
+    screenshare::{ScreenBridge, ScreenSharer, ShareConfig, ShareSource, stream_id_for},
     session::{Event, Player, PlayerState, Session},
     setup,
     update::{self, Updater},
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.6";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.6";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.7";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.7";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -358,6 +358,7 @@ struct CallParticipantView {
 #[serde(rename_all = "camelCase")]
 struct ScreenStreamView {
     id: String,
+    stream_id: String,
     name: String,
     is_self: bool,
     width: u32,
@@ -421,6 +422,8 @@ struct IncomingCallView {
     from_name: String,
     title: String,
     at: u64,
+    #[serde(skip)]
+    expires_at: Instant,
 }
 
 #[derive(Serialize)]
@@ -1014,14 +1017,16 @@ impl App {
         let watching_info = watching_valid.and_then(|k| call.streams.get(&k).copied());
         let screen_sharer = watching_valid.map(|k| self.peer_name(&k));
         let watching_id = watching_valid.map(|k| friends::short_id(&k));
-        let screen_url = watching_valid
-            .and_then(|_| self.screen_bridge.as_ref().map(|b| b.url.clone()));
+        let screen_url = (!call.streams.is_empty())
+            .then(|| self.screen_bridge.as_ref().map(|b| b.url.clone()))
+            .flatten();
 
         let mut streams: Vec<ScreenStreamView> = call
             .streams
             .iter()
             .map(|(k, info)| ScreenStreamView {
                 id: friends::short_id(k),
+                stream_id: format!("{:016x}", stream_id_for(k)),
                 name: self.peer_name(k),
                 is_self: *k == self.identity.public,
                 width: info.width,
@@ -1177,12 +1182,17 @@ impl App {
         if let Some(bridge) = self.screen_bridge.clone() {
             bridge.clear();
             let expected_hash = call_hash;
-            let watch_slot = watching_screen.clone();
-            mesh.set_video_sink(Some(Arc::new(move |from, hash, _fid, keyframe, ts_ms, data| {
-                if hash == expected_hash
-                    && *watch_slot.lock().unwrap_or_else(|e| e.into_inner()) == Some(from)
-                {
-                    bridge.push_frame(keyframe, ts_ms, 1920, 1080, &data);
+            mesh.set_video_sink(Some(Arc::new(move |from, hash, fid, keyframe, ts_ms, data| {
+                if hash == expected_hash {
+                    bridge.push_frame(
+                        stream_id_for(&from),
+                        fid,
+                        keyframe,
+                        ts_ms,
+                        1920,
+                        1080,
+                        &data,
+                    );
                 }
             })));
         }
@@ -1237,21 +1247,11 @@ impl App {
         };
         call.sharer.take();
         let viewers: Vec<[u8; 32]> = call.peers.keys().copied().collect();
-        // If user isn't currently watching someone else's stream, show own preview automatically.
-        let currently_watching = *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner());
-        let show_preview = currently_watching.is_none()
-            || currently_watching == Some(self.identity.public);
-        if show_preview {
-            bridge.clear();
-        }
-        match ScreenSharer::start(mesh.clone(), bridge, call.call_hash, cfg, viewers, show_preview) {
+        let self_sid = stream_id_for(&self.identity.public);
+        match ScreenSharer::start(mesh.clone(), bridge, call.call_hash, self_sid, cfg, viewers) {
             Ok(sharer) => {
                 let (w, h, fps) = (sharer.width, sharer.height, sharer.fps);
                 call.streams.insert(self.identity.public, StreamInfo { width: w, height: h, fps });
-                if show_preview {
-                    *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(self.identity.public);
-                }
                 call.sharer = Some(sharer);
                 for peer in call.peers.keys() {
                     mesh.send_packet(
@@ -1563,11 +1563,15 @@ impl App {
                 let _ = self.chat.remove_group_member(&group_id, &URL_SAFE_NO_PAD.encode(from));
             }
             Message::PeerKnock { addrs, cert_fp, call_id, chat_id } if is_friend => {
+                // Ignore stale knocks replayed from inbox history (> 45s old) so phantom calls never ring.
+                let age = friends::now().saturating_sub(time);
+                if age > 45 {
+                    return Ok(());
+                }
                 if let Some(mesh) = &self.mesh {
                     mesh.connect(from, addrs, cert_fp);
                 }
                 if call_id.is_some() {
-                    // Always reply immediately for active call hole-punching.
                     self.last_knock.remove(&from);
                 }
                 self.knock_peer(from, None, None);
@@ -1583,6 +1587,11 @@ impl App {
                         .incoming_call
                         .as_ref()
                         .is_some_and(|ic| ic.chat_id == cid);
+                    if let Some(ic) = self.incoming_call.as_mut()
+                        && ic.chat_id == cid
+                    {
+                        ic.expires_at = Instant::now() + Duration::from_secs(35);
+                    }
                     if self.active_call.as_ref().is_none_or(|c| c.chat_id != cid) && !already_ringing {
                         let who = self.peer_name(&from);
                         let title = self.chat_title(&cid);
@@ -1603,6 +1612,7 @@ impl App {
                             from_name: who.clone(),
                             title,
                             at: now,
+                            expires_at: Instant::now() + Duration::from_secs(35),
                         });
                         self.attention = true;
                         toast(view, &format!("{who} зовёт в звонок"))?;
@@ -2695,6 +2705,7 @@ impl App {
                                         from_name: who,
                                         title,
                                         at: friends::now(),
+                                        expires_at: Instant::now() + Duration::from_secs(35),
                                     });
                                     self.attention = true;
                                     structural = true;
@@ -2746,10 +2757,7 @@ impl App {
                                     if let Some(p) = call.peers.get_mut(&from) {
                                         p.sharing = true;
                                     }
-                                    let cur = *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner());
-                                    if cur.is_none() || cur == Some(self.identity.public) {
-                                        self.set_watching_screen(Some(from));
-                                    }
+                                    mesh.send_packet(from, MeshPacket::ScreenKeyframeReq { call_id });
                                     structural = true;
                                 }
                             }
@@ -2758,13 +2766,11 @@ impl App {
                                     && call.call_id == call_id
                                 {
                                     call.streams.remove(&from);
+                                    if let Some(bridge) = &self.screen_bridge {
+                                        bridge.remove_stream(stream_id_for(&from));
+                                    }
                                     if let Some(p) = call.peers.get_mut(&from) {
                                         p.sharing = false;
-                                    }
-                                    let need_switch = *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner()) == Some(from);
-                                    if need_switch {
-                                        let next_target = call.streams.keys().next().copied();
-                                        self.set_watching_screen(next_target);
                                     }
                                     structural = true;
                                 }
@@ -2817,6 +2823,15 @@ impl App {
                     self.knock_peer(peer, Some(call_id.clone()), Some(chat_id.clone()));
                 }
             }
+        }
+
+        if self
+            .incoming_call
+            .as_ref()
+            .is_some_and(|ic| Instant::now() >= ic.expires_at)
+        {
+            self.incoming_call = None;
+            structural = true;
         }
 
         if self.active_call.is_some() {

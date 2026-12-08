@@ -28,7 +28,7 @@ use crate::protocol::Pin;
 
 const MAX_CONTROL_FRAME: usize = 24 * 1024 * 1024;
 const MAX_VIDEO_FRAME: usize = 4 * 1024 * 1024;
-const MAX_VIDEO_IN_FLIGHT: usize = 2;
+const MAX_VIDEO_IN_FLIGHT: usize = 12;
 
 const TAG_VOICE: u8 = 0x01;
 const TAG_SCREEN_AUDIO: u8 = 0x02;
@@ -466,8 +466,8 @@ impl PeerMesh {
         }
     }
 
-    /// Sends an encoded H.264 Annex-B video frame to viewers over QUIC uni-streams,
-    /// dropping non-keyframes if a viewer has >= 2 frames already in flight.
+    /// Sends an encoded H.264 Annex-B video frame to viewers over QUIC uni-streams.
+    /// Returns `true` if any viewer dropped this frame due to congestion (caller should emit IDR).
     pub fn send_video_frame(
         &self,
         peers: &[[u8; 32]],
@@ -476,11 +476,11 @@ impl PeerMesh {
         keyframe: bool,
         ts_ms: u64,
         data: Bytes,
-    ) {
+    ) -> bool {
         if peers.is_empty() || data.is_empty() || data.len() > MAX_VIDEO_FRAME {
-            return;
+            return false;
         }
-        let Some(rt) = &self.runtime else { return };
+        let Some(rt) = &self.runtime else { return false };
         let targets: Vec<(Connection, Arc<AtomicUsize>)> = {
             let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
             peers
@@ -492,9 +492,11 @@ impl PeerMesh {
                 })
                 .collect()
         };
+        let mut dropped = false;
         for (conn, in_flight) in targets {
             let current = in_flight.load(Ordering::Relaxed);
             if current >= MAX_VIDEO_IN_FLIGHT && !keyframe {
+                dropped = true;
                 continue;
             }
             in_flight.fetch_add(1, Ordering::Relaxed);
@@ -515,6 +517,7 @@ impl PeerMesh {
                 in_flight.fetch_sub(1, Ordering::Relaxed);
             });
         }
+        dropped
     }
 }
 

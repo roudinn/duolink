@@ -274,12 +274,17 @@ fn enumerate_windows() -> Vec<ShareSource> {
 
 /* ------------------------------------------- Local WebSocket for WebCodecs */
 
-/// Streams received H.264 Annex-B frames to WebView2's WebCodecs `VideoDecoder`
-/// over a local loopback WebSocket (no base64 IPC overhead).
+/// Stable 64-bit stream ID derived from a peer's 32-byte public key.
+pub fn stream_id_for(key: &[u8; 32]) -> u64 {
+    u64::from_be_bytes(key[..8].try_into().unwrap())
+}
+
+/// Streams received H.264 Annex-B frames for ALL active screen shares simultaneously
+/// to WebView2's WebCodecs `VideoDecoder`s over a local loopback WebSocket.
 pub struct ScreenBridge {
     pub url: String,
     tx: broadcast::Sender<Bytes>,
-    last_keyframe: Arc<Mutex<Option<Bytes>>>,
+    last_keyframes: Arc<Mutex<HashMap<u64, Bytes>>>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -292,10 +297,10 @@ impl ScreenBridge {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
-        let (tx, _) = broadcast::channel::<Bytes>(32);
-        let last_keyframe: Arc<Mutex<Option<Bytes>>> = Arc::new(Mutex::new(None));
+        let (tx, _) = broadcast::channel::<Bytes>(64);
+        let last_keyframes: Arc<Mutex<HashMap<u64, Bytes>>> = Arc::new(Mutex::new(HashMap::new()));
         let tx_bg = tx.clone();
-        let kf_bg = last_keyframe.clone();
+        let kf_bg = last_keyframes.clone();
         let expected_token = token.clone();
 
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -338,16 +343,16 @@ impl ScreenBridge {
                             if !authorized {
                                 return;
                             }
-                            // Immediately replay the latest SPS+PPS+IDR keyframe so the decoder
-                            // shows a real picture on frame 0 instead of waiting on a black canvas.
-                            let cached = kf_slot
+                            let cached: Vec<Bytes> = kf_slot
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .clone();
-                            if let Some(frame) = cached
-                                && ws.send(WsMessage::Binary(frame)).await.is_err()
-                            {
-                                return;
+                                .values()
+                                .cloned()
+                                .collect();
+                            for frame in cached {
+                                if ws.send(WsMessage::Binary(frame)).await.is_err() {
+                                    return;
+                                }
                             }
                             loop {
                                 match rx.recv().await {
@@ -369,29 +374,55 @@ impl ScreenBridge {
         Ok(Self {
             url: format!("ws://127.0.0.1:{port}/?token={token}"),
             tx,
-            last_keyframe,
+            last_keyframes,
             runtime: None,
         })
     }
 
     pub fn clear(&self) {
-        *self.last_keyframe.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.last_keyframes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
-    /// Pushes an encoded H.264 frame to the UI `<canvas>` decoder.
-    pub fn push_frame(&self, keyframe: bool, ts_ms: u64, width: u16, height: u16, data: &[u8]) {
+    pub fn remove_stream(&self, stream_id: u64) {
+        self.last_keyframes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&stream_id);
+    }
+
+    /// Pushes an encoded H.264 frame for `stream_id` to the UI `<canvas>` decoder grid.
+    /// Wire format: `[flags:1][stream_id:8][frame_id:4][ts_ms:8][w:2][h:2][h264...]` (25 B header).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_frame(
+        &self,
+        stream_id: u64,
+        frame_id: u32,
+        keyframe: bool,
+        ts_ms: u64,
+        width: u16,
+        height: u16,
+        data: &[u8],
+    ) {
         if data.is_empty() {
             return;
         }
-        let mut pkt = Vec::with_capacity(13 + data.len());
+        let mut pkt = Vec::with_capacity(25 + data.len());
         pkt.push(if keyframe { 1 } else { 0 });
+        pkt.extend_from_slice(&stream_id.to_be_bytes());
+        pkt.extend_from_slice(&frame_id.to_be_bytes());
         pkt.extend_from_slice(&ts_ms.to_be_bytes());
         pkt.extend_from_slice(&width.to_be_bytes());
         pkt.extend_from_slice(&height.to_be_bytes());
         pkt.extend_from_slice(data);
         let bytes = Bytes::from(pkt);
         if keyframe {
-            *self.last_keyframe.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.clone());
+            self.last_keyframes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(stream_id, bytes.clone());
         }
         if self.tx.receiver_count() > 0 {
             let _ = self.tx.send(bytes);
@@ -445,9 +476,9 @@ impl ScreenSharer {
         mesh: Arc<PeerMesh>,
         bridge: Arc<ScreenBridge>,
         call_hash: u32,
+        self_stream_id: u64,
         cfg: ShareConfig,
         initial_viewers: Vec<[u8; 32]>,
-        initial_preview: bool,
     ) -> Result<Self> {
         let max_h = cfg.max_height.clamp(480, TARGET_MAX_H);
         let max_w = ((max_h as u64 * 16) / 9).min(TARGET_MAX_W as u64) as u32;
@@ -458,7 +489,7 @@ impl ScreenSharer {
 
         let running = Arc::new(AtomicBool::new(true));
         let force_keyframe = Arc::new(AtomicBool::new(true));
-        let preview_enabled = Arc::new(AtomicBool::new(initial_preview));
+        let preview_enabled = Arc::new(AtomicBool::new(true));
         let viewers = Arc::new(Mutex::new(initial_viewers));
 
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
@@ -476,6 +507,7 @@ impl ScreenSharer {
                     mesh_v,
                     bridge,
                     call_hash,
+                    self_stream_id,
                     src_id,
                     width,
                     height,
@@ -529,6 +561,7 @@ impl ScreenSharer {
         })
     }
 
+    #[allow(dead_code)]
     pub fn set_preview(&self, on: bool) {
         self.preview_enabled.store(on, Ordering::Relaxed);
         if on {
@@ -910,15 +943,15 @@ impl H264Encoder {
         // emits the first IDR immediately instead of buffering 16+ frames.
         unsafe { Self::configure_codec_api(&mft, fps) };
 
-        // Bitrate scaled to resolution & fps (7 Mbps for 1080p60, 4.5 Mbps for 1080p30, 3.5 Mbps for 720p60).
+        // Balanced bitrate for clean P2P internet links without dropping P-frames.
         let bitrate = if out_h >= 1000 && fps >= 50 {
-            7_000_000
+            5_000_000
         } else if out_h >= 1000 {
-            4_500_000
+            3_500_000
         } else if fps >= 50 {
-            3_800_000
+            3_000_000
         } else {
-            2_500_000
+            2_000_000
         };
         let pack_u64 = |hi: u32, lo: u32| ((hi as u64) << 32) | (lo as u64);
 
@@ -1095,6 +1128,7 @@ fn run_share_loop(
     mesh: Arc<PeerMesh>,
     bridge: Arc<ScreenBridge>,
     call_hash: u32,
+    self_stream_id: u64,
     source_id: String,
     out_w: u32,
     out_h: u32,
@@ -1366,9 +1400,11 @@ fn run_share_loop(
                         if keyframe {
                             last_kf_at = Instant::now();
                         }
-                        // Local preview for the sharer (only when watching own stream).
+                        // Local preview for the sharer in the multi-stream grid.
                         if preview_enabled.load(Ordering::Relaxed) {
                             bridge.push_frame(
+                                self_stream_id,
+                                frame_id,
                                 keyframe,
                                 ts_ms,
                                 encoder.out_w as u16,
@@ -1376,16 +1412,18 @@ fn run_share_loop(
                                 &data,
                             );
                         }
-                        // Remote viewers over QUIC.
-                        if !targets.is_empty() {
-                            mesh.send_video_frame(
+                        // Remote viewers over QUIC; if congestion drops a frame, force an immediate IDR.
+                        if !targets.is_empty()
+                            && mesh.send_video_frame(
                                 &targets,
                                 call_hash,
                                 frame_id,
                                 keyframe,
                                 ts_ms,
                                 Bytes::from(data),
-                            );
+                            )
+                        {
+                            force_keyframe.store(true, Ordering::Relaxed);
                         }
                         frame_id = frame_id.wrapping_add(1);
                     }
@@ -1398,7 +1436,7 @@ fn run_share_loop(
             }
         }
 
-        bridge.clear();
+        bridge.remove_stream(self_stream_id);
         drop(dxgi);
         drop(gdi);
         drop(encoder);

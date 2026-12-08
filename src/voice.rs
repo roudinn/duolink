@@ -27,8 +27,8 @@ use crate::mesh::PeerMesh;
 const RATE: u32 = 48_000;
 const FRAME_10MS: usize = RNNOISE_FRAME; // 480 samples @ 48 kHz
 const FRAME_20MS: usize = FRAME_10MS * 2; // 960 samples @ 48 kHz
-/// Crisp Discord-grade 96 kbps Fullband Opus voice.
-const VOICE_BITRATE: u32 = 96_000;
+/// Studio-grade 128 kbps Fullband Opus voice (max clarity & transparency).
+const VOICE_BITRATE: u32 = 128_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -245,9 +245,9 @@ impl MicProcessor {
                 *dst = (src * 32767.0).clamp(-32768.0, 32767.0);
             }
             vad_prob = self.rnnoise.process_frame(&mut scaled_out, &scaled_in);
-            // In Standard mode blend 85% denoised + 15% dry for ultra-natural timber;
-            // in Strong mode use 100% denoised for maximum keyboard/fan removal.
-            let wet = if prefs.noise_mode == NoiseMode::Strong { 1.0 } else { 0.85 };
+            // Blend a small amount of dry signal so RNNoise removes fans/keyboards cleanly
+            // without giving speech an artificial/underwater timbre.
+            let wet = if prefs.noise_mode == NoiseMode::Strong { 0.92 } else { 0.75 };
             let dry = 1.0 - wet;
             for (dst, &src) in frame.iter_mut().zip(scaled_out.iter()) {
                 *dst = (src / 32767.0) * wet + (*dst) * dry;
@@ -843,6 +843,7 @@ fn run_mic_test(
             let mut encoder = Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Voip)
                 .map_err(|e| anyhow::anyhow!("opus enc: {e:?}"))?;
             let _ = encoder.set_bitrate(Bitrate::Value(VOICE_BITRATE));
+            let _ = encoder.set_complexity(10);
             let _ = encoder.set_signal(Signal::Voice);
             let _ = encoder.set_inband_fec(InbandFec::Mode1);
             let _ = encoder.set_dtx(false);
@@ -1062,6 +1063,7 @@ fn run_capture(
             let mut encoder = Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Voip)
                 .map_err(|e| anyhow::anyhow!("Opus voice encoder: {e:?}"))?;
             let _ = encoder.set_bitrate(Bitrate::Value(VOICE_BITRATE));
+            let _ = encoder.set_complexity(10);
             let _ = encoder.set_signal(Signal::Voice);
             let _ = encoder.set_inband_fec(InbandFec::Mode1);
             let _ = encoder.set_packet_loss(10);
