@@ -431,6 +431,7 @@ impl Default for ShareConfig {
 pub struct ScreenSharer {
     running: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
+    preview_enabled: Arc<AtomicBool>,
     viewers: Arc<Mutex<Vec<[u8; 32]>>>,
     worker: Option<thread::JoinHandle<()>>,
     audio_worker: Option<thread::JoinHandle<()>>,
@@ -446,6 +447,7 @@ impl ScreenSharer {
         call_hash: u32,
         cfg: ShareConfig,
         initial_viewers: Vec<[u8; 32]>,
+        initial_preview: bool,
     ) -> Result<Self> {
         let max_h = cfg.max_height.clamp(480, TARGET_MAX_H);
         let max_w = ((max_h as u64 * 16) / 9).min(TARGET_MAX_W as u64) as u32;
@@ -456,11 +458,13 @@ impl ScreenSharer {
 
         let running = Arc::new(AtomicBool::new(true));
         let force_keyframe = Arc::new(AtomicBool::new(true));
+        let preview_enabled = Arc::new(AtomicBool::new(initial_preview));
         let viewers = Arc::new(Mutex::new(initial_viewers));
 
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
         let r = running.clone();
         let kf = force_keyframe.clone();
+        let pv = preview_enabled.clone();
         let v = viewers.clone();
         let src_id = cfg.source_id.clone();
         let mesh_v = mesh.clone();
@@ -478,6 +482,7 @@ impl ScreenSharer {
                     fps,
                     r,
                     kf,
+                    pv,
                     v,
                     init_tx,
                 );
@@ -514,6 +519,7 @@ impl ScreenSharer {
         Ok(Self {
             running,
             force_keyframe,
+            preview_enabled,
             viewers,
             worker: Some(worker),
             audio_worker,
@@ -521,6 +527,13 @@ impl ScreenSharer {
             height,
             fps,
         })
+    }
+
+    pub fn set_preview(&self, on: bool) {
+        self.preview_enabled.store(on, Ordering::Relaxed);
+        if on {
+            self.force_keyframe.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn set_viewers(&self, list: Vec<[u8; 32]>) {
@@ -1088,6 +1101,7 @@ fn run_share_loop(
     fps: u32,
     running: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
+    preview_enabled: Arc<AtomicBool>,
     viewers: Arc<Mutex<Vec<[u8; 32]>>>,
     init_tx: mpsc::Sender<Result<()>>,
 ) {
@@ -1352,14 +1366,16 @@ fn run_share_loop(
                         if keyframe {
                             last_kf_at = Instant::now();
                         }
-                        // Local preview for the sharer.
-                        bridge.push_frame(
-                            keyframe,
-                            ts_ms,
-                            encoder.out_w as u16,
-                            encoder.out_h as u16,
-                            &data,
-                        );
+                        // Local preview for the sharer (only when watching own stream).
+                        if preview_enabled.load(Ordering::Relaxed) {
+                            bridge.push_frame(
+                                keyframe,
+                                ts_ms,
+                                encoder.out_w as u16,
+                                encoder.out_h as u16,
+                                &data,
+                            );
+                        }
                         // Remote viewers over QUIC.
                         if !targets.is_empty() {
                             mesh.send_video_frame(

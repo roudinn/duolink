@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.5">
-  <script src="/i18n.js?v=1.16.5" defer></script>
-  <script src="/sounds.js?v=1.16.5" defer></script>
-  <script src="/app.js?v=1.16.5" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.6">
+  <script src="/i18n.js?v=1.16.6" defer></script>
+  <script src="/sounds.js?v=1.16.6" defer></script>
+  <script src="/app.js?v=1.16.6" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -72,10 +72,10 @@
         </div>
 
         <div id="call-dock" class="call-dock" hidden>
-          <div class="call-dock-info">
+          <button type="button" class="call-dock-info" data-action="focus_call_chat" title="Перейти в звонок">
             <span class="dot live"></span>
             <span id="call-dock-title" class="call-dock-title"></span>
-          </div>
+          </button>
           <div class="call-dock-actions">
             <button type="button" id="dock-mute" class="round small" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
             <button type="button" id="dock-deafen" class="round small" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
@@ -130,6 +130,7 @@
         </header>
 
         <div id="call-stage" class="call-stage" hidden>
+          <div id="stream-tabs" class="stream-tabs" hidden></div>
           <div id="screen-wrap" class="screen-wrap" hidden>
             <canvas id="screen-canvas" width="1920" height="1080"></canvas>
             <div class="screen-bar">
@@ -143,7 +144,6 @@
             <button type="button" id="call-mute" class="round" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
             <button type="button" id="call-deafen" class="round" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
             <button type="button" id="call-screen" class="round" data-action="open_screen_picker" title="Демка экрана или игры" aria-label="Демка экрана"><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
-            <button type="button" id="call-noise" class="round" data-action="toggle_noise_quick" title="Шумодав (как Krisp)" aria-label="Шумодав"><svg aria-hidden="true"><use href="#i-spark"/></svg></button>
             <button type="button" class="round danger" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
           </div>
         </div>
@@ -337,12 +337,31 @@
             <span class="select-wrap wide-select"><select id="voice-output" class="inline"></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
           </div>
           <div class="row">
-            <label for="voice-noise" class="label">Шумодав</label>
-            <span class="select-wrap wide-select"><select id="voice-noise" class="inline"><option value="strong">Усиленный (Krisp)</option><option value="standard">Стандарт (RNNoise)</option><option value="off">Выкл</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
+            <span class="row-text"><span class="label">Громкость микрофона</span><small id="voice-gain-val">100%</small></span>
+            <input id="voice-gain" class="slider" type="range" min="0" max="200" value="100" aria-label="Громкость микрофона">
           </div>
-          <label class="row"><span class="row-text"><span class="label">Эхоподавление (AEC)</span><small>Вырезает звук колонок из микрофона</small></span><input id="voice-aec" type="checkbox" role="switch"></label>
+          <div class="row">
+            <span class="row-text"><span class="label">Проверка микрофона</span><small>Услышьте, как звучите в звонке</small></span>
+            <button type="button" id="mic-test-btn" class="btn small" data-action="toggle_mic_test">Проверить</button>
+          </div>
+          <div class="row">
+            <span class="label">Уровень</span>
+            <div class="meter-wrap">
+              <div class="meter"><div id="voice-meter-fill" class="meter-fill"></div><div id="voice-thresh-mark" class="meter-thresh" hidden></div></div>
+            </div>
+          </div>
+          <label class="row"><span class="row-text"><span class="label">Авточувствительность</span><small>Сама подстраивает порог тишины</small></span><input id="voice-auto-sens" type="checkbox" role="switch" checked></label>
+          <div id="voice-sens-row" class="row" hidden>
+            <span class="row-text"><span class="label">Чувствительность ввода</span><small id="voice-sens-val">-45 дБ</small></span>
+            <input id="voice-sens" class="slider" type="range" min="-60" max="-10" value="-45" aria-label="Порог чувствительности">
+          </div>
+          <div class="row">
+            <label for="voice-noise" class="label">Шумодав</label>
+            <span class="select-wrap wide-select"><select id="voice-noise" class="inline"><option value="strong">Усиленный (RNNoise)</option><option value="standard">Мягкий (естественный)</option><option value="off">Выкл</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
+          </div>
+          <label class="row"><span class="row-text"><span class="label">Авторегулировка громкости</span><small>Выравнивает тихую и громкую речь (AGC)</small></span><input id="voice-agc" type="checkbox" role="switch" checked></label>
+          <label class="row"><span class="row-text"><span class="label">Эхоподавление (AEC)</span><small>Убирает звук колонок из микрофона</small></span><input id="voice-aec" type="checkbox" role="switch"></label>
           <label class="row"><span class="row-text"><span class="label">Push-to-Talk</span><small>Говорить при зажатой клавише V</small></span><input id="voice-ptt" type="checkbox" role="switch"></label>
-          <div class="row"><span class="label">Уровень микрофона</span><div class="meter"><div id="voice-meter-fill" class="meter-fill"></div></div></div>
         </div>
 
         <p class="section">Система</p>
@@ -361,6 +380,22 @@
       <span>Поддержать DuoLink</span><svg aria-hidden="true"><use href="#i-external"/></svg>
     </button>
   </dialog>
+
+  <div id="peer-menu" class="peer-menu" hidden>
+    <div class="peer-menu-head">
+      <b id="peer-menu-name"></b>
+      <small id="peer-menu-sub"></small>
+    </div>
+    <div class="peer-menu-vol">
+      <div class="peer-menu-vol-row">
+        <span>Громкость</span>
+        <span id="peer-menu-vol-val">100%</span>
+      </div>
+      <input id="peer-menu-vol" class="slider wide" type="range" min="0" max="200" value="100" aria-label="Громкость пользователя">
+    </div>
+    <button type="button" id="peer-menu-mute" class="peer-menu-btn" data-action="peer_menu_mute">Замутить для себя</button>
+    <button type="button" id="peer-menu-watch" class="peer-menu-btn" data-action="peer_menu_watch" hidden>Смотреть демку</button>
+  </div>
 
   <div id="toast" role="status" hidden></div>
 </body>

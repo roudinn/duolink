@@ -6,7 +6,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -46,11 +46,11 @@ use crate::{
     session::{Event, Player, PlayerState, Session},
     setup,
     update::{self, Updater},
-    voice::{AudioDevice, VoiceEngine, VoicePrefs},
+    voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.5";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.5";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.6";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.6";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -292,9 +292,14 @@ enum Action {
     ListShareSources,
     CallStartScreen { source_id: String, max_height: u32, fps: u32, audio: bool },
     CallStopScreen,
+    CallWatchScreen { id: Option<String> },
+    CallPeerVolume { id: String, volume: f32 },
+    CallPeerMute { id: String, muted: bool },
     CallToggleScreen,
     CallScreenVolume { volume: f32 },
     SetVoicePrefs { prefs: VoicePrefs },
+    ToggleMicTest,
+    StopMicTest,
     RefreshDevices,
     OpenAttachment { file: String },
     /// Tray click, tray menu or a second launch: bring the window back.
@@ -344,7 +349,20 @@ struct CallParticipantView {
     deafened: bool,
     speaking: bool,
     sharing: bool,
+    volume: f32,
+    local_muted: bool,
     rtt_ms: Option<f64>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScreenStreamView {
+    id: String,
+    name: String,
+    is_self: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
 }
 
 #[derive(Clone, Serialize)]
@@ -358,12 +376,21 @@ struct CallView {
     sharing: bool,
     screen_url: Option<String>,
     screen_sharer: Option<String>,
+    watching_id: Option<String>,
+    streams: Vec<ScreenStreamView>,
     screen_width: u32,
     screen_height: u32,
     screen_fps: u32,
     mic_level: f32,
     self_speaking: bool,
     participants: Vec<CallParticipantView>,
+}
+
+#[derive(Clone, Copy)]
+struct StreamInfo {
+    width: u32,
+    height: u32,
+    fps: u32,
 }
 
 struct PeerCallState {
@@ -380,10 +407,8 @@ struct ActiveCall {
     muted: bool,
     deafened: bool,
     peers: HashMap<[u8; 32], PeerCallState>,
-    screen_sharer: Option<[u8; 32]>,
-    screen_width: u32,
-    screen_height: u32,
-    screen_fps: u32,
+    streams: HashMap<[u8; 32], StreamInfo>,
+    watching_screen: Arc<Mutex<Option<[u8; 32]>>>,
     voice: VoiceEngine,
     sharer: Option<ScreenSharer>,
     last_retry: Instant,
@@ -637,12 +662,16 @@ struct App {
     incoming_call: Option<IncomingCallView>,
     share_sources: Vec<ShareSource>,
     voice_prefs: VoicePrefs,
+    mic_testing: bool,
+    mic_test_level: f32,
     audio_inputs: Vec<AudioDevice>,
     audio_outputs: Vec<AudioDevice>,
     invitations: Vec<Invitation>,
     host_for: Vec<HostFor>,
     looking_up: bool,
     saving_nick: bool,
+    #[serde(skip)]
+    mic_test: Option<MicTest>,
     #[serde(skip)]
     chat: ChatStore,
     #[serde(skip)]
@@ -764,12 +793,15 @@ impl App {
             incoming_call: None,
             share_sources: Vec::new(),
             voice_prefs,
+            mic_testing: false,
+            mic_test_level: 0.0,
             audio_inputs,
             audio_outputs,
             invitations: Vec::new(),
             host_for: Vec::new(),
             looking_up: false,
             saving_nick: false,
+            mic_test: None,
             chat,
             mesh,
             screen_bridge,
@@ -953,6 +985,8 @@ impl App {
             deafened: call.deafened,
             speaking: self_speaking,
             sharing: call.sharer.is_some(),
+            volume: 1.0,
+            local_muted: false,
             rtt_ms: None,
         });
         for (key, st) in &call.peers {
@@ -970,22 +1004,33 @@ impl App {
                 deafened: st.deafened,
                 speaking: speaking.contains(key),
                 sharing: st.sharing,
+                volume: call.voice.peer_volume(key),
+                local_muted: call.voice.peer_muted(key),
                 rtt_ms,
             });
         }
-        let screen_sharer = call.screen_sharer.map(|k| {
-            if k == self.identity.public {
-                self.identity.name.clone()
-            } else {
-                self.book
-                    .find(&k)
-                    .map(|f| f.name.clone())
-                    .unwrap_or_else(|| friends::short_id(&k))
-            }
-        });
-        let screen_url = call
-            .screen_sharer
+        let watching = *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner());
+        let watching_valid = watching.filter(|k| call.streams.contains_key(k));
+        let watching_info = watching_valid.and_then(|k| call.streams.get(&k).copied());
+        let screen_sharer = watching_valid.map(|k| self.peer_name(&k));
+        let watching_id = watching_valid.map(|k| friends::short_id(&k));
+        let screen_url = watching_valid
             .and_then(|_| self.screen_bridge.as_ref().map(|b| b.url.clone()));
+
+        let mut streams: Vec<ScreenStreamView> = call
+            .streams
+            .iter()
+            .map(|(k, info)| ScreenStreamView {
+                id: friends::short_id(k),
+                name: self.peer_name(k),
+                is_self: *k == self.identity.public,
+                width: info.width,
+                height: info.height,
+                fps: info.fps,
+            })
+            .collect();
+        streams.sort_by(|a, b| a.is_self.cmp(&b.is_self).then_with(|| a.name.cmp(&b.name)));
+
         self.call = Some(CallView {
             call_id: call.call_id.clone(),
             chat_id: call.chat_id.clone(),
@@ -995,9 +1040,11 @@ impl App {
             sharing: call.sharer.is_some(),
             screen_url,
             screen_sharer,
-            screen_width: call.screen_width,
-            screen_height: call.screen_height,
-            screen_fps: call.screen_fps,
+            watching_id,
+            streams,
+            screen_width: watching_info.map_or(1920, |i| i.width),
+            screen_height: watching_info.map_or(1080, |i| i.height),
+            screen_fps: watching_info.map_or(60, |i| i.fps),
             mic_level,
             self_speaking,
             participants,
@@ -1090,6 +1137,9 @@ impl App {
     }
 
     fn start_call(&mut self, chat_id: String, view: &WebView) -> Result<()> {
+        self.mic_test = None;
+        self.mic_testing = false;
+        self.mic_test_level = 0.0;
         self.stop_active_call();
         if self
             .incoming_call
@@ -1123,11 +1173,15 @@ impl App {
         }
         voice.set_peers(online_peers);
 
+        let watching_screen = Arc::new(Mutex::new(None));
         if let Some(bridge) = self.screen_bridge.clone() {
             bridge.clear();
             let expected_hash = call_hash;
-            mesh.set_video_sink(Some(Arc::new(move |_from, hash, _fid, keyframe, ts_ms, data| {
-                if hash == expected_hash {
+            let watch_slot = watching_screen.clone();
+            mesh.set_video_sink(Some(Arc::new(move |from, hash, _fid, keyframe, ts_ms, data| {
+                if hash == expected_hash
+                    && *watch_slot.lock().unwrap_or_else(|e| e.into_inner()) == Some(from)
+                {
                     bridge.push_frame(keyframe, ts_ms, 1920, 1080, &data);
                 }
             })));
@@ -1141,16 +1195,35 @@ impl App {
             muted: false,
             deafened: false,
             peers: HashMap::new(),
-            screen_sharer: None,
-            screen_width: 1920,
-            screen_height: 1080,
-            screen_fps: 60,
+            streams: HashMap::new(),
+            watching_screen,
             voice,
             sharer: None,
             last_retry: Instant::now(),
         });
         self.sync();
         Ok(())
+    }
+
+    fn set_watching_screen(&mut self, target: Option<[u8; 32]>) {
+        let Some(call) = self.active_call.as_mut() else {
+            return;
+        };
+        let valid = target.filter(|k| call.streams.contains_key(k));
+        *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner()) = valid;
+        if let Some(bridge) = &self.screen_bridge {
+            bridge.clear();
+        }
+        let watch_self = valid == Some(self.identity.public);
+        if let Some(sharer) = &call.sharer {
+            sharer.set_preview(watch_self);
+        }
+        if let Some(k) = valid
+            && k != self.identity.public
+            && let Some(mesh) = &self.mesh
+        {
+            mesh.send_packet(k, MeshPacket::ScreenKeyframeReq { call_id: call.call_id.clone() });
+        }
     }
 
     fn start_screen_share(&mut self, cfg: ShareConfig, view: &WebView) -> Result<()> {
@@ -1162,17 +1235,23 @@ impl App {
             toast(view, "Демка экрана недоступна.")?;
             return Ok(());
         };
-        // Stop any previous stream before switching source.
         call.sharer.take();
-        bridge.clear();
         let viewers: Vec<[u8; 32]> = call.peers.keys().copied().collect();
-        match ScreenSharer::start(mesh.clone(), bridge, call.call_hash, cfg, viewers) {
+        // If user isn't currently watching someone else's stream, show own preview automatically.
+        let currently_watching = *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner());
+        let show_preview = currently_watching.is_none()
+            || currently_watching == Some(self.identity.public);
+        if show_preview {
+            bridge.clear();
+        }
+        match ScreenSharer::start(mesh.clone(), bridge, call.call_hash, cfg, viewers, show_preview) {
             Ok(sharer) => {
                 let (w, h, fps) = (sharer.width, sharer.height, sharer.fps);
-                call.screen_width = w;
-                call.screen_height = h;
-                call.screen_fps = fps;
-                call.screen_sharer = Some(self.identity.public);
+                call.streams.insert(self.identity.public, StreamInfo { width: w, height: h, fps });
+                if show_preview {
+                    *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(self.identity.public);
+                }
                 call.sharer = Some(sharer);
                 for peer in call.peers.keys() {
                     mesh.send_packet(
@@ -1187,9 +1266,7 @@ impl App {
                 }
             }
             Err(error) => {
-                if call.screen_sharer == Some(self.identity.public) {
-                    call.screen_sharer = None;
-                }
+                call.streams.remove(&self.identity.public);
                 toast(view, &format!("Не удалось запустить демку: {error:#}"))?;
             }
         }
@@ -1200,13 +1277,19 @@ impl App {
     fn stop_screen_share(&mut self) {
         if let Some(call) = self.active_call.as_mut() {
             if call.sharer.take().is_some() {
-                if call.screen_sharer == Some(self.identity.public) {
-                    call.screen_sharer = None;
+                call.streams.remove(&self.identity.public);
+                let mut w = call.watching_screen.lock().unwrap_or_else(|e| e.into_inner());
+                if *w == Some(self.identity.public) {
+                    *w = call.streams.keys().next().copied();
+                    let next_target = *w;
+                    drop(w);
+                    self.set_watching_screen(next_target);
+                } else {
+                    drop(w);
                 }
-                if let Some(bridge) = &self.screen_bridge {
-                    bridge.clear();
-                }
-                if let Some(mesh) = &self.mesh {
+                if let Some(call) = self.active_call.as_ref()
+                    && let Some(mesh) = &self.mesh
+                {
                     for peer in call.peers.keys() {
                         mesh.send_packet(
                             *peer,
@@ -2039,6 +2122,33 @@ impl App {
             Action::CallStopScreen => {
                 self.stop_screen_share();
             }
+            Action::CallWatchScreen { id } => {
+                let target = id.and_then(|sid| {
+                    if sid == friends::short_id(&self.identity.public) {
+                        Some(self.identity.public)
+                    } else {
+                        self.friend(&sid).map(|(_, k)| k)
+                    }
+                });
+                self.set_watching_screen(target);
+                self.sync_call_view();
+            }
+            Action::CallPeerVolume { id, volume } => {
+                if let Some((_, key)) = self.friend(&id)
+                    && let Some(call) = self.active_call.as_ref()
+                {
+                    call.voice.set_peer_volume(key, volume);
+                }
+                self.sync_call_view();
+            }
+            Action::CallPeerMute { id, muted } => {
+                if let Some((_, key)) = self.friend(&id)
+                    && let Some(call) = self.active_call.as_ref()
+                {
+                    call.voice.set_peer_muted(key, muted);
+                }
+                self.sync_call_view();
+            }
             Action::CallToggleScreen => {
                 if self.active_call.as_ref().is_some_and(|c| c.sharer.is_some()) {
                     self.stop_screen_share();
@@ -2056,8 +2166,25 @@ impl App {
                 self.voice_prefs = prefs.clone();
                 let _ = save_voice_prefs(&self.data, &prefs);
                 if let Some(call) = self.active_call.as_ref() {
-                    call.voice.set_prefs(prefs);
+                    call.voice.set_prefs(prefs.clone());
                 }
+                if let Some(test) = self.mic_test.as_ref() {
+                    test.set_prefs(prefs);
+                }
+            }
+            Action::ToggleMicTest => {
+                if self.mic_test.take().is_some() {
+                    self.mic_testing = false;
+                    self.mic_test_level = 0.0;
+                } else {
+                    self.mic_test = Some(MicTest::start(self.voice_prefs.clone()));
+                    self.mic_testing = true;
+                }
+            }
+            Action::StopMicTest => {
+                self.mic_test = None;
+                self.mic_testing = false;
+                self.mic_test_level = 0.0;
             }
             Action::RefreshDevices => {
                 let (ins, outs) = crate::voice::list_devices();
@@ -2392,8 +2519,11 @@ impl App {
                             if let Some(s) = &call.sharer {
                                 s.set_viewers(list);
                             }
-                            if call.screen_sharer == Some(peer) {
-                                call.screen_sharer = None;
+                            call.streams.remove(&peer);
+                            let need_switch = *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner()) == Some(peer);
+                            if need_switch {
+                                let next_target = call.streams.keys().next().copied();
+                                self.set_watching_screen(next_target);
                             }
                         }
                     }
@@ -2588,8 +2718,11 @@ impl App {
                                     if let Some(s) = &call.sharer {
                                         s.set_viewers(list);
                                     }
-                                    if call.screen_sharer == Some(from) {
-                                        call.screen_sharer = None;
+                                    call.streams.remove(&from);
+                                    let need_switch = *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner()) == Some(from);
+                                    if need_switch {
+                                        let next_target = call.streams.keys().next().copied();
+                                        self.set_watching_screen(next_target);
                                     }
                                     structural = true;
                                 }
@@ -2609,14 +2742,14 @@ impl App {
                                 if let Some(call) = self.active_call.as_mut()
                                     && call.call_id == call_id
                                 {
-                                    call.screen_sharer = Some(from);
-                                    call.screen_width = width;
-                                    call.screen_height = height;
-                                    call.screen_fps = fps;
+                                    call.streams.insert(from, StreamInfo { width, height, fps });
                                     if let Some(p) = call.peers.get_mut(&from) {
                                         p.sharing = true;
                                     }
-                                    mesh.send_packet(from, MeshPacket::ScreenKeyframeReq { call_id });
+                                    let cur = *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner());
+                                    if cur.is_none() || cur == Some(self.identity.public) {
+                                        self.set_watching_screen(Some(from));
+                                    }
                                     structural = true;
                                 }
                             }
@@ -2624,11 +2757,14 @@ impl App {
                                 if let Some(call) = self.active_call.as_mut()
                                     && call.call_id == call_id
                                 {
-                                    if call.screen_sharer == Some(from) {
-                                        call.screen_sharer = None;
-                                    }
+                                    call.streams.remove(&from);
                                     if let Some(p) = call.peers.get_mut(&from) {
                                         p.sharing = false;
+                                    }
+                                    let need_switch = *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner()) == Some(from);
+                                    if need_switch {
+                                        let next_target = call.streams.keys().next().copied();
+                                        self.set_watching_screen(next_target);
                                     }
                                     structural = true;
                                 }
@@ -2687,6 +2823,10 @@ impl App {
             self.sync_call_view();
             latency_changed |= true;
         }
+        if let Some(test) = &self.mic_test {
+            self.mic_test_level = test.mic_level();
+            latency_changed |= true;
+        }
 
         if friends_dirty {
             self.sync();
@@ -2713,9 +2853,11 @@ impl App {
             || self.guest.session.is_some()
             || self.setup.session.is_some()
             || self.active_call.is_some()
+            || self.mic_test.is_some()
     }
 
     fn shutdown(&mut self) {
+        self.mic_test = None;
         self.stop_active_call();
         self.mesh = None;
         self.screen_bridge = None;
