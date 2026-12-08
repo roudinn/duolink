@@ -806,7 +806,6 @@ function renderCall(next) {
       if (p.localMuted) parts.push(tr("Замучен вами"));
       else if (p.muted) parts.push(tr("Без микр."));
       if (!p.isSelf && Math.abs((p.volume ?? 1) - 1) > 0.04) parts.push(`${Math.round(p.volume * 100)}%`);
-      if (typeof p.rttMs === "number") parts.push(`${Math.round(p.rttMs)} ${tr("мс")}`);
       const nextText = parts.join(" · ");
       if (note.textContent !== nextText) note.textContent = nextText;
     }
@@ -830,6 +829,14 @@ function renderChat(next) {
   show("chat-call-btn", !inThisCall);
   show("chat-game-btn", Boolean(friend));
   show("chat-leave-group", Boolean(group));
+
+  const typing = next.typing || [];
+  show("chat-typing", typing.length > 0);
+  if (typing.length > 0) {
+    text("chat-typing", typing.length === 1
+      ? pick(`${typing[0]} печатает…`, `${typing[0]} is typing…`)
+      : pick(`${typing.join(", ")} печатают…`, `${typing.join(", ")} are typing…`));
+  }
 
   const list = next.messages || [];
   const box = $("chat-messages");
@@ -1019,7 +1026,7 @@ function closePeerMenu() {
 function openPeerMenu(peer, x, y) {
   peerMenuId = peer.id;
   text("peer-menu-name", peer.name);
-  text("peer-menu-sub", typeof peer.rttMs === "number" ? `${Math.round(peer.rttMs)} ${tr("мс")} · P2P` : tr("В звонке"));
+  text("peer-menu-sub", tr("В звонке"));
   const pct = Math.round((peer.volume ?? 1) * 100);
   $("peer-menu-vol").value = String(pct);
   text("peer-menu-vol-val", `${pct}%`);
@@ -1608,9 +1615,7 @@ $("chat-composer").addEventListener("submit", (e) => {
   send("send_message", { chat_id: state.activeChat, body });
 });
 
-$("chat-file").addEventListener("change", async (e) => {
-  const file = e.target.files?.[0];
-  e.target.value = "";
+function uploadChatFile(file) {
   if (!file || !state?.activeChat) return;
   if (file.size > 16 * 1024 * 1024) {
     return toast(tr("Файл больше 16 МБ."));
@@ -1622,12 +1627,72 @@ $("chat-file").addEventListener("change", async (e) => {
     const data_b64 = comma >= 0 ? res.slice(comma + 1) : res;
     send("send_file", {
       chat_id: state.activeChat,
-      name: file.name,
+      name: file.name || `screenshot-${Date.now()}.png`,
       mime: file.type || "application/octet-stream",
       data_b64,
     });
   };
   reader.readAsDataURL(file);
+}
+
+$("chat-file").addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  uploadChatFile(file);
+});
+
+// Paste screenshots/images directly into chat with Ctrl+V (like Discord).
+document.addEventListener("paste", (e) => {
+  if (!state?.activeChat || $("chat").hidden) return;
+  const item = [...(e.clipboardData?.items || [])].find((it) => it.kind === "file");
+  if (!item) return;
+  const file = item.getAsFile();
+  if (file) {
+    e.preventDefault();
+    uploadChatFile(file);
+  }
+});
+
+// Drag & drop files/images directly onto the chat view.
+const chatEl = $("chat");
+chatEl.addEventListener("dragover", (e) => {
+  if (!state?.activeChat) return;
+  e.preventDefault();
+  chatEl.classList.add("is-dragover");
+});
+chatEl.addEventListener("dragleave", (e) => {
+  if (!chatEl.contains(e.relatedTarget)) chatEl.classList.remove("is-dragover");
+});
+chatEl.addEventListener("drop", (e) => {
+  chatEl.classList.remove("is-dragover");
+  if (!state?.activeChat) return;
+  const file = e.dataTransfer?.files?.[0];
+  if (file) {
+    e.preventDefault();
+    uploadChatFile(file);
+  }
+});
+
+let lastTypingSent = 0;
+$("chat-input").addEventListener("input", () => {
+  if (!state?.activeChat) return;
+  const now = Date.now();
+  if (now - lastTypingSent > 2500) {
+    lastTypingSent = now;
+    send("send_typing", { chat_id: state.activeChat });
+  }
+});
+
+// Call hotkeys: Ctrl+Shift+M (mute), Ctrl+Shift+D (deafen).
+document.addEventListener("keydown", (e) => {
+  if (!state?.call || !e.ctrlKey || !e.shiftKey || e.repeat) return;
+  if (e.code === "KeyM") {
+    e.preventDefault();
+    send("call_toggle_mute");
+  } else if (e.code === "KeyD") {
+    e.preventDefault();
+    send("call_toggle_deafen");
+  }
 });
 
 $("group-form").addEventListener("submit", (e) => {

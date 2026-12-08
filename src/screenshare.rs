@@ -722,6 +722,7 @@ fn parse_annex_b_nals(data: &[u8]) -> Vec<NalSpan> {
 }
 
 /// Scans Annex-B NAL units for IDR (type 5) or SPS (type 7) to flag keyframes.
+#[allow(dead_code)]
 pub fn is_h264_keyframe(data: &[u8]) -> bool {
     parse_annex_b_nals(data)
         .iter()

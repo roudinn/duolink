@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.9";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.9";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.10";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.10";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -279,6 +279,7 @@ enum Action {
     OpenChat { chat_id: String },
     CloseChat,
     SendMessage { chat_id: String, body: String },
+    SendTyping { chat_id: String },
     SendFile { chat_id: String, name: String, mime: String, data_b64: String },
     CreateGroup { name: String, members: Vec<String> },
     LeaveGroup { group_id: String },
@@ -661,6 +662,7 @@ struct App {
     groups: Vec<GroupView>,
     active_chat: Option<String>,
     messages: Vec<ChatMessage>,
+    typing: Vec<String>,
     call: Option<CallView>,
     incoming_call: Option<IncomingCallView>,
     share_sources: Vec<ShareSource>,
@@ -685,6 +687,8 @@ struct App {
     active_call: Option<ActiveCall>,
     #[serde(skip)]
     last_knock: HashMap<[u8; 32], Instant>,
+    #[serde(skip)]
+    typing_map: HashMap<(String, [u8; 32]), Instant>,
     #[serde(skip)]
     pending_nickname: Option<String>,
     #[serde(skip)]
@@ -792,6 +796,7 @@ impl App {
             groups: Vec::new(),
             active_chat: None,
             messages: Vec::new(),
+            typing: Vec::new(),
             call: None,
             incoming_call: None,
             share_sources: Vec::new(),
@@ -810,6 +815,7 @@ impl App {
             screen_bridge,
             active_call: None,
             last_knock: HashMap::new(),
+            typing_map: HashMap::new(),
             pending_nickname: None,
             retry_nickname_at: None,
             nick_retry_count: 0,
@@ -841,6 +847,17 @@ impl App {
         };
         if app.identity.chosen {
             app.listen();
+            // Proactively greet accepted friends so online green dots light up automatically.
+            let friend_keys: Vec<[u8; 32]> = app
+                .book
+                .entries
+                .iter()
+                .filter(|f| f.status == Status::Friend)
+                .filter_map(|f| f.public())
+                .collect();
+            for key in friend_keys {
+                app.knock_peer(key, None, None);
+            }
         }
         app.start_network_check();
         app.sync();
@@ -965,8 +982,16 @@ impl App {
 
         if let Some(cid) = &self.active_chat {
             self.messages = self.chat.messages(cid, 150);
+            let now = Instant::now();
+            self.typing = self
+                .typing_map
+                .iter()
+                .filter(|((c, _), exp)| c == cid && **exp > now)
+                .map(|((_, k), _)| self.peer_name(k))
+                .collect();
         } else {
             self.messages.clear();
+            self.typing.clear();
         }
         self.sync_call_view();
     }
@@ -1939,6 +1964,14 @@ impl App {
                     self.sync();
                 }
             }
+            Action::SendTyping { chat_id } if self.identity.chosen => {
+                if let Some(mesh) = &self.mesh {
+                    for peer in self.chat_recipients(&chat_id) {
+                        mesh.send_packet(peer, MeshPacket::Typing { chat_id: chat_id.clone() });
+                    }
+                }
+                return Ok(());
+            }
             Action::SendFile { chat_id, name, mime, data_b64 } if self.identity.chosen => {
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data_b64)
                     && !bytes.is_empty()
@@ -2783,7 +2816,18 @@ impl App {
                                     s.request_keyframe();
                                 }
                             }
-                            MeshPacket::Typing { .. } | MeshPacket::Relay { .. } => {}
+                            MeshPacket::Typing { chat_id } => {
+                                let cid = if chat_id.starts_with("grp:") {
+                                    chat_id
+                                } else {
+                                    dm_chat_id(&from)
+                                };
+                                self.typing_map
+                                    .insert((cid, from), Instant::now() + Duration::from_secs(4));
+                                friends_dirty = true;
+                                structural = true;
+                            }
+                            MeshPacket::Relay { .. } => {}
                         }
                     }
                 }
@@ -2823,6 +2867,14 @@ impl App {
                     self.knock_peer(peer, Some(call_id.clone()), Some(chat_id.clone()));
                 }
             }
+        }
+
+        let now_t = Instant::now();
+        let before_t = self.typing_map.len();
+        self.typing_map.retain(|_, exp| *exp > now_t);
+        if self.typing_map.len() != before_t {
+            friends_dirty = true;
+            structural = true;
         }
 
         if self

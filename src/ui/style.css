@@ -773,3 +773,13 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
 .chat-welcome p { font-size: 13.5px; }
 .avatar.large { width: 58px; height: 58px; font-size: 22px; }
 .chat-welcome-actions { display: flex; gap: 8px; margin-top: 6px; }
+.chat-typing {
+  padding: 2px 18px 6px;
+  font-size: 12px;
+  color: var(--muted);
+  min-height: 20px;
+}
+.chat-view.is-dragover {
+  outline: 2px dashed var(--accent);
+  outline-offset: -6px;
+}

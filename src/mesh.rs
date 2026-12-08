@@ -128,6 +128,7 @@ struct Shared {
     cert_fp: [u8; 32],
     peers: Mutex<HashMap<[u8; 32], PeerEntry>>,
     candidates: Mutex<Vec<String>>,
+    upnp_mapping: Mutex<Option<crate::tunnel::PortMapping>>,
     punch_sock: Option<StdUdpSocket>,
     voice_sink: Mutex<Option<VoiceSink>>,
     video_sink: Mutex<Option<VideoSink>>,
@@ -219,12 +220,32 @@ impl PeerMesh {
             cert_fp,
             peers: Mutex::new(HashMap::new()),
             candidates: Mutex::new(initial_candidates),
+            upnp_mapping: Mutex::new(None),
             punch_sock,
             voice_sink: Mutex::new(None),
             video_sink: Mutex::new(None),
             events_tx,
             wake,
         });
+
+        // Open a UPnP / NAT-PMP UDP mapping in the background so strict NAT routers accept
+        // incoming P2P calls & screen shares directly without any relay server.
+        let upnp_shared = shared.clone();
+        std::thread::Builder::new()
+            .name("duolink-mesh-upnp".into())
+            .spawn(move || {
+                if let Some((ext_addr, mapping)) = crate::tunnel::map_mesh_port(local_port) {
+                    let s = ext_addr.to_string();
+                    {
+                        let mut cands = upnp_shared.candidates.lock().unwrap_or_else(|e| e.into_inner());
+                        if !cands.contains(&s) {
+                            cands.insert(0, s);
+                        }
+                    }
+                    *upnp_shared.upnp_mapping.lock().unwrap_or_else(|e| e.into_inner()) = Some(mapping);
+                }
+            })
+            .ok();
 
         // Keep the router's NAT port mapping alive forever by sending a 20-byte STUN ping
         // from the same UDP socket every 20 seconds (prevents 30-60s router NAT expiry!).

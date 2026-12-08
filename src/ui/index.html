@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.9">
-  <script src="/i18n.js?v=1.16.9" defer></script>
-  <script src="/sounds.js?v=1.16.9" defer></script>
-  <script src="/app.js?v=1.16.9" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.10">
+  <script src="/i18n.js?v=1.16.10" defer></script>
+  <script src="/sounds.js?v=1.16.10" defer></script>
+  <script src="/app.js?v=1.16.10" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -142,6 +142,7 @@
         </div>
 
         <div id="chat-messages" class="chat-messages"></div>
+        <div id="chat-typing" class="chat-typing" hidden></div>
 
         <form id="chat-composer" class="chat-composer">
           <input id="chat-file" type="file" hidden>

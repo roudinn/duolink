@@ -280,14 +280,13 @@ impl MicProcessor {
         }
 
         // Neural noise suppression (48 kHz RNNoise) + voice clarity restoration.
-        let mut vad_prob = 1.0f32;
         if prefs.noise_mode != NoiseMode::Off {
             let mut scaled_in = [0.0f32; FRAME_10MS];
             let mut scaled_out = [0.0f32; FRAME_10MS];
             for (dst, &src) in scaled_in.iter_mut().zip(frame.iter()) {
                 *dst = (src * 32767.0).clamp(-32768.0, 32767.0);
             }
-            vad_prob = self.rnnoise.process_frame(&mut scaled_out, &scaled_in);
+            let vad_prob = self.rnnoise.process_frame(&mut scaled_out, &scaled_in);
             // Smooth VAD probability asymmetrically: rises instantly on speech, decays gently
             // so keyboard clicks (1-2 frames) stay rejected while voice tails remain crisp.
             let vad_alpha = if vad_prob > self.vad_smooth { 0.65 } else { 0.12 };

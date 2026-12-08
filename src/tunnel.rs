@@ -454,6 +454,11 @@ fn forward_upnp(port: u16) -> Option<(SocketAddrV4, PortMapping)> {
     ))
 }
 
+/// Opens a UPnP or NAT-PMP UDP port mapping for the P2P voice/chat/screen mesh.
+pub(crate) fn map_mesh_port(port: u16) -> Option<(SocketAddrV4, PortMapping)> {
+    forward_upnp(port).or_else(|| forward_natpmp(port))
+}
+
 /* ------------------------------------------------------------ signalling */
 
 fn derive(token: &[u8; 16], label: &[u8]) -> [u8; 32] {
