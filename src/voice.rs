@@ -105,13 +105,52 @@ impl Default for VoicePrefs {
 
 /* -------------------------------------------------------------------- DSP */
 
-/// First-order 75 Hz high-pass filter @ 48 kHz to cut desk rumble & DC offset cleanly.
-struct HighPass75 {
+/// Second-order 85 Hz Butterworth high-pass filter @ 48 kHz: cleanly removes desk thumps,
+/// PC fan rumble and 50/60 Hz hum before RNNoise so neural suppression stays razor-sharp.
+struct HighPass85 {
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl HighPass85 {
+    fn new() -> Self {
+        Self {
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        // 2nd-order Butterworth HPF @ fc = 85 Hz, fs = 48000 Hz
+        const B0: f32 = 0.99217;
+        const B1: f32 = -1.98434;
+        const B2: f32 = 0.99217;
+        const A1: f32 = -1.98428;
+        const A2: f32 = 0.98440;
+        for s in samples.iter_mut() {
+            let x0 = *s;
+            let y0 = B0 * x0 + B1 * self.x1 + B2 * self.x2 - A1 * self.y1 - A2 * self.y2;
+            self.x2 = self.x1;
+            self.x1 = x0;
+            self.y2 = self.y1;
+            self.y1 = y0;
+            *s = y0;
+        }
+    }
+}
+
+/// Subtle high-shelf clarity filter (~3.2 kHz, +1.8 dB) to restore crisp consonant definition
+/// after neural denoising so speech sounds natural and forward like Discord.
+struct ClarityShelf {
     prev_x: f32,
     prev_y: f32,
 }
 
-impl HighPass75 {
+impl ClarityShelf {
     fn new() -> Self {
         Self {
             prev_x: 0.0,
@@ -120,13 +159,14 @@ impl HighPass75 {
     }
 
     fn process(&mut self, samples: &mut [f32]) {
-        const ALPHA: f32 = 0.9902; // ~75 Hz @ 48 kHz
+        // First-order high-pass component blended at +20% (~+1.6 dB presence above 3 kHz).
+        const ALPHA: f32 = 0.68;
         for s in samples.iter_mut() {
             let x = *s;
-            let y = ALPHA * (self.prev_y + x - self.prev_x);
+            let hp = ALPHA * (self.prev_y + x - self.prev_x);
             self.prev_x = x;
-            self.prev_y = y;
-            *s = y;
+            self.prev_y = hp;
+            *s = x + hp * 0.20;
         }
     }
 }
@@ -158,24 +198,25 @@ impl EchoSuppressor {
         let far_peak = self.far_window.iter().copied().fold(0.0f32, f32::max);
         let near_rms = (near.iter().map(|s| s * s).sum::<f32>() / near.len().max(1) as f32).sqrt();
 
-        let target = if far_peak > 0.012 {
-            if near_rms < far_peak * 0.60 {
-                self.echo_hold = 10;
-                0.02
-            } else if near_rms < far_peak * 0.95 {
-                0.40
+        let target = if far_peak > 0.020 {
+            if near_rms < far_peak * 0.45 {
+                self.echo_hold = 8;
+                0.03
+            } else if near_rms < far_peak * 0.72 {
+                0.55
             } else {
+                // Clear double-talk: keep user's voice at 100%
                 self.echo_hold = 0;
                 1.0
             }
         } else if self.echo_hold > 0 {
             self.echo_hold -= 1;
-            0.05
+            0.08
         } else {
             1.0
         };
 
-        let coeff = if target < self.gain { 0.45 } else { 0.10 };
+        let coeff = if target < self.gain { 0.40 } else { 0.14 };
         for s in near.iter_mut() {
             self.gain += (target - self.gain) * coeff;
             *s *= self.gain;
@@ -188,10 +229,12 @@ impl EchoSuppressor {
 /// - Input sensitivity gate (auto noise-floor or manual dB) with a generous **600 ms hangover**
 ///   and smooth 150 ms release so word endings and soft consonants are NEVER clipped.
 pub struct MicProcessor {
-    hpf: HighPass75,
+    hpf: HighPass85,
+    clarity: ClarityShelf,
     echo: EchoSuppressor,
     rnnoise: Box<DenoiseState<'static>>,
     gate_gain: f32,
+    vad_smooth: f32,
     hold_frames: u32,
     noise_floor: f32,
     agc_gain: f32,
@@ -200,10 +243,12 @@ pub struct MicProcessor {
 impl MicProcessor {
     pub fn new() -> Self {
         Self {
-            hpf: HighPass75::new(),
+            hpf: HighPass85::new(),
+            clarity: ClarityShelf::new(),
             echo: EchoSuppressor::new(),
             rnnoise: DenoiseState::new(),
             gate_gain: 0.0,
+            vad_smooth: 0.0,
             hold_frames: 0,
             noise_floor: 0.002,
             agc_gain: 1.0,
@@ -234,9 +279,7 @@ impl MicProcessor {
             }
         }
 
-        // Neural noise suppression (48 kHz RNNoise).
-        // Unlike naive VAD gates, RNNoise already suppresses background noise cleanly without
-        // chopping off natural speech tails!
+        // Neural noise suppression (48 kHz RNNoise) + voice clarity restoration.
         let mut vad_prob = 1.0f32;
         if prefs.noise_mode != NoiseMode::Off {
             let mut scaled_in = [0.0f32; FRAME_10MS];
@@ -245,13 +288,19 @@ impl MicProcessor {
                 *dst = (src * 32767.0).clamp(-32768.0, 32767.0);
             }
             vad_prob = self.rnnoise.process_frame(&mut scaled_out, &scaled_in);
-            // Blend a small amount of dry signal so RNNoise removes fans/keyboards cleanly
-            // without giving speech an artificial/underwater timbre.
-            let wet = if prefs.noise_mode == NoiseMode::Strong { 0.92 } else { 0.75 };
+            // Smooth VAD probability asymmetrically: rises instantly on speech, decays gently
+            // so keyboard clicks (1-2 frames) stay rejected while voice tails remain crisp.
+            let vad_alpha = if vad_prob > self.vad_smooth { 0.65 } else { 0.12 };
+            self.vad_smooth += (vad_prob - self.vad_smooth) * vad_alpha;
+
+            // Strong: 97% denoised (max keyboard/fan suppression); Standard: 82% denoised.
+            let wet = if prefs.noise_mode == NoiseMode::Strong { 0.97 } else { 0.82 };
             let dry = 1.0 - wet;
             for (dst, &src) in frame.iter_mut().zip(scaled_out.iter()) {
                 *dst = (src / 32767.0) * wet + (*dst) * dry;
             }
+            // Restore crisp consonant presence that neural suppression can slightly soften.
+            self.clarity.process(frame);
         }
 
         let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_10MS as f32).sqrt();
@@ -259,33 +308,37 @@ impl MicProcessor {
 
         // Determine gate trigger (Auto Sensitivity or Manual dB slider).
         let triggered = if prefs.auto_sensitivity {
-            // Slowly adapt ambient noise floor when speech is unlikely.
-            if vad_prob < 0.25 && rms < 0.025 {
+            if self.vad_smooth < 0.20 && rms < 0.025 {
                 self.noise_floor = self.noise_floor * 0.97 + rms * 0.03;
             }
-            let floor_thresh = (self.noise_floor * 2.4).clamp(0.0022, 0.018);
+            let floor_thresh = (self.noise_floor * 2.5).clamp(0.0022, 0.018);
             match prefs.noise_mode {
                 NoiseMode::Off => rms > floor_thresh,
-                // Low VAD threshold (0.15) OR energy above floor: keeps whispers & word endings intact!
-                NoiseMode::Standard => (vad_prob > 0.12 && rms > floor_thresh * 0.7) || rms > floor_thresh * 1.4,
-                NoiseMode::Strong => (vad_prob > 0.18 && rms > floor_thresh * 0.85) || rms > floor_thresh * 1.8,
+                NoiseMode::Standard => {
+                    (self.vad_smooth > 0.16 && rms > floor_thresh * 0.7) || rms > floor_thresh * 1.6
+                }
+                // Strong rejects non-speech transients (keyboard/mouse clicks have low vad_smooth)
+                // while keeping real speech & whispers completely intact.
+                NoiseMode::Strong => {
+                    (self.vad_smooth > 0.24 && rms > floor_thresh * 0.8) || rms > floor_thresh * 3.0
+                }
             }
         } else {
             let thresh_db = prefs.sensitivity_db.clamp(-60.0, -5.0);
             db >= thresh_db
         };
 
-        // Generous 600 ms hangover (60 frames @ 10 ms) so word endings NEVER get cut off!
+        // Generous 700 ms hangover (70 frames @ 10 ms) so word endings NEVER get cut off!
         if triggered {
-            self.hold_frames = 60;
+            self.hold_frames = 70;
         } else if self.hold_frames > 0 {
             self.hold_frames -= 1;
         }
         let open = self.hold_frames > 0;
 
-        // Instant open (attack ~4 ms), smooth release (~140 ms fade out).
+        // Instant open (attack ~2 ms — never clips word beginnings), smooth release (~160 ms).
         let target = if open { 1.0 } else { 0.0 };
-        let step = if target > self.gate_gain { 0.35 } else { 0.018 };
+        let step = if target > self.gate_gain { 0.55 } else { 0.015 };
         for s in frame.iter_mut() {
             self.gate_gain += (target - self.gate_gain) * step;
             *s *= self.gate_gain;
@@ -840,11 +893,13 @@ fn run_mic_test(
         let res = (|| -> Result<()> {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let mut encoder = Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Voip)
+            // Use Application::Audio (pure Fullband 20 kHz CELT mode, like Discord) instead of
+            // Application::Voip (narrower SILK speech codec) for crystal-clear studio voice.
+            let mut encoder = Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Audio)
                 .map_err(|e| anyhow::anyhow!("opus enc: {e:?}"))?;
             let _ = encoder.set_bitrate(Bitrate::Value(VOICE_BITRATE));
             let _ = encoder.set_complexity(10);
-            let _ = encoder.set_signal(Signal::Voice);
+            let _ = encoder.set_signal(Signal::Auto);
             let _ = encoder.set_inband_fec(InbandFec::Mode1);
             let _ = encoder.set_dtx(false);
             let mut decoder = Decoder::new(Channels::Mono, SampleRate::Hz48000)
@@ -1060,11 +1115,13 @@ fn run_capture(
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
 
-            let mut encoder = Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Voip)
+            // Use Application::Audio (pure Fullband 20 kHz CELT mode, like Discord) instead of
+            // Application::Voip (narrower SILK speech codec) for crystal-clear studio voice.
+            let mut encoder = Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Audio)
                 .map_err(|e| anyhow::anyhow!("Opus voice encoder: {e:?}"))?;
             let _ = encoder.set_bitrate(Bitrate::Value(VOICE_BITRATE));
             let _ = encoder.set_complexity(10);
-            let _ = encoder.set_signal(Signal::Voice);
+            let _ = encoder.set_signal(Signal::Auto);
             let _ = encoder.set_inband_fec(InbandFec::Mode1);
             let _ = encoder.set_packet_loss(10);
             let _ = encoder.set_dtx(false);

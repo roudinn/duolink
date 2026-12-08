@@ -755,3 +755,21 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   border-radius: 2px;
   pointer-events: none;
 }
+
+/* Obvious 1-click Call & Play buttons in chat header & welcome screen */
+.chat-cta { height: 34px; padding: 0 12px; font-size: 13px; gap: 6px; }
+.chat-cta svg { width: 15px; height: 15px; }
+.chat-welcome {
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 340px;
+  text-align: center;
+  padding: 24px 16px;
+}
+.chat-welcome h3 { margin: 4px 0 0; font-size: 18px; font-weight: 700; }
+.chat-welcome p { font-size: 13.5px; }
+.avatar.large { width: 58px; height: 58px; font-size: 22px; }
+.chat-welcome-actions { display: flex; gap: 8px; margin-top: 6px; }

@@ -371,6 +371,14 @@ function friendRow(friend, busy, invited, activeChat) {
       badge.textContent = String(friend.unread > 99 ? "99+" : friend.unread);
       row.append(badge);
     }
+    const callBtn = document.createElement("button");
+    callBtn.type = "button";
+    callBtn.className = "round x";
+    callBtn.dataset.action = "quick_call_friend";
+    callBtn.dataset.id = friend.chatId;
+    callBtn.title = tr("Позвонить");
+    callBtn.setAttribute("aria-label", callBtn.title);
+    callBtn.innerHTML = '<svg aria-hidden="true"><use href="#i-phone"/></svg>';
     const invite = document.createElement("button");
     invite.type = "button";
     invite.className = "round x";
@@ -380,7 +388,7 @@ function friendRow(friend, busy, invited, activeChat) {
     invite.title = busy ? tr("Сначала завершите сессию") : tr(invited ? "Позвать снова" : "Позвать в игру");
     invite.setAttribute("aria-label", invite.title);
     invite.innerHTML = '<svg aria-hidden="true"><use href="#i-gamepad"/></svg>';
-    row.append(invite, removeButton(friend));
+    row.append(callBtn, invite, removeButton(friend));
   }
   return row;
 }
@@ -818,20 +826,39 @@ function renderChat(next) {
   text("chat-sub", friend
     ? (friend.online ? tr("В сети · P2P") : tr("Офлайн · доставка через почту"))
     : group ? pick(`${group.memberCount} участн. · P2P`, `${group.memberCount} members · P2P`) : "");
+  const inThisCall = Boolean(next.call && next.call.chatId === cid);
+  show("chat-call-btn", !inThisCall);
   show("chat-game-btn", Boolean(friend));
   show("chat-leave-group", Boolean(group));
 
   const list = next.messages || [];
   const box = $("chat-messages");
-  const key = JSON.stringify([language.value, cid, list]);
+  const key = JSON.stringify([language.value, cid, list, inThisCall]);
   if (box.dataset.key === key) return;
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
   box.dataset.key = key;
   if (list.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "chat-empty";
-    empty.textContent = tr("Сообщений пока нет. Напишите первым или начните звонок.");
-    box.replaceChildren(empty);
+    const welcome = document.createElement("div");
+    welcome.className = "chat-welcome";
+    const av = document.createElement("span");
+    av.className = "avatar large";
+    avatar(av, title);
+    const h = document.createElement("h3");
+    h.textContent = title;
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = friend
+      ? tr("Напишите сообщение, позвоните напрямую или позовите в кооп-игру.")
+      : tr("Сообщений пока нет. Напишите первым или начните групповой звонок.");
+    welcome.append(av, h, p);
+    if (!inThisCall) {
+      const actions = document.createElement("div");
+      actions.className = "chat-welcome-actions";
+      actions.append(button("Позвонить", "chat_call", "", true));
+      if (friend) actions.append(button("Позвать в игру", "chat_invite_game", "", false));
+      welcome.append(actions);
+    }
+    box.replaceChildren(welcome);
     return;
   }
   const rows = [];
@@ -1256,6 +1283,13 @@ document.addEventListener("click", (e) => {
       case "close_group_modal": $("group-modal").close(); break;
       case "chat_call":
         if (state?.activeChat) send("call_start", { chat_id: state.activeChat });
+        break;
+      case "quick_call_friend":
+        if (id) {
+          send("open_chat", { chat_id: id });
+          send("call_start", { chat_id: id });
+          if (!wide()) go("play");
+        }
         break;
       case "chat_invite_game": {
         const f = state?.friends.find((x) => x.chatId === state.activeChat);
