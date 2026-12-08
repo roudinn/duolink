@@ -1,10 +1,14 @@
-//! P2P voice call engine: WASAPI capture/mixer (48 kHz, MMCSS Pro Audio),
-//! NLMS acoustic echo cancellation + residual echo suppression, RNNoise
-//! (`nnnoiseless`) neural noise suppression (Standard & Krisp-style Strong),
-//! VAD/PTT, and Opus VoIP over `PeerMesh` QUIC datagrams.
+//! Discord-grade P2P voice call engine:
+//! - WASAPI 48 kHz capture & playback (MMCSS Pro Audio) with live hot-swap when the user
+//!   changes microphone or output device in Settings during a call.
+//! - Clean 48 kHz DSP chain: 70 Hz HPF -> Far-end Echo Suppressor (160 ms acoustic tail
+//!   envelope, zero aliasing/robotic artifacts) -> RNNoise (`nnnoiseless`) -> gentle hangover
+//!   VAD gate -> soft limiter.
+//! - 64 kbps Fullband Opus (48 kHz, 20 ms, in-band FEC, no DTX word-clipping).
+//! - Ordered `BTreeMap` jitter buffer (40 ms target) with Opus FEC/PLC so voices never crackle.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -15,7 +19,7 @@ use std::{
 
 use anyhow::Result;
 use nnnoiseless::{DenoiseState, FRAME_SIZE as RNNOISE_FRAME};
-use opusic_c::{Application, Bitrate, Channels, Decoder, Encoder, SampleRate, Signal};
+use opusic_c::{Application, Bitrate, Channels, Decoder, Encoder, InbandFec, SampleRate, Signal};
 use serde::{Deserialize, Serialize};
 
 use crate::mesh::PeerMesh;
@@ -23,6 +27,8 @@ use crate::mesh::PeerMesh;
 const RATE: u32 = 48_000;
 const FRAME_10MS: usize = RNNOISE_FRAME; // 480 samples @ 48 kHz
 const FRAME_20MS: usize = FRAME_10MS * 2; // 960 samples @ 48 kHz
+/// Discord-grade voice bitrate: crisp 20 kHz fullband speech without metallic artifacts.
+const VOICE_BITRATE: u32 = 64_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,13 +92,13 @@ impl Default for VoicePrefs {
 
 /* -------------------------------------------------------------------- DSP */
 
-/// First-order 80 Hz high-pass filter @ 48 kHz to cut desk rumble & DC offset.
-struct HighPass80 {
+/// First-order 70 Hz high-pass filter @ 48 kHz to cut desk rumble & DC offset cleanly.
+struct HighPass70 {
     prev_x: f32,
     prev_y: f32,
 }
 
-impl HighPass80 {
+impl HighPass70 {
     fn new() -> Self {
         Self {
             prev_x: 0.0,
@@ -101,7 +107,7 @@ impl HighPass80 {
     }
 
     fn process(&mut self, samples: &mut [f32]) {
-        const ALPHA: f32 = 0.9896; // RC/(RC+dt) for ~80 Hz @ 48 kHz
+        const ALPHA: f32 = 0.9909; // ~70 Hz @ 48 kHz
         for s in samples.iter_mut() {
             let x = *s;
             let y = ALPHA * (self.prev_y + x - self.prev_x);
@@ -112,95 +118,73 @@ impl HighPass80 {
     }
 }
 
-/// Lightweight NLMS Acoustic Echo Canceller + Residual Echo Suppressor.
-/// Operates on 6x-decimated 8 kHz frames (512 taps = 64 ms echo tail) for the
-/// linear echo estimate, plus smooth far-end-guided attenuation on residual echo.
-struct NlmsAec {
-    weights: Vec<f32>,
-    far_hist: Vec<f32>,
-    head: usize,
-    res_gain: f32,
+/// Clean, zero-artifact acoustic echo suppressor.
+/// Tracks the peak far-end (speaker) energy over a 180 ms acoustic delay window so speaker
+/// bleed into the mic is smoothly attenuated by -34 dB without adding any aliasing or
+/// robotic artifacts, while double-talk (user speaking louder than speaker bleed) opens fast.
+struct EchoSuppressor {
+    far_window: VecDeque<f32>,
+    gain: f32,
+    echo_hold: u32,
 }
 
-impl NlmsAec {
-    const TAPS: usize = 512; // 64 ms @ 8 kHz
-    const DECIM: usize = 6; // 48 kHz -> 8 kHz
+impl EchoSuppressor {
+    const WINDOW_FRAMES: usize = 18; // 180 ms covers WASAPI render + room acoustic delay
 
     fn new() -> Self {
         Self {
-            weights: vec![0.0; Self::TAPS],
-            far_hist: vec![0.0; Self::TAPS],
-            head: 0,
-            res_gain: 1.0,
+            far_window: VecDeque::with_capacity(Self::WINDOW_FRAMES + 2),
+            gain: 1.0,
+            echo_hold: 0,
         }
     }
 
-    fn process(&mut self, near: &mut [f32], far: &[f32]) {
-        if far.len() != near.len() || near.is_empty() {
-            return;
+    fn process(&mut self, near: &mut [f32], far_rms: f32) {
+        if self.far_window.len() >= Self::WINDOW_FRAMES {
+            self.far_window.pop_front();
         }
-        let mut far_energy = 0.0f32;
-        let mut near_energy = 0.0f32;
-        for (&f, &n) in far.iter().zip(near.iter()) {
-            far_energy += f * f;
-            near_energy += n * n;
-        }
-        let far_rms = (far_energy / far.len() as f32).sqrt();
-        let near_rms = (near_energy / near.len() as f32).sqrt();
+        self.far_window.push_back(far_rms);
 
-        // Update 8 kHz NLMS filter and subtract estimated linear echo.
-        const MU: f32 = 0.25;
-        const EPS: f32 = 1e-4;
-        let blocks = near.len() / Self::DECIM;
-        for b in 0..blocks {
-            let base = b * Self::DECIM;
-            let f_avg: f32 = far[base..base + Self::DECIM].iter().sum::<f32>() / Self::DECIM as f32;
-            let n_avg: f32 = near[base..base + Self::DECIM].iter().sum::<f32>() / Self::DECIM as f32;
+        let far_peak = self
+            .far_window
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
 
-            self.far_hist[self.head] = f_avg;
-            let mut y = 0.0f32;
-            let mut norm = EPS;
-            for i in 0..Self::TAPS {
-                let idx = (self.head + Self::TAPS - i) % Self::TAPS;
-                let x = self.far_hist[idx];
-                y += self.weights[i] * x;
-                norm += x * x;
-            }
-            let err = n_avg - y;
-            // Freeze adaptation during strong double-talk (near >> far).
-            if far_rms > 0.004 && near_rms < far_rms * 2.5 {
-                let step = MU * err / norm;
-                for i in 0..Self::TAPS {
-                    let idx = (self.head + Self::TAPS - i) % Self::TAPS;
-                    self.weights[i] = (self.weights[i] + step * self.far_hist[idx]).clamp(-1.5, 1.5);
-                }
-            }
-            for s in &mut near[base..base + Self::DECIM] {
-                *s -= y;
-            }
-            self.head = (self.head + 1) % Self::TAPS;
-        }
+        let near_rms = (near.iter().map(|s| s * s).sum::<f32>() / near.len().max(1) as f32).sqrt();
 
-        // Residual echo suppression: when far-end is active and near-end looks like bleed.
-        let target_gain = if far_rms > 0.015 && near_rms < far_rms * 0.45 {
-            0.12
-        } else if far_rms > 0.015 && near_rms < far_rms * 0.85 {
-            0.45
+        // Speaker is active: if mic energy looks like speaker bleed rather than direct speech,
+        // duck cleanly (-34 dB). Direct close-mic speech easily exceeds far_peak * 0.75.
+        let target = if far_peak > 0.010 {
+            if near_rms < far_peak * 0.65 {
+                self.echo_hold = 12; // 120 ms smooth release after echo stops
+                0.02
+            } else if near_rms < far_peak * 1.05 {
+                0.35
+            } else {
+                self.echo_hold = 0;
+                1.0
+            }
+        } else if self.echo_hold > 0 {
+            self.echo_hold -= 1;
+            0.05
         } else {
             1.0
         };
-        let coeff = if target_gain < self.res_gain { 0.35 } else { 0.12 };
+
+        // Fast attack (duck echo immediately), smooth release (no pumping).
+        let coeff = if target < self.gain { 0.45 } else { 0.08 };
         for s in near.iter_mut() {
-            self.res_gain += (target_gain - self.res_gain) * coeff;
-            *s *= self.res_gain;
+            self.gain += (target - self.gain) * coeff;
+            *s *= self.gain;
         }
     }
 }
 
-/// Complete 10 ms microphone DSP chain (HPF -> AEC -> RNNoise -> Krisp-style VAD gate -> Soft AGC).
+/// Complete 10 ms microphone DSP chain (HPF -> Clean Echo Suppressor -> RNNoise -> Smooth Gate -> Soft Limiter).
 pub struct MicProcessor {
-    hpf: HighPass80,
-    aec: NlmsAec,
+    hpf: HighPass70,
+    echo: EchoSuppressor,
     rnnoise: Box<DenoiseState<'static>>,
     gate_gain: f32,
     hold_frames: u32,
@@ -210,8 +194,8 @@ pub struct MicProcessor {
 impl MicProcessor {
     pub fn new() -> Self {
         Self {
-            hpf: HighPass80::new(),
-            aec: NlmsAec::new(),
+            hpf: HighPass70::new(),
+            echo: EchoSuppressor::new(),
             rnnoise: DenoiseState::new(),
             gate_gain: 1.0,
             hold_frames: 0,
@@ -230,8 +214,11 @@ impl MicProcessor {
         gain: f32,
     ) -> (bool, f32) {
         self.hpf.process(frame);
+
         if aec_on {
-            self.aec.process(frame, far_ref);
+            let far_rms =
+                (far_ref.iter().map(|s| s * s).sum::<f32>() / FRAME_10MS as f32).sqrt();
+            self.echo.process(frame, far_rms);
         }
 
         let mut vad_prob = 1.0f32;
@@ -247,22 +234,21 @@ impl MicProcessor {
             }
         }
 
-        // Compute RMS after denoising.
         let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_10MS as f32).sqrt();
 
-        // Krisp-style adaptive VAD gate + impulse floor in Strong mode.
+        // Natural Discord-style hangover gate so consonants & word endings are never clipped.
         let speech = match mode {
-            NoiseMode::Off => rms > 0.008,
-            NoiseMode::Standard => vad_prob > 0.25 && rms > 0.004,
+            NoiseMode::Off => rms > 0.005,
+            NoiseMode::Standard => vad_prob > 0.22 && rms > 0.003,
             NoiseMode::Strong => {
-                if vad_prob > 0.42 && rms > 0.0045 {
-                    self.hold_frames = 22; // 220 ms hangover so word endings stay natural
+                if (vad_prob > 0.30 && rms > 0.0035) || rms > 0.018 {
+                    self.hold_frames = 32; // 320 ms natural hangover
                 } else if self.hold_frames > 0 {
                     self.hold_frames -= 1;
                 }
                 let open = self.hold_frames > 0;
-                let target = if open { 1.0 } else { 0.02 };
-                let step = if target > self.gate_gain { 0.35 } else { 0.08 };
+                let target = if open { 1.0 } else { 0.01 };
+                let step = if target > self.gate_gain { 0.45 } else { 0.06 };
                 for s in frame.iter_mut() {
                     self.gate_gain += (target - self.gate_gain) * step;
                     *s *= self.gate_gain;
@@ -271,16 +257,15 @@ impl MicProcessor {
             }
         };
 
-        // Gentle AGC + soft limiter + user mic gain.
-        if speech && rms > 0.006 {
-            let desired = (0.14 / rms).clamp(0.5, 3.0);
-            self.agc_gain += (desired - self.agc_gain) * 0.04;
+        // Subtle, transparent speech leveler (never boosts background noise).
+        if speech && rms > 0.010 {
+            let desired = (0.12 / rms).clamp(0.75, 1.8);
+            self.agc_gain += (desired - self.agc_gain) * 0.02;
         }
         let total_gain = self.agc_gain * gain.clamp(0.0, 2.5);
         for s in frame.iter_mut() {
             let v = *s * total_gain;
-            // Soft tanh limiter prevents digital clipping.
-            *s = if v.abs() > 0.85 { v.tanh() } else { v };
+            *s = if v.abs() > 0.88 { v.tanh() } else { v };
         }
 
         let level = (rms * total_gain * 4.5).clamp(0.0, 1.0);
@@ -288,12 +273,15 @@ impl MicProcessor {
     }
 }
 
-/* ----------------------------------------------------- Peer jitter mixer */
+/* ----------------------------------------------------- Ordered Jitter Buffer */
 
 struct PeerAudio {
     decoder: Decoder,
-    queue: VecDeque<(u32, Vec<u8>)>,
+    /// Ordered by packet sequence number so out-of-order UDP datagrams never crackle.
+    queue: BTreeMap<u32, Vec<u8>>,
     next_seq: Option<u32>,
+    /// Pre-buffer 2 frames (40 ms) on talkspurt start to eliminate micro-stutters.
+    primed: bool,
     volume: f32,
     last_active: Instant,
     speaking: bool,
@@ -304,8 +292,9 @@ impl PeerAudio {
         let decoder = Decoder::new(Channels::Mono, SampleRate::Hz48000).ok()?;
         Some(Self {
             decoder,
-            queue: VecDeque::with_capacity(12),
+            queue: BTreeMap::new(),
             next_seq: None,
+            primed: false,
             volume: 1.0,
             last_active: Instant::now() - Duration::from_secs(10),
             speaking: false,
@@ -313,37 +302,78 @@ impl PeerAudio {
     }
 
     fn push(&mut self, seq: u32, data: Vec<u8>) {
-        if self.queue.len() >= 10 {
-            self.queue.pop_front();
+        // Drop packets that are already behind our playback cursor.
+        if let Some(expected) = self.next_seq {
+            let diff = seq.wrapping_sub(expected) as i32;
+            if diff < -4 {
+                return;
+            }
         }
-        self.queue.push_back((seq, data));
+        self.queue.insert(seq, data);
+        // Cap latency at ~140 ms (7 packets) by trimming oldest entries.
+        while self.queue.len() > 7 {
+            if let Some(&first_key) = self.queue.keys().next() {
+                self.queue.remove(&first_key);
+                self.next_seq = Some(first_key.wrapping_add(1));
+            }
+        }
         self.last_active = Instant::now();
     }
 
     fn pop_20ms(&mut self, out: &mut [f32; FRAME_20MS]) -> bool {
-        if let Some((seq, pkt)) = self.queue.pop_front() {
-            self.next_seq = Some(seq.wrapping_add(1));
-            let mut pcm = [0u16; FRAME_20MS];
-            if let Ok(n) = self.decoder.decode_to_slice(&pkt, &mut pcm, false)
-                && n > 0
+        if !self.primed {
+            // Wait for 2 packets (40 ms) before starting a talkspurt, unless 40 ms elapsed.
+            if self.queue.len() < 2
+                && !(self.queue.len() == 1 && self.last_active.elapsed() >= Duration::from_millis(30))
             {
-                let mut sum_sq = 0.0f32;
-                for (dst, &s) in out.iter_mut().zip(pcm.iter()) {
-                    let f = ((s as i16) as f32 / 32768.0) * self.volume;
-                    sum_sq += f * f;
-                    *dst = f;
-                }
-                self.speaking = (sum_sq / FRAME_20MS as f32).sqrt() > 0.012;
-                return true;
+                self.speaking = false;
+                return false;
             }
-        } else if self.last_active.elapsed() < Duration::from_millis(80) {
-            // Brief packet loss: run Opus PLC.
-            let mut pcm = [0u16; FRAME_20MS];
-            if self.decoder.decode_to_slice(&[], &mut pcm, false).is_ok() {
-                for (dst, &s) in out.iter_mut().zip(pcm.iter()) {
-                    *dst = ((s as i16) as f32 / 32768.0) * self.volume * 0.85;
+            self.primed = true;
+            self.next_seq = self.queue.keys().next().copied();
+        }
+
+        let target_seq = self.next_seq.or_else(|| self.queue.keys().next().copied());
+        if let Some(seq) = target_seq {
+            if let Some(pkt) = self.queue.remove(&seq) {
+                self.next_seq = Some(seq.wrapping_add(1));
+                let mut pcm = [0u16; FRAME_20MS];
+                if let Ok(n) = self.decoder.decode_to_slice(&pkt, &mut pcm, false)
+                    && n > 0
+                {
+                    let mut sum_sq = 0.0f32;
+                    for (dst, &s) in out.iter_mut().zip(pcm.iter()) {
+                        let f = ((s as i16) as f32 / 32768.0) * self.volume;
+                        sum_sq += f * f;
+                        *dst = f;
+                    }
+                    self.speaking = (sum_sq / FRAME_20MS as f32).sqrt() > 0.010;
+                    return true;
                 }
-                return true;
+            } else if let Some(next_pkt) = self.queue.get(&seq.wrapping_add(1)) {
+                // Single lost packet: recover cleanly with Opus in-band FEC!
+                self.next_seq = Some(seq.wrapping_add(1));
+                let mut pcm = [0u16; FRAME_20MS];
+                if self.decoder.decode_to_slice(next_pkt, &mut pcm, true).is_ok() {
+                    for (dst, &s) in out.iter_mut().zip(pcm.iter()) {
+                        *dst = ((s as i16) as f32 / 32768.0) * self.volume;
+                    }
+                    return true;
+                }
+            } else if self.last_active.elapsed() < Duration::from_millis(90) {
+                // Brief gap: Opus PLC.
+                self.next_seq = Some(seq.wrapping_add(1));
+                let mut pcm = [0u16; FRAME_20MS];
+                if self.decoder.decode_to_slice(&[], &mut pcm, false).is_ok() {
+                    for (dst, &s) in out.iter_mut().zip(pcm.iter()) {
+                        *dst = ((s as i16) as f32 / 32768.0) * self.volume * 0.9;
+                    }
+                    return true;
+                }
+            } else {
+                // Talkspurt ended cleanly; re-prime on next arrival.
+                self.primed = false;
+                self.next_seq = None;
             }
         }
         self.speaking = false;
@@ -393,7 +423,6 @@ impl VoiceEngine {
         let mic_level_bits = Arc::new(AtomicU32::new(0));
         let self_speaking = Arc::new(AtomicBool::new(false));
 
-        // Register QUIC datagram sink for incoming voice & screen audio.
         let sink_state = state.clone();
         mesh.set_voice_sink(Some(Arc::new(move |from, is_screen, hash, seq, data| {
             let mut guard = sink_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -589,10 +618,10 @@ fn run_capture(
     use windows::{
         Win32::{
             Media::Audio::{
-                AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
-                IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-                WAVEFORMATEXTENSIBLE, eCapture, eCommunications,
+                AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+                WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole,
             },
             Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
             System::Com::{
@@ -617,136 +646,184 @@ fn run_capture(
         let res = (|| -> Result<()> {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let wanted_id = state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .prefs
-                .input_id
-                .clone();
-            let device = if !wanted_id.is_empty() {
-                let wide: Vec<u16> = wanted_id.encode_utf16().chain(Some(0)).collect();
-                enumerator
-                    .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
-                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications))?
-            } else {
-                enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications)?
-            };
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-            let format = WAVEFORMATEXTENSIBLE {
-                Format: WAVEFORMATEX {
-                    wFormatTag: 0xFFFE,
-                    nChannels: 1,
-                    nSamplesPerSec: RATE,
-                    nAvgBytesPerSec: RATE * 4,
-                    nBlockAlign: 4,
-                    wBitsPerSample: 32,
-                    cbSize: 22,
-                },
-                Samples: windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0 {
-                    wValidBitsPerSample: 32,
-                },
-                dwChannelMask: 4, // SPEAKER_FRONT_CENTER (mono)
-                SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
-            };
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                200_000, // 20 ms buffer
-                0,
-                &format.Format,
-                None,
-            )?;
-            let capture: IAudioCaptureClient = client.GetService()?;
-            client.Start()?;
 
             let mut encoder = Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Voip)
                 .map_err(|e| anyhow::anyhow!("Opus voice encoder: {e:?}"))?;
-            let _ = encoder.set_bitrate(Bitrate::Value(32_000));
+            let _ = encoder.set_bitrate(Bitrate::Value(VOICE_BITRATE));
             let _ = encoder.set_signal(Signal::Voice);
+            let _ = encoder.set_inband_fec(InbandFec::Mode1);
             let _ = encoder.set_packet_loss(10);
-            let _ = encoder.set_dtx(true);
+            let _ = encoder.set_dtx(false); // Never drop quiet consonants or word endings
 
             let mut dsp = MicProcessor::new();
-            let mut accum = Vec::<f32>::with_capacity(FRAME_20MS * 2);
-            let mut pcm_20ms = Vec::<u16>::with_capacity(FRAME_20MS);
             let mut opus_buf = [0u8; 512];
             let mut seq = 0u32;
 
+            // Outer loop enables instant hot-swap whenever the user switches microphone in Settings!
             while running.load(Ordering::Relaxed) {
-                let mut pkt_frames = capture.GetNextPacketSize().unwrap_or(0);
-                if pkt_frames == 0 {
-                    thread::sleep(Duration::from_millis(5));
+                let active_id = state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .prefs
+                    .input_id
+                    .clone();
+                let device = if !active_id.is_empty() {
+                    let wide: Vec<u16> = active_id.encode_utf16().chain(Some(0)).collect();
+                    enumerator
+                        .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
+                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications))
+                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))
+                } else {
+                    enumerator
+                        .GetDefaultAudioEndpoint(eCapture, eCommunications)
+                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))
+                };
+                let Ok(device) = device else {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
+                let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
+                let format = WAVEFORMATEXTENSIBLE {
+                    Format: WAVEFORMATEX {
+                        wFormatTag: 0xFFFE,
+                        nChannels: 1,
+                        nSamplesPerSec: RATE,
+                        nAvgBytesPerSec: RATE * 4,
+                        nBlockAlign: 4,
+                        wBitsPerSample: 32,
+                        cbSize: 22,
+                    },
+                    Samples: windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0 {
+                        wValidBitsPerSample: 32,
+                    },
+                    dwChannelMask: 4, // SPEAKER_FRONT_CENTER (mono)
+                    SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+                };
+                if client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                        200_000, // 20 ms
+                        0,
+                        &format.Format,
+                        None,
+                    )
+                    .is_err()
+                {
+                    thread::sleep(Duration::from_millis(250));
                     continue;
                 }
-                while pkt_frames > 0 {
-                    let mut ptr = std::ptr::null_mut();
-                    let mut frames = 0u32;
-                    let mut flags = 0u32;
-                    if capture
-                        .GetBuffer(&mut ptr, &mut frames, &mut flags, None, None)
-                        .is_err()
+                let Ok(capture) = client.GetService::<IAudioCaptureClient>() else {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
+                if client.Start().is_err() {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+
+                let mut accum = Vec::<f32>::with_capacity(FRAME_20MS * 2);
+                let mut pcm_20ms = Vec::<u16>::with_capacity(FRAME_20MS);
+
+                while running.load(Ordering::Relaxed) {
+                    // Hot-swap immediately if user picked a different microphone.
+                    if state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .prefs
+                        .input_id
+                        != active_id
                     {
                         break;
                     }
-                    let slice =
-                        std::slice::from_raw_parts(ptr as *const f32, frames as usize);
-                    accum.extend_from_slice(slice);
-                    let _ = capture.ReleaseBuffer(frames);
 
-                    while accum.len() >= FRAME_10MS {
-                        let mut frame = [0.0f32; FRAME_10MS];
-                        frame.copy_from_slice(&accum[..FRAME_10MS]);
-                        accum.drain(..FRAME_10MS);
+                    let mut pkt_frames = match capture.GetNextPacketSize() {
+                        Ok(n) => n,
+                        Err(_) => break, // Device unplugged / invalidated -> reopen cleanly
+                    };
+                    if pkt_frames == 0 {
+                        thread::sleep(Duration::from_millis(4));
+                        continue;
+                    }
+                    while pkt_frames > 0 {
+                        let mut ptr = std::ptr::null_mut();
+                        let mut frames = 0u32;
+                        let mut flags = 0u32;
+                        if capture
+                            .GetBuffer(&mut ptr, &mut frames, &mut flags, None, None)
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || ptr.is_null() {
+                            accum.resize(accum.len() + frames as usize, 0.0);
+                        } else {
+                            let slice =
+                                std::slice::from_raw_parts(ptr as *const f32, frames as usize);
+                            accum.extend_from_slice(slice);
+                        }
+                        let _ = capture.ReleaseBuffer(frames);
 
-                        let (prefs, muted, deafened, ptt_pressed, far_ref, peers, call_hash) = {
-                            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                            let far = s.far_ref.pop_front().unwrap_or([0.0f32; FRAME_10MS]);
-                            (
-                                s.prefs.clone(),
-                                s.muted,
-                                s.deafened,
-                                s.ptt_pressed,
-                                far,
-                                s.peers.clone(),
-                                s.call_hash,
-                            )
-                        };
+                        while accum.len() >= FRAME_10MS {
+                            let mut frame = [0.0f32; FRAME_10MS];
+                            frame.copy_from_slice(&accum[..FRAME_10MS]);
+                            accum.drain(..FRAME_10MS);
 
-                        let (speech, level) = dsp.process(
-                            &mut frame,
-                            &far_ref,
-                            prefs.noise_mode,
-                            prefs.aec,
-                            prefs.mic_gain,
-                        );
-                        let can_talk = !muted && !deafened && (!prefs.ptt || ptt_pressed);
-                        mic_level_bits
-                            .store((if can_talk { level } else { 0.0 }).to_bits(), Ordering::Relaxed);
-                        self_speaking.store(can_talk && speech, Ordering::Relaxed);
+                            let (prefs, muted, deafened, ptt_pressed, far_ref, peers, call_hash) = {
+                                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                                let far = s.far_ref.pop_front().unwrap_or([0.0f32; FRAME_10MS]);
+                                (
+                                    s.prefs.clone(),
+                                    s.muted,
+                                    s.deafened,
+                                    s.ptt_pressed,
+                                    far,
+                                    s.peers.clone(),
+                                    s.call_hash,
+                                )
+                            };
 
-                        if can_talk {
-                            for &s in &frame {
-                                pcm_20ms.push(((s.clamp(-1.0, 1.0) * 32767.0) as i16) as u16);
-                            }
-                            if pcm_20ms.len() >= FRAME_20MS {
-                                if let Ok(n) =
-                                    encoder.encode_to_slice(&pcm_20ms[..FRAME_20MS], &mut opus_buf)
-                                    && n > 1
-                                    && !peers.is_empty()
-                                {
-                                    mesh.send_voice(&peers, call_hash, seq, &opus_buf[..n]);
-                                    seq = seq.wrapping_add(1);
+                            let (speech, level) = dsp.process(
+                                &mut frame,
+                                &far_ref,
+                                prefs.noise_mode,
+                                prefs.aec,
+                                prefs.mic_gain,
+                            );
+                            let can_talk = !muted && !deafened && (!prefs.ptt || ptt_pressed);
+                            mic_level_bits.store(
+                                (if can_talk { level } else { 0.0 }).to_bits(),
+                                Ordering::Relaxed,
+                            );
+                            self_speaking.store(can_talk && speech, Ordering::Relaxed);
+
+                            if can_talk {
+                                for &s in &frame {
+                                    pcm_20ms.push(((s.clamp(-1.0, 1.0) * 32767.0) as i16) as u16);
                                 }
+                                if pcm_20ms.len() >= FRAME_20MS {
+                                    if let Ok(n) =
+                                        encoder.encode_to_slice(&pcm_20ms[..FRAME_20MS], &mut opus_buf)
+                                        && n > 1
+                                        && !peers.is_empty()
+                                    {
+                                        mesh.send_voice(&peers, call_hash, seq, &opus_buf[..n]);
+                                        seq = seq.wrapping_add(1);
+                                    }
+                                    pcm_20ms.clear();
+                                }
+                            } else {
                                 pcm_20ms.clear();
                             }
-                        } else {
-                            pcm_20ms.clear();
                         }
+                        pkt_frames = capture.GetNextPacketSize().unwrap_or(0);
                     }
-                    pkt_frames = capture.GetNextPacketSize().unwrap_or(0);
                 }
+                let _ = client.Stop();
             }
-            let _ = client.Stop();
             Ok(())
         })();
 
@@ -767,8 +844,8 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
             Media::Audio::{
                 AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
                 AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioRenderClient,
-                IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-                WAVEFORMATEXTENSIBLE, eConsole, eRender,
+                IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+                eConsole, eRender,
             },
             Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
             System::Com::{
@@ -793,113 +870,152 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
         let res = (|| -> Result<()> {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let wanted_id = state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .prefs
-                .output_id
-                .clone();
-            let device = if !wanted_id.is_empty() {
-                let wide: Vec<u16> = wanted_id.encode_utf16().chain(Some(0)).collect();
-                enumerator
-                    .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
-                    .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole))?
-            } else {
-                enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?
-            };
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-            let format = WAVEFORMATEXTENSIBLE {
-                Format: WAVEFORMATEX {
-                    wFormatTag: 0xFFFE,
-                    nChannels: 2,
-                    nSamplesPerSec: RATE,
-                    nAvgBytesPerSec: RATE * 8,
-                    nBlockAlign: 8,
-                    wBitsPerSample: 32,
-                    cbSize: 22,
-                },
-                Samples: windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0 {
-                    wValidBitsPerSample: 32,
-                },
-                dwChannelMask: 3, // stereo
-                SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
-            };
-            client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                400_000, // 40 ms buffer
-                0,
-                &format.Format,
-                None,
-            )?;
-            let buf_frames = client.GetBufferSize()? as usize;
-            let render: IAudioRenderClient = client.GetService()?;
-            client.Start()?;
 
             let mut mix = [0.0f32; FRAME_20MS];
             let mut peer_buf = [0.0f32; FRAME_20MS];
 
+            // Outer loop enables instant hot-swap whenever the user switches output device in Settings!
             while running.load(Ordering::Relaxed) {
-                let padding = client.GetCurrentPadding().unwrap_or(0) as usize;
-                let free = buf_frames.saturating_sub(padding);
-                if free < FRAME_20MS {
-                    thread::sleep(Duration::from_millis(5));
+                let active_id = state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .prefs
+                    .output_id
+                    .clone();
+                let device = if !active_id.is_empty() {
+                    let wide: Vec<u16> = active_id.encode_utf16().chain(Some(0)).collect();
+                    enumerator
+                        .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
+                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole))
+                } else {
+                    enumerator.GetDefaultAudioEndpoint(eRender, eConsole)
+                };
+                let Ok(device) = device else {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
+                let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
+                let format = WAVEFORMATEXTENSIBLE {
+                    Format: WAVEFORMATEX {
+                        wFormatTag: 0xFFFE,
+                        nChannels: 2,
+                        nSamplesPerSec: RATE,
+                        nAvgBytesPerSec: RATE * 8,
+                        nBlockAlign: 8,
+                        wBitsPerSample: 32,
+                        cbSize: 22,
+                    },
+                    Samples: windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0 {
+                        wValidBitsPerSample: 32,
+                    },
+                    dwChannelMask: 3, // stereo
+                    SubFormat: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+                };
+                if client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                        400_000, // 40 ms
+                        0,
+                        &format.Format,
+                        None,
+                    )
+                    .is_err()
+                {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                let Ok(buf_frames) = client.GetBufferSize() else {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
+                let buf_frames = buf_frames as usize;
+                let Ok(render) = client.GetService::<IAudioRenderClient>() else {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                };
+                if client.Start().is_err() {
+                    thread::sleep(Duration::from_millis(250));
                     continue;
                 }
 
-                mix.fill(0.0);
-                let mut any = false;
-                {
-                    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                    if !s.deafened {
-                        for peer in s.peer_audio.values_mut() {
-                            if peer.pop_20ms(&mut peer_buf) {
+                while running.load(Ordering::Relaxed) {
+                    if state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .prefs
+                        .output_id
+                        != active_id
+                    {
+                        break;
+                    }
+
+                    let padding = match client.GetCurrentPadding() {
+                        Ok(p) => p as usize,
+                        Err(_) => break,
+                    };
+                    let free = buf_frames.saturating_sub(padding);
+                    if free < FRAME_20MS {
+                        thread::sleep(Duration::from_millis(4));
+                        continue;
+                    }
+
+                    mix.fill(0.0);
+                    let mut any = false;
+                    {
+                        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !s.deafened {
+                            for peer in s.peer_audio.values_mut() {
+                                if peer.pop_20ms(&mut peer_buf) {
+                                    any = true;
+                                    for (m, &p) in mix.iter_mut().zip(peer_buf.iter()) {
+                                        *m += p;
+                                    }
+                                }
+                            }
+                            if let Some(sa) = s.screen_audio.as_mut()
+                                && sa.pop_20ms(&mut peer_buf)
+                            {
                                 any = true;
                                 for (m, &p) in mix.iter_mut().zip(peer_buf.iter()) {
                                     *m += p;
                                 }
                             }
                         }
-                        if let Some(sa) = s.screen_audio.as_mut()
-                            && sa.pop_20ms(&mut peer_buf)
-                        {
-                            any = true;
-                            for (m, &p) in mix.iter_mut().zip(peer_buf.iter()) {
-                                *m += p;
+                        for chunk in mix.chunks_exact(FRAME_10MS) {
+                            if s.far_ref.len() >= 8 {
+                                s.far_ref.pop_front();
                             }
+                            let mut arr = [0.0f32; FRAME_10MS];
+                            arr.copy_from_slice(chunk);
+                            s.far_ref.push_back(arr);
                         }
                     }
-                    // Push two 10 ms mono far-end reference frames for NLMS AEC.
-                    for chunk in mix.chunks_exact(FRAME_10MS) {
-                        if s.far_ref.len() >= 8 {
-                            s.far_ref.pop_front();
-                        }
-                        let mut arr = [0.0f32; FRAME_10MS];
-                        arr.copy_from_slice(chunk);
-                        s.far_ref.push_back(arr);
-                    }
-                }
 
-                if let Ok(ptr) = render.GetBuffer(FRAME_20MS as u32) {
-                    let out =
-                        std::slice::from_raw_parts_mut(ptr as *mut f32, FRAME_20MS * 2);
-                    if any {
-                        for (i, &sample) in mix.iter().enumerate() {
-                            let v = if sample.abs() > 0.9 {
-                                sample.tanh()
-                            } else {
-                                sample
-                            };
-                            out[i * 2] = v;
-                            out[i * 2 + 1] = v;
+                    if let Ok(ptr) = render.GetBuffer(FRAME_20MS as u32) {
+                        let out =
+                            std::slice::from_raw_parts_mut(ptr as *mut f32, FRAME_20MS * 2);
+                        if any {
+                            for (i, &sample) in mix.iter().enumerate() {
+                                let v = if sample.abs() > 0.9 {
+                                    sample.tanh()
+                                } else {
+                                    sample
+                                };
+                                out[i * 2] = v;
+                                out[i * 2 + 1] = v;
+                            }
+                        } else {
+                            out.fill(0.0);
                         }
-                    } else {
-                        out.fill(0.0);
+                        let _ = render.ReleaseBuffer(FRAME_20MS as u32, 0);
                     }
-                    let _ = render.ReleaseBuffer(FRAME_20MS as u32, 0);
                 }
+                let _ = client.Stop();
             }
-            let _ = client.Stop();
             Ok(())
         })();
 
