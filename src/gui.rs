@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.2";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.2";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.3";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.3";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -1073,6 +1073,21 @@ impl App {
         );
     }
 
+    fn canonical_call_id(&self, chat_id: &str) -> String {
+        if let Some(short) = chat_id.strip_prefix("dm:")
+            && let Some((_, peer_key)) = self.friend(short)
+        {
+            let a = friends::short_id(&self.identity.public);
+            let b = friends::short_id(&peer_key);
+            return if a <= b {
+                format!("call:dm:{a}:{b}")
+            } else {
+                format!("call:dm:{b}:{a}")
+            };
+        }
+        format!("call:{chat_id}")
+    }
+
     fn start_call(&mut self, chat_id: String, view: &WebView) -> Result<()> {
         self.stop_active_call();
         if self
@@ -1086,7 +1101,7 @@ impl App {
             toast(view, "P2P-сеть недоступна.")?;
             return Ok(());
         };
-        let call_id = format!("call:{chat_id}");
+        let call_id = self.canonical_call_id(&chat_id);
         let call_hash = call_id_hash(&call_id);
         let title = self.chat_title(&chat_id);
         let voice = VoiceEngine::start(mesh.clone(), call_hash, self.voice_prefs.clone());
@@ -1467,32 +1482,40 @@ impl App {
                     mesh.connect(from, addrs, cert_fp);
                 }
                 self.knock_peer(from, None, None);
-                if let Some(cid) = chat_id
+                if let Some(raw_cid) = chat_id
                     && call_id.is_some()
-                    && self.active_call.as_ref().is_none_or(|c| c.chat_id != cid)
                 {
-                    let who = self.peer_name(&from);
-                    let title = self.chat_title(&cid);
-                    let now = friends::now();
-                    let msg = ChatMessage {
-                        id: format!("call-{}", Uuid::new_v4().simple()),
-                        chat_id: cid.clone(),
-                        sender: friends::short_id(&from),
-                        sender_name: who.clone(),
-                        ts: now,
-                        kind: "call".into(),
-                        body: format!("{who} начал звонок"),
-                        meta: Some(cid.clone()),
+                    // For 1:1 DMs, the sender's chat_id is `dm:<my_id>`, so map it to
+                    // our local DM chat with the sender (`dm:<sender_id>`).
+                    let cid = if raw_cid.starts_with("grp:") {
+                        raw_cid
+                    } else {
+                        dm_chat_id(&from)
                     };
-                    let _ = self.chat.insert_message(&msg);
-                    self.incoming_call = Some(IncomingCallView {
-                        chat_id: cid,
-                        from_name: who.clone(),
-                        title,
-                        at: now,
-                    });
-                    self.attention = true;
-                    toast(view, &format!("{who} зовёт в звонок"))?;
+                    if self.active_call.as_ref().is_none_or(|c| c.chat_id != cid) {
+                        let who = self.peer_name(&from);
+                        let title = self.chat_title(&cid);
+                        let now = friends::now();
+                        let msg = ChatMessage {
+                            id: format!("call-{}", Uuid::new_v4().simple()),
+                            chat_id: cid.clone(),
+                            sender: friends::short_id(&from),
+                            sender_name: who.clone(),
+                            ts: now,
+                            kind: "call".into(),
+                            body: format!("{who} начал звонок"),
+                            meta: Some(cid.clone()),
+                        };
+                        let _ = self.chat.insert_message(&msg);
+                        self.incoming_call = Some(IncomingCallView {
+                            chat_id: cid,
+                            from_name: who.clone(),
+                            title,
+                            at: now,
+                        });
+                        self.attention = true;
+                        toast(view, &format!("{who} зовёт в звонок"))?;
+                    }
                 }
             }
             Message::Chat { .. }
@@ -2543,7 +2566,7 @@ impl App {
                                 if self
                                     .incoming_call
                                     .as_ref()
-                                    .is_some_and(|ic| format!("call:{}", ic.chat_id) == call_id)
+                                    .is_some_and(|ic| self.canonical_call_id(&ic.chat_id) == call_id)
                                 {
                                     self.incoming_call = None;
                                     structural = true;

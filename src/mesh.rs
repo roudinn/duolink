@@ -176,9 +176,21 @@ impl PeerMesh {
         );
         let cert_fp: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
         let socket = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        socket.set_nonblocking(true)?;
         let local_port = socket.local_addr()?.port();
-        let initial_candidates = vec![format!("127.0.0.1:{local_port}")];
+        // Discover LAN + real external STUN port directly on Quinn's UDP socket BEFORE
+        // switching it to non-blocking mode and handing it to Quinn (keeps Windows FIONBIO
+        // safe AND ensures the router's NAT mapping & external port match Quinn's socket!).
+        let mut initial_candidates: Vec<String> = crate::tunnel::discover_mesh_candidates(&socket)
+            .into_iter()
+            .map(|a| a.to_string())
+            .collect();
+        let loopback = format!("127.0.0.1:{local_port}");
+        if !initial_candidates.contains(&loopback) {
+            initial_candidates.push(loopback);
+        }
+        initial_candidates.dedup();
+        socket.set_read_timeout(None)?;
+        socket.set_nonblocking(true)?;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -209,26 +221,6 @@ impl PeerMesh {
             events_tx,
             wake,
         });
-
-        // Discover LAN + STUN candidates on a separate probe socket (never mutate Quinn's
-        // non-blocking socket mode on Windows, where FIONBIO is per kernel socket object).
-        let disc_shared = shared.clone();
-        thread::Builder::new()
-            .name("duolink-mesh-stun".into())
-            .spawn(move || {
-                if let Ok(probe_sock) = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
-                    let list = crate::tunnel::discover_mesh_candidates(&probe_sock);
-                    let mut strings: Vec<String> = list
-                        .into_iter()
-                        .map(|a| SocketAddrV4::new(*a.ip(), local_port).to_string())
-                        .collect();
-                    strings.dedup();
-                    if !strings.is_empty() {
-                        *disc_shared.candidates.lock().unwrap_or_else(|e| e.into_inner()) = strings;
-                    }
-                }
-            })
-            .ok();
 
         let accept_ep = endpoint.clone();
         let accept_shared = shared.clone();
@@ -335,33 +327,40 @@ impl PeerMesh {
             return;
         }
         let Some(rt) = &self.runtime else { return };
-        let ep = self.endpoint.clone();
-        let shared = self.shared.clone();
-        rt.spawn(async move {
-            let Ok(client_cfg) = build_client_config(peer_fp) else {
-                return;
-            };
-            for addr in parsed {
-                if shared
-                    .peers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&peer)
-                    .is_some_and(|e| e.conn.close_reason().is_none())
-                {
-                    return;
-                }
-                let Ok(connecting) = ep.connect_with(client_cfg.clone(), addr, "duolink") else {
-                    continue;
-                };
-                if let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(3), connecting).await
-                {
-                    if handle_client_connection(shared.clone(), conn, peer, peer_fp).await {
+        // Race all candidates in parallel (Happy Eyeballs + simultaneous UDP hole punching)
+        // with a quick retry so both peers' NAT mappings meet instead of blocking 3s per LAN IP.
+        let Ok(client_cfg) = build_client_config(peer_fp) else {
+            return;
+        };
+        for addr in parsed {
+            let ep = self.endpoint.clone();
+            let shared = self.shared.clone();
+            let cfg = client_cfg.clone();
+            rt.spawn(async move {
+                for attempt in 0..2 {
+                    if shared
+                        .peers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&peer)
+                        .is_some_and(|e| e.conn.close_reason().is_none())
+                    {
                         return;
                     }
+                    if let Ok(connecting) = ep.connect_with(cfg.clone(), addr, "duolink")
+                        && let Ok(Ok(conn)) =
+                            tokio::time::timeout(Duration::from_secs(4), connecting).await
+                    {
+                        if handle_client_connection(shared.clone(), conn, peer, peer_fp).await {
+                            return;
+                        }
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     /// Sends a control/chat/file/call packet over an active P2P QUIC link.
