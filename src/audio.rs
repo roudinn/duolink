@@ -651,6 +651,7 @@ impl Jitter {
     }
 }
 
+#[allow(dead_code)]
 fn newer_packet(sequence: u32, last: u32) -> bool {
     let distance = sequence.wrapping_sub(last);
     distance != 0 && distance <= u32::MAX / 2

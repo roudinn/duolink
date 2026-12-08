@@ -6,9 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.1">
-  <script src="/i18n.js?v=1.16.1" defer></script>
-  <script src="/app.js?v=1.16.1" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.2">
+  <script src="/i18n.js?v=1.16.2" defer></script>
+  <script src="/sounds.js?v=1.16.2" defer></script>
+  <script src="/app.js?v=1.16.2" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -97,6 +98,19 @@
     </aside>
 
     <main>
+      <div id="incoming-call" class="incoming-call" hidden>
+        <div class="incoming-call-who">
+          <span class="dot live pulse"></span>
+          <div class="incoming-call-text">
+            <b id="incoming-call-name"></b>
+            <small id="incoming-call-sub">Входящий звонок…</small>
+          </div>
+        </div>
+        <div class="incoming-call-actions">
+          <button type="button" class="btn small primary" data-action="accept_call">Принять</button>
+          <button type="button" class="btn small danger-btn" data-action="decline_call">Отклонить</button>
+        </div>
+      </div>
       <div id="invites" class="view notices" aria-label="Приглашения" hidden></div>
 
       <!-- Chat / Voice / 1080p60 Screen Share -->
@@ -127,7 +141,8 @@
           <div id="call-grid" class="call-grid"></div>
           <div class="call-controls">
             <button type="button" id="call-mute" class="round" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
-            <button type="button" id="call-screen" class="round" data-action="call_toggle_screen" title="Демка экрана 1080p60" aria-label="Демка экрана"><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
+            <button type="button" id="call-deafen" class="round" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
+            <button type="button" id="call-screen" class="round" data-action="open_screen_picker" title="Демка экрана или игры" aria-label="Демка экрана"><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
             <button type="button" id="call-noise" class="round" data-action="toggle_noise_quick" title="Шумодав (как Krisp)" aria-label="Шумодав"><svg aria-hidden="true"><use href="#i-spark"/></svg></button>
             <button type="button" class="round danger" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
           </div>
@@ -205,6 +220,46 @@
       </section>
     </main>
   </div>
+
+  <dialog id="screen-picker" aria-labelledby="screen-picker-title">
+    <div class="settings-panel">
+      <header>
+        <h2 id="screen-picker-title">Демка экрана</h2>
+        <button type="button" class="round" data-action="close_screen_picker" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+      </header>
+      <div class="sheet">
+        <div class="picker-tabs" role="tablist">
+          <button type="button" id="picker-tab-window" class="picker-tab is-active" data-action="picker_tab" data-id="window">Приложения и игры</button>
+          <button type="button" id="picker-tab-screen" class="picker-tab" data-action="picker_tab" data-id="screen">Экраны</button>
+        </div>
+        <div id="picker-list" class="picker-grid"></div>
+        <div class="group">
+          <div class="row">
+            <span class="label">Разрешение</span>
+            <div class="pill-group">
+              <button type="button" class="pill is-active" data-action="picker_res" data-id="1080">1080p</button>
+              <button type="button" class="pill" data-action="picker_res" data-id="720">720p</button>
+            </div>
+          </div>
+          <div class="row">
+            <span class="label">Кадры</span>
+            <div class="pill-group">
+              <button type="button" class="pill is-active" data-action="picker_fps" data-id="60">60 FPS</button>
+              <button type="button" class="pill" data-action="picker_fps" data-id="30">30 FPS</button>
+            </div>
+          </div>
+          <label class="row">
+            <span class="row-text"><span class="label">Передавать звук</span><small>Звук игры и системы без эха голоса</small></span>
+            <input id="picker-audio" type="checkbox" role="switch" checked>
+          </label>
+        </div>
+        <div class="picker-actions">
+          <button type="button" id="picker-stop" class="btn danger-btn block" data-action="stop_screen_share" hidden>Остановить демку</button>
+          <button type="button" id="picker-start" class="btn primary block" data-action="start_screen_share">Начать трансляцию</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
 
   <dialog id="group-modal" aria-labelledby="group-modal-title">
     <form id="group-form" class="settings-panel">
@@ -294,6 +349,7 @@
         <div class="group">
           <div class="row"><span class="label">Планирование GPU</span><button type="button" class="btn small" data-action="graphics" aria-label="Открыть настройки графики Windows">Открыть</button></div>
           <div id="network-row" class="row"><span class="row-text"><span class="label">UDP</span><small id="network-note"></small></span><button type="button" id="network-check" class="btn small" data-action="check_network">Проверить ещё раз</button></div>
+          <label class="row"><span class="row-text"><span class="label">Звуки интерфейса</span><small>Звонки, мут, демка и сообщения</small></span><input id="ui-sounds" type="checkbox" role="switch" checked></label>
           <label id="discord-row" class="row" hidden><span class="row-text"><span class="label">Статус в Discord</span><small>Только число игроков, без имён</small></span><input id="discord" type="checkbox" role="switch"></label>
           <label class="row"><span class="label">Запускать с Windows</span><input id="autostart" type="checkbox" role="switch"></label>
           <div class="row"><span class="label">Журналы</span><button type="button" class="btn small" data-action="logs" aria-label="Открыть журналы">Открыть</button></div>

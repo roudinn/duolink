@@ -510,10 +510,30 @@ function renderFriends(next) {
 let screenSocket = null;
 let screenDecoder = null;
 let activeScreenUrl = null;
+let activeScreenCodec = null;
 let screenNeedKeyframe = true;
+
+function extractAvcCodecFromAnnexB(data) {
+  for (let i = 0; i + 7 < data.length; i++) {
+    if (data[i] === 0 && data[i + 1] === 0) {
+      let nal = -1;
+      if (data[i + 2] === 1) nal = i + 3;
+      else if (data[i + 2] === 0 && data[i + 3] === 1) nal = i + 4;
+      if (nal >= 0 && nal + 3 < data.length) {
+        if ((data[nal] & 0x1f) === 7) {
+          const hex = (b) => b.toString(16).padStart(2, "0").toUpperCase();
+          return `avc1.${hex(data[nal + 1])}${hex(data[nal + 2])}${hex(data[nal + 3])}`;
+        }
+        i = nal;
+      }
+    }
+  }
+  return null;
+}
 
 function stopScreenPlayer() {
   activeScreenUrl = null;
+  activeScreenCodec = null;
   if (screenSocket) {
     try { screenSocket.close(); } catch {}
     screenSocket = null;
@@ -525,6 +545,26 @@ function stopScreenPlayer() {
   screenNeedKeyframe = true;
 }
 
+function configureScreenDecoder(codec, width, height) {
+  if (!screenDecoder || screenDecoder.state === "closed") return false;
+  for (const hw of ["prefer-hardware", "no-preference"]) {
+    try {
+      screenDecoder.configure({
+        codec,
+        codedWidth: width || 1920,
+        codedHeight: height || 1080,
+        hardwareAcceleration: hw,
+        optimizeForLatency: true,
+      });
+      activeScreenCodec = codec;
+      return true;
+    } catch {
+      // try next acceleration mode
+    }
+  }
+  return false;
+}
+
 function ensureScreenPlayer(url, width, height) {
   if (!url) {
     stopScreenPlayer();
@@ -533,14 +573,17 @@ function ensureScreenPlayer(url, width, height) {
   if (activeScreenUrl === url && screenSocket && screenSocket.readyState <= 1) return;
   stopScreenPlayer();
   activeScreenUrl = url;
-  if (typeof VideoDecoder === "undefined") return;
+  if (typeof VideoDecoder === "undefined") {
+    toast(tr("Видеодекодер WebCodecs недоступен."));
+    return;
+  }
 
   const canvas = $("screen-canvas");
   const ctx = canvas.getContext("2d");
   canvas.width = width || 1920;
   canvas.height = height || 1080;
 
-  screenDecoder = new VideoDecoder({
+  const createDecoder = () => new VideoDecoder({
     output(frame) {
       if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
         canvas.width = frame.displayWidth;
@@ -551,26 +594,40 @@ function ensureScreenPlayer(url, width, height) {
     },
     error() {
       screenNeedKeyframe = true;
+      activeScreenCodec = null;
     },
   });
-  screenDecoder.configure({
-    codec: "avc1.42E028",
-    hardwareAcceleration: "prefer-hardware",
-    optimizeForLatency: true,
-  });
+  screenDecoder = createDecoder();
 
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
   ws.onmessage = (ev) => {
-    if (!screenDecoder || screenDecoder.state !== "configured") return;
     const buf = new Uint8Array(ev.data);
     if (buf.length <= 13) return;
     const key = (buf[0] & 1) !== 0;
-    if (screenNeedKeyframe && !key) return;
-    screenNeedKeyframe = false;
     const viewData = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     const tsMs = Number(viewData.getBigUint64(1, false));
+    const frameW = viewData.getUint16(9, false) || width || 1920;
+    const frameH = viewData.getUint16(11, false) || height || 1080;
     const nal = buf.subarray(13);
+
+    if (!screenDecoder || screenDecoder.state === "closed") {
+      screenDecoder = createDecoder();
+      activeScreenCodec = null;
+      screenNeedKeyframe = true;
+    }
+
+    if (key) {
+      const codec = extractAvcCodecFromAnnexB(nal) || activeScreenCodec || "avc1.4D402A";
+      if (screenDecoder.state !== "configured" || activeScreenCodec !== codec) {
+        if (!configureScreenDecoder(codec, frameW, frameH)) return;
+      }
+    }
+
+    if (screenDecoder.state !== "configured") return;
+    if (screenNeedKeyframe && !key) return;
+    screenNeedKeyframe = false;
+
     try {
       screenDecoder.decode(new EncodedVideoChunk({
         type: key ? "key" : "delta",
@@ -610,13 +667,16 @@ function renderCall(next) {
   const hasScreen = Boolean(c.screenSharer);
   show("screen-wrap", hasScreen && Boolean(c.screenUrl));
   if (hasScreen && c.screenUrl) {
-    text("screen-label", `${c.screenSharer} · ${c.screenWidth}×${c.screenHeight} · ${c.screenFps} FPS`);
+    const labelWho = c.sharing ? tr("Вы (превью)") : c.screenSharer;
+    text("screen-label", `${labelWho} · ${c.screenWidth}×${c.screenHeight} · ${c.screenFps} FPS`);
+    show("screen-vol", !c.sharing);
     ensureScreenPlayer(c.screenUrl, c.screenWidth, c.screenHeight);
   } else {
     stopScreenPlayer();
   }
 
   $("call-mute").classList.toggle("danger", c.muted);
+  $("call-deafen").classList.toggle("danger", c.deafened);
   $("call-screen").classList.toggle("is-on", c.sharing);
   $("call-noise").classList.toggle("is-on", next.voicePrefs?.noiseMode !== "off");
 
@@ -742,6 +802,7 @@ function renderSettings(next) {
   $("network-check").disabled = !next.network;
   show("discord-row", next.discord !== null);
   if (next.discord !== null) $("discord").checked = next.discord;
+  $("ui-sounds").checked = next.sounds !== false;
   $("autostart").checked = next.autostart;
   const u = next.update;
   const busy = sessionBusy(next);
@@ -794,13 +855,124 @@ function renderSettings(next) {
 
 /* ---------------- state ---------------- */
 
+let pickerTab = "window";
+let pickerSourceId = null;
+let pickerRes = 1080;
+let pickerFps = 60;
+
+function renderIncomingCall(next) {
+  const ic = next.incomingCall;
+  show("incoming-call", Boolean(ic));
+  if (ic) {
+    text("incoming-call-name", ic.fromName);
+    text("incoming-call-sub", pick(`Звонит в «${ic.title}»…`, `Calling in "${ic.title}"…`));
+  }
+}
+
+function renderScreenPicker(next) {
+  const dlg = $("screen-picker");
+  if (!dlg.open) return;
+  const sources = next.shareSources || [];
+  const windows = sources.filter((s) => s.kind === "window");
+  const screens = sources.filter((s) => s.kind === "screen");
+  if (pickerTab === "window" && windows.length === 0 && screens.length > 0) {
+    pickerTab = "screen";
+  }
+  const active = pickerTab === "window" ? windows : screens;
+  $("picker-tab-window").classList.toggle("is-active", pickerTab === "window");
+  $("picker-tab-screen").classList.toggle("is-active", pickerTab === "screen");
+  if (!active.some((s) => s.id === pickerSourceId)) {
+    pickerSourceId = active[0]?.id ?? null;
+  }
+
+  const list = $("picker-list");
+  if (active.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "picker-empty";
+    empty.textContent = pickerTab === "window"
+      ? tr("Нет открытых окон приложений или игр.")
+      : tr("Экраны не найдены.");
+    list.replaceChildren(empty);
+  } else {
+    list.replaceChildren(...active.map((s) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `picker-card${s.id === pickerSourceId ? " is-selected" : ""}`;
+      btn.dataset.action = "picker_select";
+      btn.dataset.id = s.id;
+      const b = document.createElement("b");
+      b.textContent = s.title;
+      const sm = document.createElement("small");
+      sm.textContent = s.kind === "window" ? `${s.app} · ${s.width}×${s.height}` : s.app;
+      btn.append(b, sm);
+      return btn;
+    }));
+  }
+
+  for (const el of dlg.querySelectorAll('[data-action="picker_res"]')) {
+    el.classList.toggle("is-active", Number(el.dataset.id) === pickerRes);
+  }
+  for (const el of dlg.querySelectorAll('[data-action="picker_fps"]')) {
+    el.classList.toggle("is-active", Number(el.dataset.id) === pickerFps);
+  }
+  $("picker-start").disabled = !pickerSourceId;
+  show("picker-stop", Boolean(next.call?.sharing));
+}
+
+function playStateSounds(prev, next) {
+  const sfx = window.duoSounds;
+  if (!sfx) return;
+  sfx.setEnabled(next.sounds !== false);
+
+  if (next.incomingCall) sfx.ringStart();
+  else sfx.ringStop();
+
+  if (!prev) return;
+
+  const pc = prev.call;
+  const nc = next.call;
+  if (!pc && nc) {
+    sfx.play("callJoin");
+  } else if (pc && !nc) {
+    sfx.play("callLeave");
+  } else if (pc && nc) {
+    if (pc.muted !== nc.muted) sfx.play(nc.muted ? "mute" : "unmute");
+    if (pc.deafened !== nc.deafened) sfx.play(nc.deafened ? "deafen" : "undeafen");
+    if (!pc.screenSharer && nc.screenSharer) sfx.play("screenStart");
+    else if (pc.screenSharer && !nc.screenSharer) sfx.play("screenStop");
+
+    const prevPeers = (pc.participants || []).filter((p) => !p.isSelf).length;
+    const nextPeers = (nc.participants || []).filter((p) => !p.isSelf).length;
+    if (nextPeers > prevPeers) sfx.play("peerJoin");
+    else if (nextPeers < prevPeers) sfx.play("peerLeave");
+  }
+
+  const totalUnread = (st) =>
+    (st.friends || []).reduce((a, f) => a + (f.unread || 0), 0)
+    + (st.groups || []).reduce((a, g) => a + (g.unread || 0), 0);
+  if (totalUnread(next) > totalUnread(prev)) {
+    sfx.play("message");
+  } else if (
+    next.activeChat
+    && prev.activeChat === next.activeChat
+    && (next.messages || []).length > (prev.messages || []).length
+  ) {
+    const last = next.messages[next.messages.length - 1];
+    if (last && last.senderName !== next.me?.name && last.kind !== "call") {
+      sfx.play("message");
+    }
+  }
+}
+
 function render(next) {
   renderViews(next);
   renderPlay(next);
+  renderIncomingCall(next);
   renderChat(next);
   renderInvites(next);
   renderFriends(next);
   renderSettings(next);
+  renderScreenPicker(next);
 }
 
 function hostScreen(next) {
@@ -834,6 +1006,7 @@ function updateState(next) {
   const prev = state;
   const focused = document.activeElement;
   state = next;
+  playStateSounds(prev, next);
   if (prev?.me.name !== next.me.name || prev?.me.chosen !== next.me.chosen) {
     $("nick-edit").value = next.me.chosen ? next.me.name : "";
   }
@@ -950,6 +1123,57 @@ document.addEventListener("click", (e) => {
         if (gid) send("leave_group", { group_id: gid });
         break;
       }
+      case "accept_call":
+        if (state?.incomingCall?.chatId) {
+          send("accept_call", { chat_id: state.incomingCall.chatId });
+          if (!wide()) go("play");
+        }
+        break;
+      case "decline_call":
+        if (state?.incomingCall?.chatId) {
+          send("decline_call", { chat_id: state.incomingCall.chatId });
+        }
+        break;
+      case "open_screen_picker":
+        send("list_share_sources");
+        $("screen-picker").showModal();
+        if (state) renderScreenPicker(state);
+        break;
+      case "close_screen_picker":
+        $("screen-picker").close();
+        break;
+      case "picker_tab":
+        pickerTab = id === "screen" ? "screen" : "window";
+        pickerSourceId = null;
+        if (state) renderScreenPicker(state);
+        break;
+      case "picker_select":
+        pickerSourceId = id;
+        if (state) renderScreenPicker(state);
+        break;
+      case "picker_res":
+        pickerRes = Number(id) === 720 ? 720 : 1080;
+        if (state) renderScreenPicker(state);
+        break;
+      case "picker_fps":
+        pickerFps = Number(id) === 30 ? 30 : 60;
+        if (state) renderScreenPicker(state);
+        break;
+      case "start_screen_share":
+        if (pickerSourceId) {
+          send("call_start_screen", {
+            source_id: pickerSourceId,
+            max_height: pickerRes,
+            fps: pickerFps,
+            audio: $("picker-audio").checked,
+          });
+          $("screen-picker").close();
+        }
+        break;
+      case "stop_screen_share":
+        send("call_stop_screen");
+        $("screen-picker").close();
+        break;
       case "toggle_noise_quick": {
         if (state?.voicePrefs) {
           const nextMode = state.voicePrefs.noiseMode === "off" ? "strong" : "off";
@@ -1054,7 +1278,9 @@ $("nick-settings").addEventListener("submit", (e) => {
 });
 
 $("discord").addEventListener("change", (e) => send("set_discord", { on: e.target.checked }));
+$("ui-sounds").addEventListener("change", (e) => send("set_sounds", { on: e.target.checked }));
 $("autostart").addEventListener("change", (e) => send("set_autostart", { on: e.target.checked }));
+$("screen-picker").addEventListener("click", (e) => { if (e.target === $("screen-picker")) $("screen-picker").close(); });
 
 function pushVoicePrefs() {
   if (!state?.voicePrefs) return;
@@ -1119,11 +1345,17 @@ $("group-modal").addEventListener("click", (e) => { if (e.target === $("group-mo
 document.addEventListener("keydown", (e) => {
   if (!state?.call || !state.voicePrefs?.ptt || e.repeat) return;
   if (e.target.closest("input, textarea, select")) return;
-  if (e.code === (state.voicePrefs.pttKey || "KeyV")) send("call_set_ptt", { pressed: true });
+  if (e.code === (state.voicePrefs.pttKey || "KeyV")) {
+    window.duoSounds?.play("pttDown");
+    send("call_set_ptt", { pressed: true });
+  }
 });
 document.addEventListener("keyup", (e) => {
   if (!state?.call || !state.voicePrefs?.ptt) return;
-  if (e.code === (state.voicePrefs.pttKey || "KeyV")) send("call_set_ptt", { pressed: false });
+  if (e.code === (state.voicePrefs.pttKey || "KeyV")) {
+    window.duoSounds?.play("pttUp");
+    send("call_set_ptt", { pressed: false });
+  }
 });
 for (const id of [...NUMBERS, "codec"]) $(id).addEventListener("input", save);
 for (const id of FLAGS) $(id).addEventListener("change", save);
