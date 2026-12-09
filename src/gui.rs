@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.18";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.18";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.19";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.19";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -350,6 +350,7 @@ struct CallParticipantView {
     deafened: bool,
     speaking: bool,
     sharing: bool,
+    ringing: bool,
     volume: f32,
     local_muted: bool,
     rtt_ms: Option<f64>,
@@ -385,6 +386,7 @@ struct CallView {
     screen_fps: u32,
     mic_level: f32,
     self_speaking: bool,
+    outgoing_ringing: bool,
     participants: Vec<CallParticipantView>,
 }
 
@@ -409,10 +411,12 @@ struct ActiveCall {
     muted: bool,
     deafened: bool,
     peers: HashMap<[u8; 32], PeerCallState>,
+    ringing_peers: HashSet<[u8; 32]>,
     streams: HashMap<[u8; 32], StreamInfo>,
     watching_screen: Arc<Mutex<Option<[u8; 32]>>>,
     voice: VoiceEngine,
     sharer: Option<ScreenSharer>,
+    started_at: Instant,
     last_retry: Instant,
 }
 
@@ -1007,7 +1011,7 @@ impl App {
         let speaking = call.voice.speaking_peers();
         let self_speaking = call.voice.self_speaking();
         let mic_level = call.voice.mic_level();
-        let mut participants = Vec::with_capacity(call.peers.len() + 1);
+        let mut participants = Vec::with_capacity(call.peers.len() + call.ringing_peers.len() + 1);
         participants.push(CallParticipantView {
             id: friends::short_id(&self.identity.public),
             name: self.identity.name.clone(),
@@ -1016,6 +1020,7 @@ impl App {
             deafened: call.deafened,
             speaking: self_speaking,
             sharing: call.sharer.is_some(),
+            ringing: false,
             volume: 1.0,
             local_muted: false,
             rtt_ms: None,
@@ -1035,11 +1040,45 @@ impl App {
                 deafened: st.deafened,
                 speaking: speaking.contains(key),
                 sharing: st.sharing,
+                ringing: false,
                 volume: call.voice.peer_volume(key),
                 local_muted: call.voice.peer_muted(key),
                 rtt_ms,
             });
         }
+        let still_ringing = call.started_at.elapsed() < Duration::from_secs(45);
+        let mut any_ringing = false;
+        if still_ringing {
+            let mut ring_list: Vec<[u8; 32]> = call
+                .ringing_peers
+                .iter()
+                .copied()
+                .filter(|k| !call.peers.contains_key(k))
+                .collect();
+            ring_list.sort();
+            for key in ring_list {
+                any_ringing = true;
+                let name = self
+                    .book
+                    .find(&key)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| friends::short_id(&key));
+                participants.push(CallParticipantView {
+                    id: friends::short_id(&key),
+                    name,
+                    is_self: false,
+                    muted: false,
+                    deafened: false,
+                    speaking: false,
+                    sharing: false,
+                    ringing: true,
+                    volume: 1.0,
+                    local_muted: false,
+                    rtt_ms: None,
+                });
+            }
+        }
+        let outgoing_ringing = any_ringing && call.peers.is_empty();
         let watching = *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner());
         let watching_valid = watching.filter(|k| call.streams.contains_key(k));
         let watching_info = watching_valid.and_then(|k| call.streams.get(&k).copied());
@@ -1080,6 +1119,7 @@ impl App {
             screen_fps: watching_info.map_or(60, |i| i.fps),
             mic_level,
             self_speaking,
+            outgoing_ringing,
             participants,
         });
     }
@@ -1174,11 +1214,11 @@ impl App {
         self.mic_testing = false;
         self.mic_test_level = 0.0;
         self.stop_active_call();
-        if self
+        let was_incoming = self
             .incoming_call
             .as_ref()
-            .is_some_and(|ic| ic.chat_id == chat_id)
-        {
+            .is_some_and(|ic| ic.chat_id == chat_id);
+        if was_incoming {
             self.incoming_call = None;
         }
         let Some(mesh) = self.mesh.clone() else {
@@ -1225,6 +1265,12 @@ impl App {
             })));
         }
 
+        let ringing_peers: HashSet<[u8; 32]> = if was_incoming {
+            HashSet::new()
+        } else {
+            recipients.iter().copied().collect()
+        };
+        let now = Instant::now();
         self.active_call = Some(ActiveCall {
             call_id,
             call_hash,
@@ -1233,11 +1279,13 @@ impl App {
             muted: false,
             deafened: false,
             peers: HashMap::new(),
+            ringing_peers,
             streams: HashMap::new(),
             watching_screen,
             voice,
             sharer: None,
-            last_retry: Instant::now(),
+            started_at: now,
+            last_retry: now,
         });
         self.sync();
         Ok(())
@@ -2726,6 +2774,7 @@ impl App {
                                 {
                                     let is_new = !call.peers.contains_key(&from);
                                     let already_sharing = call.streams.contains_key(&from);
+                                    call.ringing_peers.remove(&from);
                                     call.peers.entry(from).or_insert(PeerCallState {
                                         muted: false,
                                         deafened: false,
@@ -2802,18 +2851,22 @@ impl App {
                                 }
                                 if let Some(call) = self.active_call.as_mut()
                                     && call.call_id == call_id
-                                    && call.peers.remove(&from).is_some()
                                 {
-                                    let list: Vec<[u8; 32]> = call.peers.keys().copied().collect();
-                                    call.voice.set_peers(list.clone());
-                                    if let Some(s) = &call.sharer {
-                                        s.set_viewers(list);
+                                    if call.ringing_peers.remove(&from) {
+                                        structural = true;
                                     }
-                                    call.streams.remove(&from);
-                                    if let Some(bridge) = &self.screen_bridge {
-                                        bridge.remove_stream(stream_id_for(&from));
+                                    if call.peers.remove(&from).is_some() {
+                                        let list: Vec<[u8; 32]> = call.peers.keys().copied().collect();
+                                        call.voice.set_peers(list.clone());
+                                        if let Some(s) = &call.sharer {
+                                            s.set_viewers(list);
+                                        }
+                                        call.streams.remove(&from);
+                                        if let Some(bridge) = &self.screen_bridge {
+                                            bridge.remove_stream(stream_id_for(&from));
+                                        }
+                                        structural = true;
                                     }
-                                    structural = true;
                                 }
                             }
                             MeshPacket::CallState { call_id, muted, deafened, sharing } => {

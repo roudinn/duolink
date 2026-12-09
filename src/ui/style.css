@@ -714,7 +714,19 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   background: var(--text);
 }
 
-.call-card { position: relative; cursor: context-menu; }
+.call-card { position: relative; cursor: context-menu; transition: opacity 220ms ease, border-color 180ms ease; }
+.call-card.is-ringing {
+  opacity: 0.56;
+  cursor: default;
+}
+.call-card.is-ringing .avatar {
+  animation: ring-pulse 1.6s ease-in-out infinite;
+}
+@keyframes ring-pulse {
+  0% { box-shadow: 0 0 0 0 rgb(244 244 245 / .45); }
+  70% { box-shadow: 0 0 0 10px rgb(244 244 245 / 0); }
+  100% { box-shadow: 0 0 0 0 rgb(244 244 245 / 0); }
+}
 .call-card[data-sharing="1"] { cursor: pointer; }
 .call-card .live-badge {
   position: absolute;

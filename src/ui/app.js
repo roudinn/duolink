@@ -825,15 +825,20 @@ function renderCall(next) {
     const card = grid.querySelector(`.call-card[data-peer-id="${p.id}"]`);
     if (!card) continue;
     card.classList.toggle("speaking", Boolean(p.speaking));
+    card.classList.toggle("is-ringing", Boolean(p.ringing));
     card.dataset.sharing = p.sharing ? "1" : "0";
     const badge = card.querySelector(".live-badge");
     if (badge) badge.hidden = !p.sharing;
     const note = card.querySelector("small");
     if (note) {
       const parts = [];
-      if (p.localMuted) parts.push(tr("Замучен вами"));
-      else if (p.muted) parts.push(tr("Без микр."));
-      if (!p.isSelf && Math.abs((p.volume ?? 1) - 1) > 0.04) parts.push(`${Math.round(p.volume * 100)}%`);
+      if (p.ringing) {
+        parts.push(pick("Вызов…", "Calling…"));
+      } else {
+        if (p.localMuted) parts.push(tr("Замучен вами"));
+        else if (p.muted) parts.push(tr("Без микр."));
+        if (!p.isSelf && Math.abs((p.volume ?? 1) - 1) > 0.04) parts.push(`${Math.round(p.volume * 100)}%`);
+      }
       const nextText = parts.join(" · ");
       if (note.textContent !== nextText) note.textContent = nextText;
     }
@@ -1151,6 +1156,9 @@ function playStateSounds(prev, next) {
   if (next.incomingCall) sfx.ringStart();
   else sfx.ringStop();
 
+  if (next.call?.outgoingRinging) sfx.dialStart();
+  else sfx.dialStop();
+
   if (!prev) return;
 
   const pc = prev.call;
@@ -1167,8 +1175,8 @@ function playStateSounds(prev, next) {
     if (nextStreams > prevStreams) sfx.play("screenStart");
     else if (nextStreams < prevStreams) sfx.play("screenStop");
 
-    const prevPeers = (pc.participants || []).filter((p) => !p.isSelf).length;
-    const nextPeers = (nc.participants || []).filter((p) => !p.isSelf).length;
+    const prevPeers = (pc.participants || []).filter((p) => !p.isSelf && !p.ringing).length;
+    const nextPeers = (nc.participants || []).filter((p) => !p.isSelf && !p.ringing).length;
     if (nextPeers > prevPeers) sfx.play("peerJoin");
     else if (nextPeers < prevPeers) sfx.play("peerLeave");
   }
