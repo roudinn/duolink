@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.20";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.20";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.21";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.21";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -3133,6 +3133,21 @@ fn asset(path: &str, attachments: &Path) -> Response<Cow<'static, [u8]>> {
         "/sounds.js" => ("text/javascript; charset=utf-8", include_bytes!("ui/sounds.js")),
         "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("ui/app.js")),
         "/inter.woff2" => ("font/woff2", include_bytes!("ui/inter.woff2")),
+        "/sounds/mute.wav" => ("audio/wav", include_bytes!("../assets/sounds/mute.wav")),
+        "/sounds/unmute.wav" => ("audio/wav", include_bytes!("../assets/sounds/unmute.wav")),
+        "/sounds/deafen.wav" => ("audio/wav", include_bytes!("../assets/sounds/deafen.wav")),
+        "/sounds/undeafen.wav" => ("audio/wav", include_bytes!("../assets/sounds/undeafen.wav")),
+        "/sounds/callJoin.wav" => ("audio/wav", include_bytes!("../assets/sounds/callJoin.wav")),
+        "/sounds/callLeave.wav" => ("audio/wav", include_bytes!("../assets/sounds/callLeave.wav")),
+        "/sounds/peerJoin.wav" => ("audio/wav", include_bytes!("../assets/sounds/peerJoin.wav")),
+        "/sounds/peerLeave.wav" => ("audio/wav", include_bytes!("../assets/sounds/peerLeave.wav")),
+        "/sounds/screenStart.wav" => ("audio/wav", include_bytes!("../assets/sounds/screenStart.wav")),
+        "/sounds/screenStop.wav" => ("audio/wav", include_bytes!("../assets/sounds/screenStop.wav")),
+        "/sounds/message.wav" => ("audio/wav", include_bytes!("../assets/sounds/message.wav")),
+        "/sounds/pttDown.wav" => ("audio/wav", include_bytes!("../assets/sounds/pttDown.wav")),
+        "/sounds/pttUp.wav" => ("audio/wav", include_bytes!("../assets/sounds/pttUp.wav")),
+        "/sounds/dial.wav" => ("audio/wav", include_bytes!("../assets/sounds/dial.wav")),
+        "/sounds/ring.wav" => ("audio/wav", include_bytes!("../assets/sounds/ring.wav")),
         _ => {
             return Response::builder().status(404).body(Cow::Borrowed(&[][..])).unwrap();
         }
