@@ -895,6 +895,211 @@ impl Drop for GdiCapture {
     }
 }
 
+/// Captures the real Windows mouse cursor (arrow, hand, I-beam, custom cursors) via
+/// `GetCursorInfo` + two-pass `DrawIconEx` (cached by `HCURSOR`) and composites it cleanly
+/// onto NV12 frames across DXGI, GDI monitor, and `PrintWindow` capture paths.
+#[cfg(windows)]
+struct CursorOverlay {
+    scratch: Option<GdiCapture>,
+    cached_handle: usize,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    /// Non-transparent pixels: `(dx, dy, r, g, b, alpha, invert_xor)`.
+    pixels: Vec<(i32, i32, u8, u8, u8, u8, bool)>,
+    last_pos: Option<(i32, i32, usize)>,
+}
+
+#[cfg(windows)]
+impl CursorOverlay {
+    const SIZE: i32 = 64;
+
+    fn new() -> Self {
+        Self {
+            scratch: GdiCapture::new(Self::SIZE, Self::SIZE).ok(),
+            cached_handle: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            pixels: Vec::new(),
+            last_pos: None,
+        }
+    }
+
+    fn refresh_shape(&mut self, hcursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR) {
+        use windows::Win32::{
+            Graphics::Gdi::DeleteObject,
+            UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetIconInfo, ICONINFO},
+        };
+        let handle = hcursor.0 as usize;
+        if self.cached_handle == handle {
+            return;
+        }
+        self.cached_handle = handle;
+        self.pixels.clear();
+        let Some(ref scratch) = self.scratch else {
+            return;
+        };
+
+        unsafe {
+            let mut ii = ICONINFO::default();
+            if GetIconInfo(hcursor.into(), &mut ii).is_ok() {
+                self.hotspot_x = ii.xHotspot as i32;
+                self.hotspot_y = ii.yHotspot as i32;
+                if !ii.hbmColor.is_invalid() {
+                    let _ = DeleteObject(ii.hbmColor.into());
+                }
+                if !ii.hbmMask.is_invalid() {
+                    let _ = DeleteObject(ii.hbmMask.into());
+                }
+            } else {
+                self.hotspot_x = 0;
+                self.hotspot_y = 0;
+            }
+
+            let len = (Self::SIZE as usize) * (Self::SIZE as usize) * 4;
+            let buf_mut = std::slice::from_raw_parts_mut(scratch.bits as *mut u8, len);
+
+            // Pass 1: draw cursor on solid black background.
+            buf_mut.fill(0x00);
+            let _ = DrawIconEx(
+                scratch.mem_dc,
+                0,
+                0,
+                hcursor.into(),
+                0,
+                0,
+                0,
+                None,
+                DI_NORMAL,
+            );
+            let on_black = buf_mut.to_vec();
+
+            // Pass 2: draw cursor on solid white background to recover exact alpha & XOR pixels.
+            buf_mut.fill(0xFF);
+            let _ = DrawIconEx(
+                scratch.mem_dc,
+                0,
+                0,
+                hcursor.into(),
+                0,
+                0,
+                0,
+                None,
+                DI_NORMAL,
+            );
+            let on_white = std::slice::from_raw_parts(scratch.bits as *const u8, len);
+
+            let sz = Self::SIZE as usize;
+            for y in 0..sz {
+                for x in 0..sz {
+                    let i = (y * sz + x) * 4;
+                    let (bb, bg, br) = (on_black[i], on_black[i + 1], on_black[i + 2]);
+                    let (wb, wg, wr) = (on_white[i], on_white[i + 1], on_white[i + 2]);
+                    if bb == 0 && bg == 0 && br == 0 && wb == 255 && wg == 255 && wr == 255 {
+                        continue;
+                    }
+                    if bb > wb || bg > wg || br > wr {
+                        self.pixels.push((x as i32, y as i32, 255, 255, 255, 255, true));
+                        continue;
+                    }
+                    let inv_a = ((wb - bb) as u16 + (wg - bg) as u16 + (wr - br) as u16) / 3;
+                    let a = 255u8.saturating_sub(inv_a as u8);
+                    if a < 8 {
+                        continue;
+                    }
+                    let af = a as f32 / 255.0;
+                    let r = (br as f32 / af).clamp(0.0, 255.0) as u8;
+                    let g = (bg as f32 / af).clamp(0.0, 255.0) as u8;
+                    let b = (bb as f32 / af).clamp(0.0, 255.0) as u8;
+                    self.pixels.push((x as i32, y as i32, r, g, b, a, false));
+                }
+            }
+        }
+    }
+
+    /// Queries the current cursor position/shape and returns `(moved_inside, cursor_x_in_src, cursor_y_in_src)`.
+    fn poll(&mut self, origin_x: i32, origin_y: i32, src_w: i32, src_h: i32) -> (bool, Option<(i32, i32)>) {
+        use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
+        let mut ci = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe { GetCursorInfo(&mut ci).is_ok() };
+        if !ok || ci.flags != CURSOR_SHOWING || ci.hCursor.is_invalid() {
+            let moved = self.last_pos.take().is_some();
+            return (moved, None);
+        }
+        let rel_x = ci.ptScreenPos.x - origin_x;
+        let rel_y = ci.ptScreenPos.y - origin_y;
+        if rel_x < -Self::SIZE || rel_y < -Self::SIZE || rel_x >= src_w + Self::SIZE || rel_y >= src_h + Self::SIZE {
+            let moved = self.last_pos.take().is_some();
+            return (moved, None);
+        }
+        self.refresh_shape(ci.hCursor);
+        let cur = (rel_x, rel_y, ci.hCursor.0 as usize);
+        let moved = self.last_pos != Some(cur);
+        self.last_pos = Some(cur);
+        (moved, Some((rel_x - self.hotspot_x, rel_y - self.hotspot_y)))
+    }
+
+    /// Composites the cached cursor directly onto an NV12 frame buffer.
+    fn draw_on_nv12(
+        &self,
+        nv12: &mut [u8],
+        out_w: usize,
+        out_h: usize,
+        src_w: i32,
+        src_h: i32,
+        pos: (i32, i32),
+    ) {
+        if self.pixels.is_empty() || src_w <= 0 || src_h <= 0 {
+            return;
+        }
+        let sx = out_w as f32 / src_w as f32;
+        let sy = out_h as f32 / src_h as f32;
+        let y_plane_len = out_w * out_h;
+        if nv12.len() < y_plane_len + y_plane_len / 2 {
+            return;
+        }
+        let (y_plane, uv_plane) = nv12.split_at_mut(y_plane_len);
+
+        for &(dx, dy, r, g, b, a, invert) in &self.pixels {
+            let ox = ((pos.0 + dx) as f32 * sx).round() as i32;
+            let oy = ((pos.1 + dy) as f32 * sy).round() as i32;
+            if ox < 0 || oy < 0 || ox >= out_w as i32 || oy >= out_h as i32 {
+                continue;
+            }
+            let ux = ox as usize;
+            let uy = oy as usize;
+            let y_idx = uy * out_w + ux;
+            let uv_idx = (uy / 2) * out_w + (ux & !1);
+
+            if invert {
+                y_plane[y_idx] = 255u8.saturating_sub(y_plane[y_idx]);
+                continue;
+            }
+
+            let ri = r as i32;
+            let gi = g as i32;
+            let bi = b as i32;
+            let cy = (((66 * ri + 129 * gi + 25 * bi + 128) >> 8) + 16).clamp(16, 235) as u8;
+            let cu = (((-38 * ri - 74 * gi + 112 * bi + 128) >> 8) + 128).clamp(16, 240) as u8;
+            let cv = (((112 * ri - 94 * gi - 18 * bi + 128) >> 8) + 128).clamp(16, 240) as u8;
+
+            if a == 255 {
+                y_plane[y_idx] = cy;
+                uv_plane[uv_idx] = cu;
+                uv_plane[uv_idx + 1] = cv;
+            } else {
+                let ai = a as u16;
+                let ia = 255 - ai;
+                y_plane[y_idx] = ((y_plane[y_idx] as u16 * ia + cy as u16 * ai) / 255) as u8;
+                uv_plane[uv_idx] = ((uv_plane[uv_idx] as u16 * ia + cu as u16 * ai) / 255) as u8;
+                uv_plane[uv_idx + 1] = ((uv_plane[uv_idx + 1] as u16 * ia + cv as u16 * ai) / 255) as u8;
+            }
+        }
+    }
+}
+
 /* ------------------------------------------- Sync Media Foundation H.264 Encoder */
 
 struct H264Encoder {
@@ -1280,6 +1485,10 @@ fn run_share_loop(
 
         let nv12_size = (out_w as usize) * (out_h as usize) * 3 / 2;
         let mut nv12_buf = vec![0u8; nv12_size];
+        let mut nv12_enc = vec![0u8; nv12_size];
+        let mut cursor = CursorOverlay::new();
+        let mut cap_origin = (0i32, 0i32);
+        let mut cap_size = (out_w as i32, out_h as i32);
         let mut gdi: Option<GdiCapture> = None;
         let mut have_frame = false;
         let started = Instant::now();
@@ -1316,6 +1525,8 @@ fn run_share_loop(
                             out_w as usize,
                             out_h as usize,
                         );
+                        cap_origin = (rect.left, rect.top);
+                        cap_size = (g.width, g.height);
                         captured_new = true;
                         have_frame = true;
                     }
@@ -1379,6 +1590,8 @@ fn run_share_loop(
                                                 out_h as usize,
                                             );
                                             d.context.Unmap(stex, 0);
+                                            cap_origin = (mon.left, mon.top);
+                                            cap_size = (sw as i32, sh as i32);
                                             captured_new = true;
                                             have_frame = true;
                                         }
@@ -1423,18 +1636,37 @@ fn run_share_loop(
                             out_w as usize,
                             out_h as usize,
                         );
+                        cap_origin = (mon.left, mon.top);
+                        cap_size = (g.width, g.height);
                         captured_new = true;
                         have_frame = true;
                     }
                 }
             }
 
+            let (cursor_moved, cursor_pos) =
+                cursor.poll(cap_origin.0, cap_origin.1, cap_size.0, cap_size.1);
+            if cursor_moved && have_frame {
+                captured_new = true;
+            }
+
             let periodic_kf = last_kf_at.elapsed() >= Duration::from_secs(2);
             let want_kf = force_keyframe.swap(false, Ordering::Relaxed) || periodic_kf;
 
             if have_frame && (captured_new || want_kf) {
+                nv12_enc.copy_from_slice(&nv12_buf);
+                if let Some(pos) = cursor_pos {
+                    cursor.draw_on_nv12(
+                        &mut nv12_enc,
+                        out_w as usize,
+                        out_h as usize,
+                        cap_size.0,
+                        cap_size.1,
+                        pos,
+                    );
+                }
                 let ts_ms = started.elapsed().as_millis() as u64;
-                if let Ok(packets) = encoder.encode_nv12(&nv12_buf, ts_ms, want_kf) {
+                if let Ok(packets) = encoder.encode_nv12(&nv12_enc, ts_ms, want_kf) {
                     let targets = viewers
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())

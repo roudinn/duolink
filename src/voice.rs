@@ -189,7 +189,7 @@ impl ClarityShelf {
     }
 }
 
-/// Clean, zero-artifact acoustic echo suppressor with 180 ms acoustic delay window.
+/// Clean, zero-artifact acoustic echo suppressor with 260 ms acoustic delay window.
 struct EchoSuppressor {
     far_window: VecDeque<f32>,
     gain: f32,
@@ -197,7 +197,7 @@ struct EchoSuppressor {
 }
 
 impl EchoSuppressor {
-    const WINDOW_FRAMES: usize = 18; // 180 ms
+    const WINDOW_FRAMES: usize = 26; // 260 ms covers WASAPI render+capture+room acoustic path
 
     fn new() -> Self {
         Self {
@@ -207,7 +207,8 @@ impl EchoSuppressor {
         }
     }
 
-    fn process(&mut self, near: &mut [f32], far_rms: f32) {
+    /// Processes a 10 ms frame in-place. Returns `true` when actively suppressing echo bleed.
+    fn process(&mut self, near: &mut [f32], far_rms: f32) -> bool {
         if self.far_window.len() >= Self::WINDOW_FRAMES {
             self.far_window.pop_front();
         }
@@ -216,34 +217,36 @@ impl EchoSuppressor {
         let far_peak = self.far_window.iter().copied().fold(0.0f32, f32::max);
         let near_rms = (near.iter().map(|s| s * s).sum::<f32>() / near.len().max(1) as f32).sqrt();
 
-        let target = if far_peak > 0.020 {
-            if near_rms < far_peak * 0.45 {
-                self.echo_hold = 8;
-                0.03
-            } else if near_rms < far_peak * 0.72 {
-                0.55
+        let target = if far_peak > 0.006 {
+            if near_rms < far_peak * 0.55 {
+                self.echo_hold = 16; // 160 ms acoustic tail hangover
+                0.001 // -60 dB: true silence so RNNoise/AGC never amplify leaked echo
+            } else if near_rms < far_peak * 0.85 {
+                self.echo_hold = self.echo_hold.max(6);
+                0.28
             } else {
-                // Clear double-talk: keep user's voice at 100%
+                // Clear double-talk: user speaking loudly into close mic
                 self.echo_hold = 0;
                 1.0
             }
         } else if self.echo_hold > 0 {
             self.echo_hold -= 1;
-            0.08
+            0.005
         } else {
             1.0
         };
 
-        // Per-sample exponential coefficients for 48 kHz (~8 ms attack, ~90 ms release).
+        // Per-sample exponential coefficients for 48 kHz (~4 ms fast duck, ~110 ms smooth release).
         let coeff = if target < self.gain {
-            smooth_coeff(0.008)
+            smooth_coeff(0.004)
         } else {
-            smooth_coeff(0.090)
+            smooth_coeff(0.110)
         };
         for s in near.iter_mut() {
             self.gain += (target - self.gain) * coeff;
             *s *= self.gain;
         }
+        self.gain < 0.25
     }
 }
 
@@ -319,10 +322,11 @@ impl MicProcessor {
 
         self.hpf.process(frame);
 
+        let mut echo_suppressed = false;
         if prefs.aec {
             let far_rms =
                 (far_ref.iter().map(|s| s * s).sum::<f32>() / FRAME_10MS as f32).sqrt();
-            self.echo.process(frame, far_rms);
+            echo_suppressed = self.echo.process(frame, far_rms);
         }
 
         // Apply user mic gain before RNNoise/gate so quiet microphones trigger reliably.
@@ -389,7 +393,10 @@ impl MicProcessor {
         // Hysteresis gate: strict on OPENING (rejects headset bumps & distant TikTok),
         // gentle on HOLDING (preserves natural speech tails & quiet endings).
         let is_currently_open = self.hold_frames > 0;
-        let triggered = if prefs.auto_sensitivity {
+        let triggered = if echo_suppressed {
+            self.speech_streak = 0;
+            false
+        } else if prefs.auto_sensitivity {
             if self.vad_smooth < 0.18 && rms < 0.015 {
                 self.noise_floor = self.noise_floor * 0.97 + rms * 0.03;
             }

@@ -315,29 +315,25 @@
         break;
 
       case "mute":
-        // Crisp damped switch double-tap down (E4 -> B3)
-        tactile(b, { freq: 329.63, start: 0.0, dur: 0.048, gain: 0.16, clickFreq: 1500, clickGain: 0.045, up: false });
-        tactile(b, { freq: 246.94, start: 0.036, dur: 0.062, gain: 0.15, clickFreq: 1050, clickGain: 0.035, up: false });
+        // Single clean, soft low-warm muted pluck (zero buzz/rattle)
+        mallet(b, { freq: 246.94, start: 0.0, dur: 0.09, gain: 0.14, bright: 2.1, reverb: 0.35 });
         break;
 
       case "unmute":
-        // Clean uplifting switch double-pop (B3 -> E4)
-        tactile(b, { freq: 246.94, start: 0.0, dur: 0.046, gain: 0.15, clickFreq: 1300, clickGain: 0.04, up: true });
-        tactile(b, { freq: 329.63, start: 0.034, dur: 0.068, gain: 0.16, clickFreq: 2100, clickGain: 0.05, up: true });
+        // Single clean, slightly brighter warm pluck
+        mallet(b, { freq: 329.63, start: 0.0, dur: 0.095, gain: 0.14, bright: 2.8, reverb: 0.40 });
         break;
 
       case "deafen":
-        // Cushioned sealing double-thock down (D4 -> A3 -> low F#3)
-        tactile(b, { freq: 293.66, start: 0.0, dur: 0.052, gain: 0.16, clickFreq: 1300, clickGain: 0.04, up: false });
-        tactile(b, { freq: 220.0, start: 0.046, dur: 0.062, gain: 0.16, clickFreq: 900, clickGain: 0.035, up: false });
-        tactile(b, { freq: 164.81, start: 0.092, dur: 0.085, gain: 0.14, clickFreq: 680, clickGain: 0.02, up: false });
+        // Smooth, unhurried 2-note soft drop (D4 -> A3)
+        mallet(b, { freq: 293.66, start: 0.0, dur: 0.10, gain: 0.13, bright: 2.4, reverb: 0.40 });
+        mallet(b, { freq: 220.0, start: 0.085, dur: 0.13, gain: 0.14, bright: 2.0, reverb: 0.45 });
         break;
 
       case "undeafen":
-        // Opening bright-warm triple-pop up (A3 -> D4 -> F#4)
-        tactile(b, { freq: 220.0, start: 0.0, dur: 0.048, gain: 0.14, clickFreq: 1200, clickGain: 0.035, up: true });
-        tactile(b, { freq: 293.66, start: 0.042, dur: 0.058, gain: 0.15, clickFreq: 1750, clickGain: 0.045, up: true });
-        mallet(b, { freq: 369.99, start: 0.082, dur: 0.12, gain: 0.12, bright: 3.6, reverb: 0.5 });
+        // Smooth, unhurried 2-note soft lift (A3 -> D4)
+        mallet(b, { freq: 220.0, start: 0.0, dur: 0.095, gain: 0.13, bright: 2.3, reverb: 0.40 });
+        mallet(b, { freq: 293.66, start: 0.085, dur: 0.14, gain: 0.14, bright: 3.0, reverb: 0.50 });
         break;
 
       case "screenStart":

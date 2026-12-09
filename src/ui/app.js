@@ -717,11 +717,17 @@ function renderCall(next) {
   show("screen-grid", hasStreams);
   show("call-resizer", true);
   const stageEl = $("call-stage");
-  if (!stageResizing && !stageEl.classList.contains("has-height")) {
+  stageEl.classList.toggle("has-streams", hasStreams);
+  if (!stageResizing) {
+    const { minH, maxH } = getStageBounds(hasStreams);
     const saved = Number(localStorage.getItem("duolink.stageHeight") || "0");
-    if (saved >= 150) {
-      stageEl.style.setProperty("--stage-h", `${Math.min(saved, Math.round(window.innerHeight * 0.82))}px`);
+    if (saved > 0) {
+      const clamped = Math.max(minH, Math.min(maxH, saved));
+      stageEl.style.setProperty("--stage-h", `${clamped}px`);
       stageEl.classList.add("has-height");
+    } else if (stageEl.classList.contains("has-height")) {
+      const cur = Math.round(stageEl.getBoundingClientRect().height);
+      stageEl.style.setProperty("--stage-h", `${Math.max(minH, Math.min(maxH, cur))}px`);
     }
   }
   if (hasStreams) {
@@ -742,6 +748,7 @@ function renderCall(next) {
         const tile = document.createElement("div");
         tile.className = "screen-tile";
         tile.dataset.streamId = s.streamId;
+        tile.style.aspectRatio = `${s.width || 16} / ${s.height || 9}`;
         const canvas = document.createElement("canvas");
         canvas.dataset.streamId = s.streamId;
         canvas.width = s.width || 1920;
@@ -1538,6 +1545,22 @@ $("screen-grid").addEventListener("input", (e) => {
 });
 
 // Draggable resizer between call/screen stage and chat messages.
+function getStageBounds(hasStreams) {
+  const stage = $("call-stage");
+  const grid = $("call-grid");
+  const ctrls = stage?.querySelector(".call-controls");
+  const main = stage?.parentElement;
+  const gridH = grid ? Math.ceil(grid.getBoundingClientRect().height) : 96;
+  const ctrlH = ctrls ? Math.ceil(ctrls.getBoundingClientRect().height) : 52;
+  // Minimum height always keeps avatars + bottom controls completely visible (never clipped).
+  const baseMin = Math.max(204, gridH + ctrlH + 46);
+  const minH = hasStreams ? Math.max(330, baseMin + 130) : baseMin;
+  // Maximum height always leaves header + composer + readable chat history (~140px).
+  const mainH = main ? main.getBoundingClientRect().height : window.innerHeight - 56;
+  const maxH = Math.max(minH, Math.round(mainH - 240));
+  return { minH, maxH };
+}
+
 (() => {
   const stage = $("call-stage");
   const resizer = $("call-resizer");
@@ -1545,8 +1568,8 @@ $("screen-grid").addEventListener("input", (e) => {
   let startH = 0;
   const onMove = (e) => {
     if (!stageResizing) return;
-    const maxH = Math.round(window.innerHeight * 0.82);
-    const nextH = Math.max(150, Math.min(maxH, Math.round(startH + (e.clientY - startY))));
+    const { minH, maxH } = getStageBounds(stage.classList.contains("has-streams"));
+    const nextH = Math.max(minH, Math.min(maxH, Math.round(startH + (e.clientY - startY))));
     stage.style.setProperty("--stage-h", `${nextH}px`);
     stage.classList.add("has-height");
   };
