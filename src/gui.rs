@@ -295,6 +295,8 @@ enum Action {
     CallStopScreen,
     CallWatchScreen { id: Option<String> },
     CallSetPreview { on: bool },
+    /// Enter or leave native borderless fullscreen for the screen-share stage.
+    SetFullscreen { on: bool },
     CallPeerVolume { id: String, volume: f32 },
     CallPeerMute { id: String, muted: bool },
     CallToggleScreen,
@@ -1811,7 +1813,7 @@ impl App {
             self.interacted = true;
         }
         match action {
-            Action::Ready | Action::Wake | Action::Show => {}
+            Action::Ready | Action::Wake | Action::Show | Action::SetFullscreen { .. } => {}
             Action::SetLanguage { lang } => {
                 self.english = lang == "en";
                 if let Some(presence) = &self.presence {
@@ -3353,6 +3355,17 @@ pub fn run(hidden: bool) -> Result<()> {
                 set_webview_visible(&view, true);
                 memory_level(&view, false);
                 app.flush_ui_if_dirty(&view);
+            }
+            WindowEvent::UserEvent(Action::SetFullscreen { on }) => {
+                // The webview fullscreen API only fills the client area, which
+                // still shows the window frame and taskbar. Make the native
+                // window borderless-fullscreen so a shared stream truly covers
+                // the whole screen.
+                window.set_fullscreen(if on {
+                    Some(tao::window::Fullscreen::Borderless(None))
+                } else {
+                    None
+                });
             }
             WindowEvent::UserEvent(action) => {
                 if let Err(error) = app.action(action, &view, &mut tray_handle) {

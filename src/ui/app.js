@@ -839,6 +839,17 @@ function renderCall(next) {
       }
     }
     // Ask the sharer for a fresh keyframe when the pinned stream changes.
+    if (stageFullscreenId !== null) {
+      const alive = streams.some((s) => s.streamId === stageFullscreenId);
+      if (!alive) setStageFullscreen(null);
+      for (const tile of screenGrid.querySelectorAll(".screen-tile")) {
+        tile.classList.toggle(
+          "is-fs",
+          tile.dataset.streamId === stageFullscreenId,
+        );
+      }
+    }
+    // Ask the sharer for a fresh keyframe when the pinned stream changes.
     const wantWatch = focused ? focused.id : null;
     if (wantWatch !== watchedStreamId) {
       watchedStreamId = wantWatch;
@@ -1572,8 +1583,8 @@ document.addEventListener("click", (e) => {
         break;
       case "tile_fullscreen": {
         const tile = b.closest(".screen-tile");
-        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-        else tile?.requestFullscreen?.().catch(() => {});
+        if (stageFullscreenId !== null) setStageFullscreen(null);
+        else if (tile) setStageFullscreen(tile.dataset.streamId);
         break;
       }
       case "watch_screen":
@@ -1597,8 +1608,7 @@ document.addEventListener("click", (e) => {
       case "peer_menu_watch":
         if (peerMenuId) {
           const s = state?.call?.streams?.find((x) => x.id === peerMenuId);
-          const tile = s && document.querySelector(`.screen-tile[data-stream-id="${s.streamId}"]`);
-          tile?.requestFullscreen?.().catch(() => {});
+          if (s) setStageFullscreen(s.streamId);
         }
         closePeerMenu();
         break;
@@ -1611,8 +1621,8 @@ document.addEventListener("click", (e) => {
       }
       case "screen_fullscreen": {
         const tile = document.querySelector(".screen-tile");
-        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-        else tile?.requestFullscreen?.().catch(() => {});
+        if (stageFullscreenId !== null) setStageFullscreen(null);
+        else if (tile) setStageFullscreen(tile.dataset.streamId);
         break;
       }
       case "pick_file": $("chat-file").click(); break;
@@ -1687,10 +1697,36 @@ $("screen-grid").addEventListener("click", (e) => {
   }, 200);
 });
 
-// Escape returns from the pinned stream (or fullscreen) to the grid.
+// Fullscreen for a stream is handled by us, not by the browser API: WebView2
+// does not resize the native window for `requestFullscreen`, which left the
+// window frame, the top bar and the taskbar visible around the video.
+let stageFullscreenId = null;
+
+function setStageFullscreen(streamId) {
+  const body = document.body;
+  if (!streamId) {
+    if (stageFullscreenId === null) return;
+    stageFullscreenId = null;
+    body.classList.remove("is-stage-fullscreen");
+    body.removeAttribute("data-fs-tile");
+    send("set_fullscreen", { on: false });
+    if (state) renderCall(state);
+    return;
+  }
+  stageFullscreenId = streamId;
+  body.classList.add("is-stage-fullscreen");
+  body.dataset.fsTile = streamId;
+  send("set_fullscreen", { on: true });
+  if (state) renderCall(state);
+}
+
+// Escape returns from fullscreen first, then from the pinned stream.
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || bindingHotkeyId) return;
-  if (document.fullscreenElement) return; // the browser handles fullscreen
+  if (stageFullscreenId !== null) {
+    setStageFullscreen(null);
+    return;
+  }
   if (!focusedStreamId) return;
   focusedStreamId = null;
   if (state) renderCall(state);
@@ -1702,8 +1738,8 @@ $("screen-grid").addEventListener("dblclick", (e) => {
   const tile = e.target.closest(".screen-tile");
   if (!tile) return;
   clearTimeout(tileClickTimer);
-  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  else tile.requestFullscreen?.().catch(() => {});
+  if (stageFullscreenId !== null) setStageFullscreen(null);
+  else setStageFullscreen(tile.dataset.streamId);
 });
 $("screen-grid").addEventListener("input", (e) => {
   if (e.target.classList.contains("tile-vol")) {

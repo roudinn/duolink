@@ -83,11 +83,11 @@ main > #play { margin-block: auto; width: 100%; }
 .avatar-wrap .dot { position: absolute; right: -1px; bottom: -1px; border: 2px solid var(--surface); width: 10px; height: 10px; }
 
 /* call dock in sidebar (Discord Voice Connected style) */
-.call-dock { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 52px; padding: 8px; margin: 0 10px 8px; border-radius: var(--pill); background: var(--inset); border: 1px solid rgb(74 222 128 / .16); }
-.call-dock-info { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px; min-width: 0; flex: 1; padding-left: 4px; line-height: 1.2; }
-.call-dock-status { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 600; color: var(--online); }
+.call-dock { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px; margin: 0 10px 8px; border-radius: 18px; background: var(--inset); border: 1px solid rgb(74 222 128 / .16); }
+.call-dock-info { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 3px; min-width: 0; flex: 1; line-height: 1.25; }
+.call-dock-status { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 650; color: var(--online); letter-spacing: .01em; }
 .call-dock-status .dot { width: 6px; height: 6px; }
-.call-dock-title { font-size: 13px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.call-dock-title { font-size: 13.5px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .call-dock-actions { display: flex; gap: 2px; flex: none; }
 .call-dock-actions .round, .call-dock-actions .round.small { width: 34px; height: 34px; }
 .call-dock-actions .round svg { width: 17px; height: 17px; }
@@ -133,7 +133,7 @@ main > #play { margin-block: auto; width: 100%; }
 .msg-meta time { font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
 .msg-text { font-size: 14.5px; line-height: 1.48; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .msg-img { max-width: 340px; max-height: 260px; border-radius: 24px; margin-top: 4px; border: 1px solid var(--sep); cursor: pointer; display: block; }
-.msg-card { display: inline-flex; align-items: center; gap: 10px; margin-top: 4px; padding: 8px 14px; border-radius: var(--pill); background: var(--raised); border: 1px solid var(--sep); align-self: flex-start; font-size: 13px; }
+.msg-card { display: inline-flex; align-items: center; gap: 10px; margin-top: 4px; padding: 8px 14px; border-radius: 18px; background: var(--raised); border: 1px solid var(--sep); align-self: flex-start; font-size: 13px; }
 .chat-empty { margin: auto; color: var(--faint); font-size: 14px; text-align: center; padding: 24px; }
 
 .chat-composer { display: flex; align-items: center; gap: 8px; margin: 0 14px 14px; padding: 5px; min-height: 50px; border-radius: var(--control); background: var(--inset); border: 1px solid var(--sep); transition: border-color 140ms; flex: none; }
@@ -163,7 +163,7 @@ main > #play { margin-block: auto; width: 100%; }
 .panel .group { background: none; border: 0; border-radius: 0; }
 .panel .section { margin: 12px 0 4px; padding: 0 10px; font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; }
 .panel .section:first-child { margin-top: 4px; }
-.panel .friend { position: relative; min-height: 48px; padding: 6px 8px; border-top: 0; border-radius: var(--pill); transition: background .15s; }
+.panel .friend { position: relative; min-height: 48px; padding: 6px 8px; border-top: 0; border-radius: 16px; transition: background .15s; }
 .panel .friend:hover, .panel .friend:focus-within { background: var(--raised); }
 .panel .friend.is-active { background: var(--raised); box-shadow: inset 0 0 0 1px var(--sep); }
 .panel .avatar { width: 34px; height: 34px; font-size: 13.5px; }
@@ -171,7 +171,7 @@ main > #play { margin-block: auto; width: 100%; }
 .friend-name { overflow: hidden; text-overflow: ellipsis; }
 .friend-handle .tag { flex: none; font-size: 12.5px; }
 .friend-sub { font-size: 12px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.panel .me-chip { align-self: stretch; height: 46px; padding: 0 14px 0 5px; border-radius: var(--control); background: var(--inset); border: 1px solid var(--sep); }
+.panel .me-chip { align-self: stretch; height: 46px; padding: 0 8px; border-radius: var(--control); background: var(--inset); border: 1px solid var(--sep); }
 .panel .me-chip:hover { background: var(--raised); }
 dialog::backdrop { background: rgb(0 0 0 / .68); backdrop-filter: blur(6px); }
 .panel .group + .group { margin-top: 10px; }
@@ -180,6 +180,7 @@ dialog::backdrop { background: rgb(0 0 0 / .68); backdrop-filter: blur(6px); }
   width: 0;
   height: 32px;
   margin-left: -8px;
+  margin-right: -8px;
   overflow: hidden;
   opacity: 0;
   pointer-events: none;
@@ -188,11 +189,12 @@ dialog::backdrop { background: rgb(0 0 0 / .68); backdrop-filter: blur(6px); }
 .panel .friend:hover .x, .panel .friend:focus-within .x {
   width: 32px;
   margin-left: 0;
+  margin-right: 0;
   opacity: 1;
   pointer-events: auto;
 }
 @media (hover: none) {
-  .panel .friend .x { width: 32px; margin-left: 0; opacity: 1; pointer-events: auto; }
+  .panel .friend .x { width: 32px; margin-left: 0; margin-right: 0; opacity: 1; pointer-events: auto; }
   .players .friend .x { opacity: 1; pointer-events: auto; }
 }
 .panel .empty { padding: 8px 12px; font-size: 14px; }
@@ -339,7 +341,7 @@ input[role="switch"]:checked::after { background: var(--accent-ink); transform: 
 .players .friend { min-height: 58px; }
 .players .who small { font-variant-numeric: tabular-nums; }
 .players .friend:not(:hover):not(:focus-within) .x { opacity: 0; }
-.code-row { display: flex; gap: 8px; align-items: center; padding: 8px; border-radius: var(--pill); background: var(--surface); }
+.code-row { display: flex; gap: 8px; align-items: center; padding: 8px; border-radius: var(--card); background: var(--surface); }
 .code { flex: 1; min-width: 0; padding: 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 14px/1.6 "Cascadia Mono", Consolas, monospace; user-select: all; }
 details summary { display: flex; align-items: center; gap: 8px; width: fit-content; padding: 8px 4px; cursor: pointer; color: var(--muted); }
 details summary::-webkit-details-marker { display: none; }
@@ -368,24 +370,25 @@ details[open]::details-content { grid-template-rows: 1fr; opacity: 1; }
 kbd { padding: 2px 8px; border-radius: 10px; background: var(--raised); color: var(--muted); font-size: 12px; }
 
 /* friends */
-.me-chip { align-self: flex-start; display: inline-flex; align-items: center; gap: 10px; height: 46px; padding: 0 16px 0 5px; border: 0; border-radius: var(--control); background: var(--surface); transition: background .15s; }
+.me-chip { align-self: flex-start; display: inline-flex; align-items: center; gap: 10px; height: 46px; padding: 0 8px; border: 0; border-radius: var(--control); background: var(--surface); transition: background .15s; }
 .me-chip:hover { background: var(--raised); }
 .me-chip:active { background: var(--press); }
 .me-chip b { font-weight: 600; }
-.me-chip .avatar { width: 36px; height: 36px; font-size: 14px; }
+.me-chip .avatar { width: 30px; height: 30px; font-size: 12.5px; }
 .me-chip svg { width: 16px; height: 16px; color: var(--faint); }
 .tag { color: var(--faint); font-weight: 500; }
 .avatar { display: grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: 50%; color: var(--text); font-weight: 650; font-size: 16px; text-transform: uppercase; background: #3b3b3b; }
 .avatar.small { width: 34px; height: 34px; font-size: 14px; }
 .section { margin: 10px 0 -6px; padding: 0 16px; color: var(--faint); font-size: 13px; font-weight: 600; }
-.friend { display: flex; align-items: center; gap: 8px; min-height: 64px; padding: 10px 12px 10px 14px; border-top: 1px solid var(--sep); border-radius: var(--pill); }
+.friend { display: flex; align-items: center; gap: 8px; min-height: 64px; padding: 10px 12px; border-top: 1px solid var(--sep); border-radius: 18px; }
 .friend:first-child { border-top: 0; }
-.friend .who { flex: 1; min-width: 0; display: flex; flex-direction: column; padding-left: 2px; }
+.friend .who { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .friend .who b { font-weight: 600; overflow-wrap: anywhere; }
 .friend .tag { display: inline-block; }
 .friend .who small { color: var(--faint); font-size: 13px; }
 .friend .x { width: 36px; height: 36px; flex: none; }
 .friend .x:disabled { opacity: .4; cursor: default; }
+.panel .friend .x:last-of-type { margin-right: -8px; }
 .friend .x svg { width: 16px; height: 16px; }
 .friend.confirm .avatar { display: none; }
 .friend.confirm .btn:last-child { box-shadow: inset 0 0 0 1px #686868; }
@@ -787,7 +790,7 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
 .call-stage.has-streams .call-grid { gap: 8px; }
 .call-stage.has-streams .call-card { min-width: 96px; padding: 8px; gap: 10px; flex-direction: row; align-items: center; }
 .call-stage.has-streams .call-card .avatar { width: 32px; height: 32px; font-size: 13px; }
-.call-stage.has-streams .call-card b { font-size: 13px; max-width: 120px; }
+.call-stage.has-streams .call-card b { flex: 1; min-width: 0; font-size: 13px; max-width: 120px; }
 .call-stage.has-streams .call-card small { display: none; }
 .call-stage.has-streams .call-controls { padding: 5px; }
 .call-stage.has-streams .call-controls .round { width: 40px; height: 40px; }
@@ -906,9 +909,6 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   .call-controls { padding: 5px; gap: 10px; }
   .call-controls .round { width: 46px; height: 46px; }
   .call-controls .round svg { width: 21px; height: 21px; }
-  .call-dock { padding: 8px; }
-  .call-dock-status { font-size: 12.5px; }
-  .call-dock-title { font-size: 14px; }
   .btn { height: 40px; padding: 0 16px; font-size: 14.5px; }
   .btn.small { height: 34px; padding: 0 13px; font-size: 13.5px; }
   #home.wide, .session { width: min(460px, 100%); margin-inline: auto; }
@@ -1099,4 +1099,68 @@ main:has(> #chat:not([hidden])) > #invites {
   .screen-rail { flex-direction: row; flex-basis: auto; max-height: 88px; }
   .screen-rail .screen-tile { width: auto; height: 100%; }
   .call-stage.has-streams:not(.has-height) { height: clamp(280px, 52vh, 620px); }
+}
+
+/* Native fullscreen for a stream: hide every piece of app chrome so the video
+   really covers the whole screen, not just the WebView client area. */
+body.is-stage-fullscreen { overflow: hidden; }
+body.is-stage-fullscreen .bar,
+body.is-stage-fullscreen .panel,
+body.is-stage-fullscreen .call-dock,
+body.is-stage-fullscreen .chat-head,
+body.is-stage-fullscreen .chat-messages,
+body.is-stage-fullscreen .chat-typing,
+body.is-stage-fullscreen .chat-composer,
+body.is-stage-fullscreen .call-grid,
+body.is-stage-fullscreen .call-controls,
+body.is-stage-fullscreen .stage-note,
+body.is-stage-fullscreen .call-resizer,
+body.is-stage-fullscreen .screen-rail,
+body.is-stage-fullscreen .screen-bar {
+  display: none !important;
+}
+body.is-stage-fullscreen .layout { display: block; height: 100%; }
+body.is-stage-fullscreen main {
+  display: block;
+  height: 100%;
+  padding: 0;
+  overflow: hidden;
+  /* main has a view-transition-name, which would otherwise make it the
+     containing block and stop `position: fixed` from reaching the viewport. */
+  view-transition-name: none;
+}
+body.is-stage-fullscreen .chat-view {
+  display: block;
+  border: 0;
+  border-radius: 0;
+  background: #000;
+}
+body.is-stage-fullscreen .call-stage {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100% !important;
+  max-height: none !important;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: #000;
+  z-index: 100;
+}
+body.is-stage-fullscreen .screen-grid,
+body.is-stage-fullscreen .screen-grid.is-focus { display: block; height: 100%; }
+body.is-stage-fullscreen .screen-tile { display: none; }
+body.is-stage-fullscreen .screen-tile.is-fs {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  background: #000;
+  cursor: zoom-out;
+}
+body.is-stage-fullscreen .screen-tile.is-fs canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
 }
