@@ -6,7 +6,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -47,9 +47,46 @@ fn curl() -> Result<Command> {
     Ok(command)
 }
 
-fn signal(topic: &str) -> String {
-    format!("{ORIGIN}/{topic}")
+/// Signalling origin. ntfy.sh by default; `DUOLINK_SIGNAL_URL` points the client
+/// at a self-hosted instance when the public service is rate-limited or blocked.
+fn origin() -> String {
+    std::env::var("DUOLINK_SIGNAL_URL")
+        .ok()
+        .map(|url| url.trim().trim_end_matches('/').to_owned())
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .unwrap_or_else(|| ORIGIN.to_owned())
 }
+
+fn signal(topic: &str) -> String {
+    format!("{}/{topic}", origin())
+}
+
+/// ntfy's free tier allows 250 messages per day per IP; keep a margin so normal
+/// invites and friend requests still work after a burst.
+const DAILY_POST_LIMIT: u32 = 180;
+/// Never send two signalling messages closer than this.
+const MIN_POST_GAP: Duration = Duration::from_secs(2);
+
+struct PostBudget {
+    sent_today: u32,
+    day_start: Instant,
+    last: Option<Instant>,
+}
+
+impl PostBudget {
+    fn new() -> Self {
+        Self { sent_today: 0, day_start: Instant::now(), last: None }
+    }
+
+    fn prune(&mut self) {
+        if self.day_start.elapsed() >= Duration::from_secs(24 * 3600) {
+            self.sent_today = 0;
+            self.day_start = Instant::now();
+        }
+    }
+}
+
+static POST_BUDGET: Mutex<Option<PostBudget>> = Mutex::new(None);
 
 fn signal_curl() -> Result<Command> {
     let mut command = curl()?;
@@ -68,6 +105,25 @@ pub(crate) struct SignalEvent {
 }
 
 pub(crate) fn post(topic: &str, body: &str, timeout: &str) -> Result<u16> {
+    // A public ntfy topic allows only 250 messages per day per IP, and the app
+    // shares that budget with every other DuoLink user behind the same NAT.
+    // A local token bucket stops a retry storm from burning it in minutes.
+    {
+        let mut guard = POST_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        let budget = guard.get_or_insert_with(PostBudget::new);
+        budget.prune();
+        if budget.sent_today >= DAILY_POST_LIMIT {
+            anyhow::bail!("Лимит отправки исчерпан на сегодня. Попробуйте позже.");
+        }
+        if let Some(last) = budget.last {
+            let gap = last.elapsed();
+            if gap < MIN_POST_GAP {
+                thread::sleep(MIN_POST_GAP - gap);
+            }
+        }
+        budget.last = Some(Instant::now());
+        budget.sent_today = budget.sent_today.saturating_add(1);
+    }
     let mut child = signal_curl()?
         .args(["--max-time", timeout, "--data-binary", "@-",
             "--output", "NUL", "--write-out", "%{http_code}"])

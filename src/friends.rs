@@ -36,6 +36,9 @@ const MAIL_WINDOW: u64 = 12 * 3600;
 /// Refresh the directory entry periodically while DuoLink runs.
 pub const DIRECTORY_REFRESH: Duration = Duration::from_secs(4 * 3600);
 pub const DIRECTORY_RETRY: Duration = Duration::from_secs(30);
+/// After the public signalling service rate-limits us, wait for its daily quota
+/// to reset instead of retrying every half a minute.
+pub const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(30 * 60);
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -435,8 +438,22 @@ pub fn inbox_topic(key: &[u8; 32]) -> String {
     topic("inbox", key)
 }
 
+/// Decodes a base64url public key from storage.
+pub fn parse_public(text: &str) -> Option<[u8; 32]> {
+    let bytes = URL_SAFE_NO_PAD.decode(text.trim()).ok()?;
+    <[u8; 32]>::try_from(bytes.as_slice()).ok()
+}
+
 fn directory_topic(name: &str, tag: u16) -> String {
     topic("directory", format!("{}#{tag:04}", name.to_ascii_lowercase()).as_bytes())
+}
+
+/// The public signalling service allows only 250 messages per day per IP, so a
+/// rate-limited reply must be recognised and retried much later.
+pub const RATE_LIMITED: &str = "лимит отправки";
+
+pub fn is_rate_limited(error: &anyhow::Error) -> bool {
+    format!("{error:#}").to_lowercase().contains(RATE_LIMITED)
 }
 
 fn post(topic: &str, body: &str) -> Result<()> {
@@ -446,8 +463,7 @@ fn post(topic: &str, body: &str) -> Result<()> {
         }
         match infra::post(topic, body, "10").unwrap_or(0) {
             200..=299 => return Ok(()),
-            429 if attempt == 2 => bail!("Лимит отправки. Попробуйте позже."),
-            429 => {}
+            429 => bail!("Лимит отправки исчерпан: у публичного сигнального сервиса 250 сообщений в сутки на IP. Попробуйте позже."),
             400..=499 => bail!("Сервис отклонил сообщение."),
             _ => {}
         }
@@ -505,7 +521,7 @@ pub fn publish_nickname(name: &str, public: &[u8; 32]) -> Result<()> {
         }
     }
     if last_status == 429 {
-        bail!("Лимит отправки. Попробуйте позже.");
+        bail!("Лимит отправки исчерпан: у публичного сигнального сервиса 250 сообщений в сутки на IP. Попробуйте позже.");
     }
     bail!("Сервис временно недоступен. Попробуйте позже.")
 }
@@ -633,10 +649,113 @@ impl MailHistory {
     }
 }
 
+/* ---------------------------------------------------------------- outbox */
+
+/// One sealed message waiting for delivery.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct PendingMail {
+    /// Recipient public key, base64url.
+    pub key: String,
+    /// Sealed envelope.
+    pub envelope: String,
+    /// Delivery attempts already made.
+    pub tries: u32,
+    /// Unix time before which no new attempt should be made.
+    pub due: u64,
+    /// When the message was queued.
+    #[serde(default)]
+    pub created: u64,
+}
+
+/// Durable queue of outgoing envelopes. The public signalling service can be
+/// rate-limited for hours, so a friend request must never be dropped: keep it
+/// on disk and retry until it is delivered or expires.
+#[derive(Default, Deserialize, Serialize)]
+pub struct Outbox {
+    #[serde(default)]
+    pub entries: Vec<PendingMail>,
+}
+
+/// How long an undelivered envelope is kept: long enough to outlive a daily
+/// reset of the public quota.
+const OUTBOX_TTL: u64 = 3 * 24 * 3600;
+const OUTBOX_MAX: usize = 200;
+
+fn outbox_path(data: &Path) -> PathBuf {
+    data.join("outbox.json")
+}
+
+impl Outbox {
+    pub fn load(data: &Path) -> Self {
+        let path = outbox_path(data);
+        let mut outbox: Self = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let now = now();
+        outbox.entries.retain(|entry| entry.due.saturating_sub(OUTBOX_TTL) <= now);
+        outbox
+    }
+
+    pub fn save(&self, data: &Path) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(data)?;
+        serde_json::to_writer(file.as_file_mut(), self)?;
+        file.persist(outbox_path(data))?;
+        Ok(())
+    }
+
+    /// Queues an envelope, replacing any pending one for the same recipient.
+    pub fn push(&mut self, key: &[u8; 32], envelope: &str) {
+        let key = URL_SAFE_NO_PAD.encode(key);
+        self.entries.retain(|entry| entry.key != key);
+        if self.entries.len() >= OUTBOX_MAX {
+            self.entries.remove(0);
+        }
+        self.entries.push(PendingMail {
+            key,
+            envelope: envelope.to_owned(),
+            tries: 0,
+            due: 0,
+            created: now(),
+        });
+    }
+
+    /// Removes a delivered envelope.
+    pub fn delivered(&mut self, key: &[u8; 32]) {
+        let key = URL_SAFE_NO_PAD.encode(key);
+        self.entries.retain(|entry| entry.key != key);
+    }
+
+    /// Returns the next due entry index without removing it.
+    pub fn next_due(&self, now: u64) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.due <= now)
+    }
+
+    /// Reschedules an entry after a failed attempt. The first retries are quick,
+    /// then it settles into a slow rhythm so a long rate-limit window only
+    /// costs a handful of requests.
+    pub fn retry_later(&mut self, index: usize, now: u64) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.tries = entry.tries.saturating_add(1);
+            let delay = match entry.tries {
+                1 => 60,
+                2 => 5 * 60,
+                3 => 15 * 60,
+                4 => 30 * 60,
+                _ => 60 * 60,
+            };
+            entry.due = now + delay;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn me(dir: &Path, name: &str) -> Me {
         let mut me = Me::load_or_create(dir).unwrap();
         me.rename(name).unwrap();

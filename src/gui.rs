@@ -35,7 +35,7 @@ use crate::{
     chat::{ChatMessage, ChatStore, Group, dm_chat_id, group_chat_id},
     friends::{
         self, Book, DIRECTORY_REFRESH, DIRECTORY_RETRY, INVITE_LIFETIME, Inbox, Incoming, MailHistory, Me, Message,
-        Status,
+        RATE_LIMIT_BACKOFF, Status,
     },
     media::{Form, Preferences},
     mesh::{MeshEvent, MeshPacket, PeerMesh, SyncMessage, call_id_hash},
@@ -650,12 +650,13 @@ impl Pane {
 /// Results of background work, delivered back to the UI thread.
 enum Job {
     Network(crate::tunnel::Mapping),
-    Announced { name: String, published: bool },
+    Announced { name: String, result: Result<()> },
     NickPublished { name: String, result: Result<()> },
     Lookup { name: String, input: String, result: Result<[u8; 32]> },
     FriendRequest { key: [u8; 32], new: bool, input: String, result: Result<()> },
     FriendAccepted { key: [u8; 32], input: Option<String>, result: Result<()> },
     InviteSent { key: [u8; 32], at: u64, result: Result<()> },
+    OutboxDelivered { key: [u8; 32], delivered: bool },
 }
 
 #[derive(Serialize)]
@@ -700,7 +701,7 @@ struct App {
     #[serde(skip)]
     active_call: Option<ActiveCall>,
     #[serde(skip)]
-    last_knock: HashMap<[u8; 32], Instant>,
+    last_knock: HashMap<[u8; 32], (u32, Instant)>,
     #[serde(skip)]
     typing_map: HashMap<(String, [u8; 32]), Instant>,
     #[serde(skip)]
@@ -719,6 +720,12 @@ struct App {
     inbox: Option<Inbox>,
     #[serde(skip)]
     mail_history: MailHistory,
+    /// Outgoing envelopes that could not be delivered yet (rate limits, offline).
+    /// Persisted so a friend request survives a restart.
+    #[serde(skip)]
+    outbox: friends::Outbox,
+    #[serde(skip)]
+    outbox_next: Instant,
     #[serde(skip)]
     sending_requests: HashSet<[u8; 32]>,
     #[serde(skip)]
@@ -837,6 +844,8 @@ impl App {
             retry_nickname_at: None,
             nick_retry_count: 0,
             mail_history: MailHistory::load(&data),
+            outbox: friends::Outbox::load(&data),
+            outbox_next: Instant::now() + Duration::from_secs(2),
             sending_requests: HashSet::new(),
             identity,
             book,
@@ -908,8 +917,8 @@ impl App {
         let sender = self.jobs.0.clone();
         let wake = self.wake.clone();
         thread::spawn(move || {
-            let published = friends::announce(&name, &key).is_ok();
-            let _ = sender.send(Job::Announced { name, published });
+            let result = friends::announce(&name, &key);
+            let _ = sender.send(Job::Announced { name, result });
             wake();
         });
     }
@@ -1202,17 +1211,25 @@ impl App {
     fn knock_peer(&mut self, peer: [u8; 32], call_id: Option<String>, chat_id: Option<String>) {
         let Some(mesh) = &self.mesh else { return };
         if mesh.is_online(&peer) && call_id.is_none() {
+            // Connected: forget past attempts so a later disconnect knocks at once.
+            self.last_knock.remove(&peer);
             return;
         }
-        if self
+        // Signalling rides a public ntfy topic with a hard daily quota (250
+        // messages per IP), so knocks must be rare. A knock sent in reply to an
+        // incoming one is the least urgent: give it a long minimum interval so
+        // two clients cannot keep answering each other.
+        let (attempt, at) = self
             .last_knock
             .get(&peer)
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
-            && call_id.is_none()
-        {
+            .copied()
+            .unwrap_or((0, Instant::now() - Duration::from_secs(3600)));
+        let base = if call_id.is_some() { 4 } else { 30 };
+        let wait = Duration::from_secs(base).saturating_mul(1u32 << attempt.min(3));
+        if at.elapsed() < wait {
             return;
         }
-        self.last_knock.insert(peer, Instant::now());
+        self.last_knock.insert(peer, (attempt.saturating_add(1), Instant::now()));
         let (addrs, cert_fp) = mesh.local_candidates();
         self.tell(
             &peer,
@@ -1441,12 +1458,47 @@ impl App {
         }
     }
 
-    fn send(&self, to: [u8; 32], message: &Message, done: impl FnOnce(Result<()>) -> Job + Send + 'static) {
-        let envelope = self.identity.seal(&to, message);
+    /// Queues the envelope first, then tries to deliver it. If the public
+    /// signalling service is rate-limited or the network is down, the message
+    /// stays on disk and is retried by `drain_outbox` until it gets through.
+    fn send(&mut self, to: [u8; 32], message: &Message, done: impl FnOnce(Result<()>) -> Job + Send + 'static) {
+        let Ok(envelope) = self.identity.seal(&to, message) else { return };
+        // Queue first, deliver second: nothing is lost if the public signalling
+        // service is rate-limited or the network drops.
+        self.outbox.push(&to, &envelope);
+        let _ = self.outbox.save(&self.data);
         let sender = self.jobs.0.clone();
         let wake = self.wake.clone();
         thread::spawn(move || {
-            let _ = sender.send(done(envelope.and_then(|envelope| friends::deliver(&envelope, &to))));
+            let outcome = friends::deliver(&envelope, &to);
+            let _ = sender.send(done(outcome));
+            wake();
+        });
+    }
+
+    /// Delivers queued envelopes that are due. Runs from `poll`, so nothing is
+    /// lost while the public signalling service is rate-limited or the app is
+    /// offline; the queue is persisted and resumes on the next start.
+    fn drain_outbox(&mut self) {
+        if self.outbox.is_empty() || Instant::now() < self.outbox_next {
+            return;
+        }
+        self.outbox_next = Instant::now() + Duration::from_secs(20);
+        let now = friends::now();
+        let Some(index) = self.outbox.next_due(now) else {
+            return;
+        };
+        let entry = self.outbox.entries[index].clone();
+        let Some(key) = friends::parse_public(&entry.key) else {
+            self.outbox.entries.remove(index);
+            let _ = self.outbox.save(&self.data);
+            return;
+        };
+        let sender = self.jobs.0.clone();
+        let wake = self.wake.clone();
+        thread::spawn(move || {
+            let delivered = friends::deliver(&entry.envelope, &key).is_ok();
+            let _ = sender.send(Job::OutboxDelivered { key, delivered });
             wake();
         });
     }
@@ -1479,10 +1531,19 @@ impl App {
     }
 
     fn accept_friend(&mut self, key: [u8; 32], input: Option<String>) {
+        // Accept locally first: the friendship is the user's decision, and the
+        // outgoing notice must not depend on a public signalling service that
+        // can be rate-limited. Delivery is retried in the background.
+        if let Some(friend) = self.book.find(&key).cloned()
+            && friend.status == Status::Incoming
+        {
+            self.book.set(&key, &friend.name, Status::Friend);
+        }
         if self.sending_requests.insert(key) {
+            let message = Message::FriendAccept { name: self.identity.name.clone() };
             self.send(
                 key,
-                &Message::FriendAccept { name: self.identity.name.clone() },
+                &message,
                 move |result| Job::FriendAccepted { key, input, result },
             );
         }
@@ -1696,9 +1757,9 @@ impl App {
                 if let Some(mesh) = &self.mesh {
                     mesh.connect(from, addrs, cert_fp);
                 }
-                if call_id.is_some() {
-                    self.last_knock.remove(&from);
-                }
+                // Do NOT reset the knock throttle here: answering every incoming
+                // knock produced an endless knock ping-pong, which burned the
+                // public ntfy message quota within minutes.
                 self.knock_peer(from, None, None);
                 if let Some(raw_cid) = chat_id
                     && call_id.is_some()
@@ -2423,6 +2484,7 @@ impl App {
 
     fn poll(&mut self, view: &WebView, tray: &mut Option<TrayHandle>) {
         self.session_active.store(self.active(), Ordering::Relaxed);
+        self.drain_outbox();
         if let (Some(presence), Some(true)) = (&self.presence, self.discord) {
             let status = self.presence_status();
             if self.shown_presence.as_ref() != Some(&status) {
@@ -2541,9 +2603,15 @@ impl App {
         for job in self.jobs.1.try_iter().collect::<Vec<_>>() {
             match job {
                 Job::Network(mapping) => self.network = Some(mapping.label()),
-                Job::Announced { name, published } => {
+                Job::Announced { name, result } => {
                     if name == self.identity.name && self.next_announce.is_none() {
-                        let delay = if published { DIRECTORY_REFRESH } else { DIRECTORY_RETRY };
+                        let delay = match &result {
+                            Ok(()) => DIRECTORY_REFRESH,
+                            // Rate limited: retrying every 30 s only wastes the
+                            // request budget. Wait for the daily quota to reset.
+                            Err(error) if friends::is_rate_limited(error) => RATE_LIMIT_BACKOFF,
+                            Err(_) => DIRECTORY_RETRY,
+                        };
                         self.next_announce = Some(Instant::now() + delay);
                     }
                     continue;
@@ -2573,6 +2641,8 @@ impl App {
                         self.nick_retry_count = self.nick_retry_count.saturating_add(1);
                         let delay = if requested {
                             Duration::from_secs(10)
+                        } else if friends::is_rate_limited(&error) {
+                            RATE_LIMIT_BACKOFF
                         } else {
                             match self.nick_retry_count {
                                 1 => DIRECTORY_RETRY,
@@ -2645,17 +2715,28 @@ impl App {
                     if let (Ok(()), Some(input)) = (&result, input) {
                         let _ = clear_friend_input(view, &input);
                     }
-                    if let Some(friend) = self.book.find(&key).filter(|entry| entry.status == Status::Incoming) {
-                        match result {
-                            Ok(()) => {
-                                let name = friend.name.clone();
-                                self.book.set(&key, &name, Status::Friend);
-                            }
-                            Err(error) => {
-                                let _ = toast(view, &error.to_string());
-                            }
-                        }
+                    // The friendship was already accepted locally. Only report a
+                    // delivery problem: the peer will learn about it when their
+                    // own request is answered or on the next retry.
+                    if let Err(error) = result {
+                        append_log(&self.data, "friends.log", &format!("Friend accept delivery: {error:#}"));
                     }
+                }
+                Job::OutboxDelivered { key, delivered } => {
+                    if delivered {
+                        self.outbox.delivered(&key);
+                        let _ = self.outbox.save(&self.data);
+                    } else if let Some(index) = self
+                        .outbox
+                        .entries
+                        .iter()
+                        .position(|entry| friends::parse_public(&entry.key) == Some(key))
+                    {
+                        self.outbox.retry_later(index, friends::now());
+                        let _ = self.outbox.save(&self.data);
+                    }
+                    self.outbox_next = Instant::now() + Duration::from_secs(15);
+                    continue;
                 }
                 Job::InviteSent { key, at, result } => {
                     if let Some(index) = self.host_for.iter().position(|t| t.key == key && t.sent_at == Some(at)) {
@@ -3001,6 +3082,8 @@ impl App {
 
         // Periodic call handshake retry: if a call is active and any peer hasn't joined yet,
         // keep sending CallJoin (if QUIC is up) or PeerKnock (to complete NAT hole-punching).
+        // PeerKnock goes through ntfy, which has a strict daily quota, so the knock part
+        // backs off per peer instead of firing every couple of seconds.
         let retry_info = self.active_call.as_mut().and_then(|c| {
             if c.last_retry.elapsed() >= Duration::from_millis(2500) {
                 c.last_retry = Instant::now();
@@ -3028,7 +3111,6 @@ impl App {
                         );
                     }
                 } else {
-                    self.last_knock.remove(&peer);
                     self.knock_peer(peer, Some(call_id.clone()), Some(chat_id.clone()));
                 }
             }
