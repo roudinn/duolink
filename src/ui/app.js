@@ -1435,7 +1435,7 @@ document.addEventListener("click", (e) => {
         break;
       case "open_screen_picker":
         send("list_share_sources");
-        $("screen-picker").showModal();
+        if (!$("screen-picker").open) $("screen-picker").showModal();
         if (state) renderScreenPicker(state);
         break;
       case "close_screen_picker":
@@ -1931,7 +1931,7 @@ document.addEventListener("keydown", (e) => {
     if (state.call.sharing) send("call_stop_screen");
     else {
       send("list_share_sources");
-      $("screen-picker").showModal();
+      if (!$("screen-picker").open) $("screen-picker").showModal();
       renderScreenPicker(state);
     }
   } else if (matchesHotkey(e, hotkeys.leave)) {
