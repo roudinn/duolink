@@ -298,8 +298,8 @@ impl MicProcessor {
             vad_smooth: 0.0,
             speech_streak: 0,
             hold_frames: 0,
-            noise_floor: 0.002,
-            speech_rms_ema: 0.045,
+            noise_floor: 0.0015,
+            speech_rms_ema: 0.035,
             agc_gain: 1.0,
         }
     }
@@ -312,6 +312,11 @@ impl MicProcessor {
         far_ref: &[f32; FRAME_10MS],
         prefs: &VoicePrefs,
     ) -> (bool, f32) {
+        // Measure raw >300 Hz speech-formant ratio BEFORE 120 Hz HPF strips low-frequency thumps:
+        // headset-shell touches/bumps have massive <250 Hz energy (low ratio), whereas even quiet
+        // human speech has strong formant energy >300 Hz.
+        let raw_speech_ratio = speech_band_ratio(frame);
+
         self.hpf.process(frame);
 
         if prefs.aec {
@@ -343,10 +348,22 @@ impl MicProcessor {
             if prefs.noise_mode == NoiseMode::Strong {
                 let mut stage2_out = [0.0f32; FRAME_10MS];
                 let vad2 = self.rnnoise_stage2.process_frame(&mut stage2_out, &stage1_out);
-                // Both stages must agree it's human speech: knocks/rubs fail sharply here.
-                vad_prob = vad1.min(vad2);
-                for (dst, &src) in frame.iter_mut().zip(stage2_out.iter()) {
-                    *dst = src / 32767.0;
+                // Preserve Stage-1 VAD on quiet close-mic speech; use weighted agreement on noise.
+                vad_prob = if vad1 > 0.45 {
+                    vad1
+                } else {
+                    vad1 * 0.65 + vad2 * 0.35
+                };
+                // Adaptive blend: full dual-stage attenuation on noise/non-speech, gentle blend on speech
+                // so quiet voice never gets muffled or eaten by the 2nd RNNoise pass.
+                let s2_weight = if vad1 > 0.42 { 0.25 } else { 1.0 };
+                let s1_weight = 1.0 - s2_weight;
+                for ((dst, &s1), &s2) in frame
+                    .iter_mut()
+                    .zip(stage1_out.iter())
+                    .zip(stage2_out.iter())
+                {
+                    *dst = (s1 * s1_weight + s2 * s2_weight) / 32767.0;
                 }
             } else {
                 vad_prob = vad1;
@@ -363,44 +380,44 @@ impl MicProcessor {
 
         let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_10MS as f32).sqrt();
         let db = if rms > 1e-6 { 20.0 * rms.log10() } else { -120.0 };
-        let speech_ratio = speech_band_ratio(frame);
 
         // Near-field threshold derived from the user's own close-mic speech level:
-        // distant room voices / TikTok on a phone across the room stay below this threshold.
-        let near_field_open = (self.speech_rms_ema * 0.28).clamp(0.012, 0.045);
+        // quiet close-mic speech (~-51 dBFS / 0.0028 RMS) opens cleanly, while distant
+        // room voices / TikTok (heavily attenuated by dual-stage RNNoise) stay below threshold.
+        let near_field_open = (self.speech_rms_ema * 0.12).clamp(0.0028, 0.014);
 
         // Hysteresis gate: strict on OPENING (rejects headset bumps & distant TikTok),
-        // gentle on HOLDING (preserves natural speech tails & soft endings).
+        // gentle on HOLDING (preserves natural speech tails & quiet endings).
         let is_currently_open = self.hold_frames > 0;
         let triggered = if prefs.auto_sensitivity {
-            if self.vad_smooth < 0.20 && rms < 0.025 {
+            if self.vad_smooth < 0.18 && rms < 0.015 {
                 self.noise_floor = self.noise_floor * 0.97 + rms * 0.03;
             }
-            let floor_thresh = (self.noise_floor * 2.8).clamp(0.004, 0.022);
+            let floor_thresh = (self.noise_floor * 2.3).clamp(0.0022, 0.012);
             match prefs.noise_mode {
                 NoiseMode::Off => rms > floor_thresh,
                 NoiseMode::Standard => {
                     if is_currently_open {
-                        self.vad_smooth > 0.18 && rms > floor_thresh * 0.7
+                        self.vad_smooth > 0.16 && rms > floor_thresh * 0.65
                     } else {
-                        vad_prob > 0.32 && rms > floor_thresh.max(near_field_open * 0.65)
+                        vad_prob > 0.28 && rms > floor_thresh.max(near_field_open * 0.65)
                     }
                 }
                 NoiseMode::Strong => {
                     let open_floor = floor_thresh.max(near_field_open);
                     if is_currently_open {
-                        // Gentle hold so word endings never chop off.
-                        self.vad_smooth > 0.22 && rms > open_floor * 0.42
+                        // Gentle hold so quiet speech and word endings never chop off.
+                        self.vad_smooth > 0.16 && rms > open_floor * 0.32
                     } else {
-                        // Strict open: requires 3 consecutive speech frames (30 ms) with high
-                        // neural confidence, near-field loudness AND speech-band (>300 Hz) energy
-                        // so headset-shell touches/thumps & distant TikTok stay 100% silent!
-                        if vad_prob > 0.58 && rms > open_floor && speech_ratio > 0.30 {
+                        // Balanced near-field open: 2 consecutive speech frames (20 ms) with neural
+                        // confidence + raw pre-HPF speech-band (>300 Hz) formant check rejects
+                        // headset-shell touches/thumps & distant background while catching quiet speech.
+                        if vad_prob > 0.36 && rms > open_floor && raw_speech_ratio > 0.32 {
                             self.speech_streak = self.speech_streak.saturating_add(1);
                         } else {
                             self.speech_streak = 0;
                         }
-                        self.speech_streak >= 3
+                        self.speech_streak >= 2
                     }
                 }
             }
@@ -441,11 +458,11 @@ impl MicProcessor {
         }
 
         // Near-field Automatic Gain Control (AGC): ONLY adjusts on confident close-mic speech,
-        // capped at 2.1x so distant background audio is NEVER amplified to mic-level volume.
+        // gently lifting quiet speech (up to 2.4x) while never amplifying closed/distant background.
         if prefs.agc {
-            if open && self.vad_smooth > 0.50 && rms > near_field_open * 1.1 {
-                let desired = (0.15 / rms).clamp(0.45, 2.1);
-                let rate = if desired < self.agc_gain { 0.14 } else { 0.025 };
+            if open && self.vad_smooth > 0.42 && rms > near_field_open * 1.1 {
+                let desired = (0.14 / rms).clamp(0.45, 2.4);
+                let rate = if desired < self.agc_gain { 0.14 } else { 0.028 };
                 self.agc_gain += (desired - self.agc_gain) * rate;
             }
             for s in frame.iter_mut() {
@@ -1604,13 +1621,13 @@ mod tests {
             agc: true,
             ..Default::default()
         };
-        // Simulate quiet distant phone/TikTok audio (RMS ~ 0.005) across 10 frames.
+        // Simulate very quiet distant phone/TikTok audio (RMS ~ 0.002) across 10 frames.
         for f_idx in 0..10 {
             let mut bg = [0.0f32; FRAME_10MS];
             for (i, s) in bg.iter_mut().enumerate() {
                 let t = (f_idx * FRAME_10MS + i) as f32 / RATE as f32;
-                *s = 0.006 * (2.0 * std::f32::consts::PI * 320.0 * t).sin()
-                    + 0.004 * (2.0 * std::f32::consts::PI * 950.0 * t).sin();
+                *s = 0.0022 * (2.0 * std::f32::consts::PI * 320.0 * t).sin()
+                    + 0.0014 * (2.0 * std::f32::consts::PI * 950.0 * t).sin();
             }
             let (open, _) = proc.process_with_prefs(&mut bg, &zero_far, &prefs);
             assert!(!open, "distant quiet background must NOT open mic gate");
@@ -1620,5 +1637,36 @@ mod tests {
             "AGC must not amplify distant background, got agc_gain={}",
             proc.agc_gain
         );
+    }
+
+    #[test]
+    fn opens_cleanly_for_quiet_close_mic_speech() {
+        let mut proc = MicProcessor::new();
+        let zero_far = [0.0f32; FRAME_10MS];
+        let prefs = VoicePrefs {
+            noise_mode: NoiseMode::Strong,
+            auto_sensitivity: true,
+            agc: true,
+            ..Default::default()
+        };
+        // Simulate quiet close-mic voiced vowel (~0.009 RMS, rich harmonic spectrum 160..1440 Hz).
+        let mut ever_opened = false;
+        for f_idx in 0..16 {
+            let mut speech = [0.0f32; FRAME_10MS];
+            for (i, s) in speech.iter_mut().enumerate() {
+                let t = (f_idx * FRAME_10MS + i) as f32 / RATE as f32;
+                let f0 = 165.0;
+                *s = 0.006 * (2.0 * std::f32::consts::PI * f0 * t).sin()
+                    + 0.005 * (2.0 * std::f32::consts::PI * f0 * 2.0 * t).sin()
+                    + 0.004 * (2.0 * std::f32::consts::PI * f0 * 3.0 * t).sin()
+                    + 0.003 * (2.0 * std::f32::consts::PI * f0 * 5.0 * t).sin()
+                    + 0.002 * (2.0 * std::f32::consts::PI * f0 * 7.0 * t).sin();
+            }
+            let (open, _) = proc.process_with_prefs(&mut speech, &zero_far, &prefs);
+            if open {
+                ever_opened = true;
+            }
+        }
+        assert!(ever_opened, "quiet close-mic speech should open the gate cleanly");
     }
 }

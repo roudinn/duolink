@@ -583,9 +583,11 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   position: relative;
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: 10px;
   flex: none;
-  padding-bottom: 4px;
+  min-height: 150px;
+  padding-bottom: 18px;
   overflow: hidden;
 }
 .call-stage.has-height { height: var(--stage-h); }
@@ -666,26 +668,29 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
 }
 
 .call-resizer {
-  flex: none;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 6;
   display: grid;
   place-items: center;
-  height: 12px;
-  margin-top: -4px;
+  height: 14px;
   cursor: ns-resize;
   user-select: none;
   touch-action: none;
 }
 .call-resizer span {
-  width: 44px;
+  width: 48px;
   height: 4px;
   border-radius: 99px;
-  background: var(--sep);
+  background: rgb(255 255 255 / .18);
   transition: background-color 140ms, width 140ms;
 }
 .call-resizer:hover span,
 .call-resizer.is-dragging span {
-  width: 72px;
-  background: var(--muted);
+  width: 84px;
+  background: var(--text);
 }
 
 .call-card { position: relative; cursor: context-menu; }

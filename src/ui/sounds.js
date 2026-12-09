@@ -1,115 +1,390 @@
 "use strict";
 
-// Crisp, low-fatigue Discord-style UI sound effects synthesized via Web Audio API.
+// Tactile, organic UI sound engine (marimba/kalimba plucks, Rhodes tines, damped switch taps,
+// and a warm short stereo room reverb) synthesized via Web Audio API.
 // Zero external files, instant response, respects state.sounds toggle.
 (function () {
   let ctx = null;
+  let bus = null;
   let enabled = true;
   let ringTimer = null;
 
-  function ensureCtx() {
+  function createNoiseBuffer(ac) {
+    const len = Math.floor(ac.sampleRate * 0.08);
+    const buf = ac.createBuffer(1, len, ac.sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      ch[i] = Math.random() * 2 - 1;
+    }
+    return buf;
+  }
+
+  function createRoomIR(ac) {
+    // Warm 240 ms studio room impulse response with early reflections and damped tail.
+    const dur = 0.24;
+    const len = Math.floor(ac.sampleRate * dur);
+    const buf = ac.createBuffer(2, len, ac.sampleRate);
+    const sr = ac.sampleRate;
+    for (let c = 0; c < 2; c++) {
+      const data = buf.getChannelData(c);
+      let lp = 0;
+      const alpha = 0.26; // warm low-pass damping so tail has zero metallic hiss
+      for (let i = 0; i < len; i++) {
+        const t = i / sr;
+        const env = Math.exp(-t * 15.5);
+        const white = (Math.random() * 2 - 1) * env;
+        lp += alpha * (white - lp);
+        data[i] = lp * 0.55;
+      }
+      // Subtle early reflections for natural stereo width
+      const er = c === 0 ? [0.007, 0.015, 0.023] : [0.009, 0.018, 0.027];
+      for (let k = 0; k < er.length; k++) {
+        const idx = Math.floor(er[k] * sr);
+        if (idx < len) data[idx] += (0.28 - k * 0.07) * (k % 2 === 0 ? 1 : -1);
+      }
+    }
+    return buf;
+  }
+
+  function ensureBus() {
     if (!enabled) return null;
     if (!ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return null;
       ctx = new AC();
+
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -14;
+      comp.knee.value = 12;
+      comp.ratio.value = 3;
+      comp.attack.value = 0.003;
+      comp.release.value = 0.08;
+
+      const master = ctx.createGain();
+      master.gain.value = 0.85;
+
+      const dry = ctx.createGain();
+      dry.gain.value = 1.0;
+
+      const wetSend = ctx.createGain();
+      wetSend.gain.value = 0.24;
+
+      const convolver = ctx.createConvolver();
+      convolver.buffer = createRoomIR(ctx);
+
+      dry.connect(master);
+      wetSend.connect(convolver);
+      convolver.connect(master);
+      master.connect(comp);
+      comp.connect(ctx.destination);
+
+      bus = {
+        ac: ctx,
+        dry,
+        wet: wetSend,
+        noise: createNoiseBuffer(ctx),
+      };
     }
     if (ctx.state === "suspended") {
       ctx.resume().catch(() => {});
     }
-    return ctx;
+    return bus;
   }
 
-  function tone(ac, { freq, toFreq, start = 0, dur = 0.09, type = "sine", gain = 0.14 }) {
-    const t0 = ac.currentTime + start;
-    const osc = ac.createOscillator();
-    const g = ac.createGain();
-    const filter = ac.createBiquadFilter();
-    filter.type = "lowpass";
-    filter.frequency.value = 3400;
-
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, t0);
-    if (toFreq && toFreq !== freq) {
-      osc.frequency.exponentialRampToValueAtTime(toFreq, t0 + dur);
+  function routeNode(b, node, pan, reverbAmt) {
+    let out = node;
+    if (typeof b.ac.createStereoPanner === "function" && pan) {
+      const p = b.ac.createStereoPanner();
+      p.pan.value = Math.max(-1, Math.min(1, pan));
+      out.connect(p);
+      out = p;
     }
+    out.connect(b.dry);
+    if (reverbAmt > 0) {
+      const send = b.ac.createGain();
+      send.gain.value = reverbAmt;
+      out.connect(send);
+      send.connect(b.wet);
+    }
+  }
 
+  // Micro percussive noise tap for organic wood/switch transients
+  function microTap(b, { start = 0, freq = 1800, q = 2.4, dur = 0.008, gain = 0.05, pan = 0 }) {
+    const ac = b.ac;
+    const t0 = ac.currentTime + start;
+    const src = ac.createBufferSource();
+    src.buffer = b.noise;
+
+    const bp = ac.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.setValueAtTime(freq, t0);
+    bp.Q.value = q;
+
+    const g = ac.createGain();
     g.gain.setValueAtTime(0.0001, t0);
-    g.gain.linearRampToValueAtTime(gain, t0 + Math.min(0.012, dur * 0.25));
+    g.gain.linearRampToValueAtTime(gain, t0 + 0.0012);
     g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
 
-    osc.connect(filter);
-    filter.connect(g);
-    g.connect(ac.destination);
+    src.connect(bp);
+    bp.connect(g);
+    routeNode(b, g, pan, 0.25);
+
+    src.start(t0);
+    src.stop(t0 + dur + 0.005);
+  }
+
+  // Warm wooden marimba / kalimba pluck with dynamic low-pass filter envelope
+  function mallet(b, { freq, start = 0, dur = 0.16, gain = 0.18, bright = 4.2, pan = 0, reverb = 0.75 }) {
+    const ac = b.ac;
+    const t0 = ac.currentTime + start;
+
+    const lpf = ac.createBiquadFilter();
+    lpf.type = "lowpass";
+    lpf.Q.value = 0.9;
+    const peakCut = Math.min(6800, freq * bright);
+    const endCut = Math.min(2400, freq * 1.45);
+    lpf.frequency.setValueAtTime(peakCut, t0);
+    lpf.frequency.exponentialRampToValueAtTime(Math.max(220, endCut), t0 + dur * 0.75);
+
+    const out = ac.createGain();
+    out.gain.setValueAtTime(1.0, t0);
+    lpf.connect(out);
+    routeNode(b, out, pan, reverb);
+
+    // 1. Fundamental (warm body)
+    const o1 = ac.createOscillator();
+    const g1 = ac.createGain();
+    o1.type = "sine";
+    o1.frequency.setValueAtTime(freq, t0);
+    g1.gain.setValueAtTime(0.0001, t0);
+    g1.gain.linearRampToValueAtTime(gain, t0 + 0.0035);
+    g1.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o1.connect(g1);
+    g1.connect(lpf);
+    o1.start(t0);
+    o1.stop(t0 + dur + 0.015);
+
+    // 2. Second harmonic (warmth, decays faster)
+    const o2 = ac.createOscillator();
+    const g2 = ac.createGain();
+    o2.type = "sine";
+    o2.frequency.setValueAtTime(freq * 2.0, t0);
+    g2.gain.setValueAtTime(0.0001, t0);
+    g2.gain.linearRampToValueAtTime(gain * 0.28, t0 + 0.0025);
+    g2.gain.exponentialRampToValueAtTime(0.0001, t0 + dur * 0.45);
+    o2.connect(g2);
+    g2.connect(lpf);
+    o2.start(t0);
+    o2.stop(t0 + dur * 0.48 + 0.01);
+
+    // 3. Acoustic marimba bar overtone (~3.98x, very short woody attack)
+    const o3 = ac.createOscillator();
+    const g3 = ac.createGain();
+    o3.type = "sine";
+    o3.frequency.setValueAtTime(freq * 3.98, t0);
+    g3.gain.setValueAtTime(0.0001, t0);
+    g3.gain.linearRampToValueAtTime(gain * 0.09, t0 + 0.0018);
+    g3.gain.exponentialRampToValueAtTime(0.0001, t0 + Math.min(0.032, dur * 0.22));
+    o3.connect(g3);
+    g3.connect(lpf);
+    o3.start(t0);
+    o3.stop(t0 + Math.min(0.04, dur * 0.25) + 0.01);
+
+    // Soft mallet strike transient
+    microTap(b, {
+      start,
+      freq: Math.min(4200, freq * 2.6),
+      q: 2.0,
+      dur: 0.007,
+      gain: gain * 0.18,
+      pan,
+    });
+  }
+
+  // Tactile damped pop/thock for mute, unmute, deafen, undeafen, PTT
+  function tactile(b, { freq, start = 0, dur = 0.058, gain = 0.20, clickFreq = 1600, clickGain = 0.05, up = true, pan = 0 }) {
+    const ac = b.ac;
+    const t0 = ac.currentTime + start;
+
+    const lpf = ac.createBiquadFilter();
+    lpf.type = "lowpass";
+    lpf.frequency.setValueAtTime(Math.min(3200, freq * 3.6), t0);
+    lpf.frequency.exponentialRampToValueAtTime(Math.max(200, freq * 1.3), t0 + dur);
+
+    const osc = ac.createOscillator();
+    osc.type = "sine";
+    // Subtle natural membrane pitch settle (not a cartoon slide!)
+    const startFreq = up ? freq * 0.92 : freq * 1.09;
+    osc.frequency.setValueAtTime(startFreq, t0);
+    osc.frequency.exponentialRampToValueAtTime(freq, t0 + 0.016);
+
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(gain, t0 + 0.0025);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+
+    osc.connect(lpf);
+    lpf.connect(g);
+    routeNode(b, g, pan, 0.32);
+
     osc.start(t0);
-    osc.stop(t0 + dur + 0.015);
+    osc.stop(t0 + dur + 0.012);
+
+    if (clickGain > 0) {
+      microTap(b, {
+        start,
+        freq: clickFreq,
+        q: 2.6,
+        dur: 0.006,
+        gain: clickGain,
+        pan,
+      });
+    }
+  }
+
+  // Warm Fender Rhodes electric piano voice (FM bell-tine attack -> warm sine sustain)
+  function rhodes(b, { freq, start = 0, dur = 0.36, gain = 0.15, pan = 0, reverb = 0.95 }) {
+    const ac = b.ac;
+    const t0 = ac.currentTime + start;
+
+    const carrier = ac.createOscillator();
+    carrier.type = "sine";
+    carrier.frequency.setValueAtTime(freq, t0);
+
+    // Subtle bell tine modulator decaying quickly
+    const mod = ac.createOscillator();
+    mod.type = "sine";
+    mod.frequency.setValueAtTime(freq * 2.0, t0);
+
+    const modGain = ac.createGain();
+    modGain.gain.setValueAtTime(freq * 0.42, t0);
+    modGain.gain.exponentialRampToValueAtTime(0.01, t0 + Math.min(0.11, dur * 0.35));
+
+    mod.connect(modGain);
+    modGain.connect(carrier.frequency);
+
+    const lpf = ac.createBiquadFilter();
+    lpf.type = "lowpass";
+    lpf.frequency.setValueAtTime(Math.min(4200, freq * 5.0), t0);
+    lpf.frequency.exponentialRampToValueAtTime(Math.max(400, freq * 1.8), t0 + dur * 0.8);
+
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(gain, t0 + 0.006);
+    g.gain.exponentialRampToValueAtTime(gain * 0.35, t0 + dur * 0.38);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+
+    carrier.connect(lpf);
+    lpf.connect(g);
+    routeNode(b, g, pan, reverb);
+
+    carrier.start(t0);
+    mod.start(t0);
+    carrier.stop(t0 + dur + 0.02);
+    mod.stop(t0 + dur + 0.02);
   }
 
   function play(name) {
-    const ac = ensureCtx();
-    if (!ac) return;
+    const b = ensureBus();
+    if (!b) return;
     switch (name) {
       case "callJoin":
-        tone(ac, { freq: 523.25, start: 0.0, dur: 0.10, type: "triangle", gain: 0.16 });
-        tone(ac, { freq: 783.99, start: 0.085, dur: 0.16, type: "triangle", gain: 0.16 });
+        // Warm welcoming fifth + subtle octave shimmer (D4 -> A4 + D5)
+        mallet(b, { freq: 293.66, start: 0.0, dur: 0.22, gain: 0.16, bright: 3.4, pan: -0.14 });
+        rhodes(b, { freq: 440.0, start: 0.075, dur: 0.34, gain: 0.15, pan: 0.14 });
+        mallet(b, { freq: 587.33, start: 0.082, dur: 0.26, gain: 0.075, bright: 3.8, pan: 0.22 });
         break;
+
       case "callLeave":
-        tone(ac, { freq: 659.25, start: 0.0, dur: 0.09, type: "triangle", gain: 0.15 });
-        tone(ac, { freq: 440.0, start: 0.08, dur: 0.15, type: "triangle", gain: 0.14 });
+        // Calm warm descending cadence (A4 -> E4 -> soft D4)
+        mallet(b, { freq: 440.0, start: 0.0, dur: 0.15, gain: 0.14, bright: 3.0, pan: 0.12 });
+        mallet(b, { freq: 329.63, start: 0.07, dur: 0.16, gain: 0.13, bright: 2.6, pan: -0.08 });
+        mallet(b, { freq: 293.66, start: 0.135, dur: 0.24, gain: 0.11, bright: 2.2, pan: -0.16 });
         break;
+
       case "peerJoin":
-        tone(ac, { freq: 587.33, start: 0.0, dur: 0.075, type: "sine", gain: 0.12 });
-        tone(ac, { freq: 880.0, start: 0.065, dur: 0.11, type: "sine", gain: 0.12 });
+        // Light, airy wooden marimba double-pop (F#4 -> A4)
+        mallet(b, { freq: 369.99, start: 0.0, dur: 0.11, gain: 0.11, bright: 3.5, pan: -0.12 });
+        mallet(b, { freq: 440.0, start: 0.058, dur: 0.16, gain: 0.12, bright: 3.8, pan: 0.12 });
         break;
+
       case "peerLeave":
-        tone(ac, { freq: 523.25, start: 0.0, dur: 0.075, type: "sine", gain: 0.11 });
-        tone(ac, { freq: 392.0, start: 0.065, dur: 0.11, type: "sine", gain: 0.11 });
+        // Gentle muted descending pop (A4 -> F#4)
+        mallet(b, { freq: 440.0, start: 0.0, dur: 0.10, gain: 0.10, bright: 2.8, pan: 0.10 });
+        mallet(b, { freq: 369.99, start: 0.06, dur: 0.15, gain: 0.10, bright: 2.4, pan: -0.10 });
         break;
+
       case "mute":
-        tone(ac, { freq: 340, toFreq: 190, start: 0.0, dur: 0.075, type: "triangle", gain: 0.15 });
+        // Crisp damped switch double-tap down (E4 -> B3)
+        tactile(b, { freq: 329.63, start: 0.0, dur: 0.048, gain: 0.16, clickFreq: 1500, clickGain: 0.045, up: false });
+        tactile(b, { freq: 246.94, start: 0.036, dur: 0.062, gain: 0.15, clickFreq: 1050, clickGain: 0.035, up: false });
         break;
+
       case "unmute":
-        tone(ac, { freq: 240, toFreq: 460, start: 0.0, dur: 0.08, type: "triangle", gain: 0.15 });
+        // Clean uplifting switch double-pop (B3 -> E4)
+        tactile(b, { freq: 246.94, start: 0.0, dur: 0.046, gain: 0.15, clickFreq: 1300, clickGain: 0.04, up: true });
+        tactile(b, { freq: 329.63, start: 0.034, dur: 0.068, gain: 0.16, clickFreq: 2100, clickGain: 0.05, up: true });
         break;
+
       case "deafen":
-        tone(ac, { freq: 320, toFreq: 210, start: 0.0, dur: 0.065, type: "triangle", gain: 0.14 });
-        tone(ac, { freq: 210, toFreq: 135, start: 0.06, dur: 0.085, type: "triangle", gain: 0.14 });
+        // Cushioned sealing double-thock down (D4 -> A3 -> low F#3)
+        tactile(b, { freq: 293.66, start: 0.0, dur: 0.052, gain: 0.16, clickFreq: 1300, clickGain: 0.04, up: false });
+        tactile(b, { freq: 220.0, start: 0.046, dur: 0.062, gain: 0.16, clickFreq: 900, clickGain: 0.035, up: false });
+        tactile(b, { freq: 164.81, start: 0.092, dur: 0.085, gain: 0.14, clickFreq: 680, clickGain: 0.02, up: false });
         break;
+
       case "undeafen":
-        tone(ac, { freq: 240, toFreq: 370, start: 0.0, dur: 0.065, type: "triangle", gain: 0.14 });
-        tone(ac, { freq: 370, toFreq: 560, start: 0.06, dur: 0.09, type: "triangle", gain: 0.14 });
+        // Opening bright-warm triple-pop up (A3 -> D4 -> F#4)
+        tactile(b, { freq: 220.0, start: 0.0, dur: 0.048, gain: 0.14, clickFreq: 1200, clickGain: 0.035, up: true });
+        tactile(b, { freq: 293.66, start: 0.042, dur: 0.058, gain: 0.15, clickFreq: 1750, clickGain: 0.045, up: true });
+        mallet(b, { freq: 369.99, start: 0.082, dur: 0.12, gain: 0.12, bright: 3.6, reverb: 0.5 });
         break;
+
       case "screenStart":
-        tone(ac, { freq: 587.33, start: 0.0, dur: 0.08, type: "sine", gain: 0.13 });
-        tone(ac, { freq: 739.99, start: 0.065, dur: 0.08, type: "sine", gain: 0.13 });
-        tone(ac, { freq: 880.0, start: 0.13, dur: 0.16, type: "sine", gain: 0.14 });
+        // Smooth Rhodes + kalimba 3-note bloom (D4 -> F#4 -> A4 + D5)
+        mallet(b, { freq: 293.66, start: 0.0, dur: 0.16, gain: 0.12, bright: 3.4, pan: -0.22 });
+        mallet(b, { freq: 369.99, start: 0.055, dur: 0.18, gain: 0.13, bright: 3.6, pan: 0.0 });
+        rhodes(b, { freq: 440.0, start: 0.11, dur: 0.34, gain: 0.14, pan: 0.2 });
+        mallet(b, { freq: 587.33, start: 0.118, dur: 0.24, gain: 0.07, bright: 4.0, pan: 0.26 });
         break;
+
       case "screenStop":
-        tone(ac, { freq: 739.99, start: 0.0, dur: 0.08, type: "sine", gain: 0.13 });
-        tone(ac, { freq: 493.88, start: 0.07, dur: 0.14, type: "sine", gain: 0.13 });
+        // Soft settling cadence (A4 -> D4)
+        mallet(b, { freq: 440.0, start: 0.0, dur: 0.14, gain: 0.13, bright: 3.0, pan: 0.14 });
+        mallet(b, { freq: 293.66, start: 0.072, dur: 0.22, gain: 0.13, bright: 2.5, pan: -0.14 });
         break;
+
       case "message":
-        tone(ac, { freq: 660, toFreq: 880, start: 0.0, dur: 0.075, type: "sine", gain: 0.10 });
+        // Cozy, low-fatigue wooden bubble double-tap (A4 grace -> D5 muted pluck)
+        mallet(b, { freq: 440.0, start: 0.0, dur: 0.065, gain: 0.085, bright: 2.8, pan: -0.08, reverb: 0.55 });
+        mallet(b, { freq: 587.33, start: 0.042, dur: 0.13, gain: 0.11, bright: 3.2, pan: 0.08, reverb: 0.65 });
         break;
+
       case "pttDown":
-        tone(ac, { freq: 520, toFreq: 640, start: 0.0, dur: 0.032, type: "sine", gain: 0.08 });
+        // Ultra-short tactile mic key press
+        tactile(b, { freq: 329.63, start: 0.0, dur: 0.022, gain: 0.10, clickFreq: 2100, clickGain: 0.04, up: true });
         break;
+
       case "pttUp":
-        tone(ac, { freq: 420, toFreq: 310, start: 0.0, dur: 0.032, type: "sine", gain: 0.08 });
+        // Ultra-short soft mic key release
+        tactile(b, { freq: 246.94, start: 0.0, dur: 0.020, gain: 0.085, clickFreq: 1350, clickGain: 0.03, up: false });
         break;
+
       default:
         break;
     }
   }
 
   function ringPulse() {
-    const ac = ensureCtx();
-    if (!ac) return;
-    // Soft harmonic 4-note ring motif
-    tone(ac, { freq: 587.33, start: 0.0, dur: 0.16, type: "sine", gain: 0.13 });
-    tone(ac, { freq: 739.99, start: 0.14, dur: 0.16, type: "sine", gain: 0.13 });
-    tone(ac, { freq: 880.0, start: 0.28, dur: 0.22, type: "sine", gain: 0.14 });
-    tone(ac, { freq: 739.99, start: 0.48, dur: 0.26, type: "sine", gain: 0.11 });
+    const b = ensureBus();
+    if (!b) return;
+    // Warm, pleasant Rhodes Dmaj9 arpeggio motif (never piercing)
+    rhodes(b, { freq: 146.83, start: 0.0, dur: 0.78, gain: 0.09, pan: 0.0, reverb: 0.85 });   // D3 warm pad
+    rhodes(b, { freq: 293.66, start: 0.0, dur: 0.34, gain: 0.11, pan: -0.22, reverb: 0.95 }); // D4
+    rhodes(b, { freq: 369.99, start: 0.13, dur: 0.34, gain: 0.11, pan: -0.06, reverb: 0.95 }); // F#4
+    rhodes(b, { freq: 440.0, start: 0.26, dur: 0.38, gain: 0.12, pan: 0.10, reverb: 1.0 });    // A4
+    rhodes(b, { freq: 659.25, start: 0.40, dur: 0.52, gain: 0.10, pan: 0.24, reverb: 1.0 });   // E5
+    rhodes(b, { freq: 587.33, start: 0.58, dur: 0.58, gain: 0.095, pan: 0.08, reverb: 1.0 });  // D5
   }
 
   function ringStart() {
@@ -121,7 +396,7 @@
         return;
       }
       ringPulse();
-    }, 2200);
+    }, 2650);
   }
 
   function ringStop() {

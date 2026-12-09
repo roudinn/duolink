@@ -715,18 +715,14 @@ function renderCall(next) {
   const screenGrid = $("screen-grid");
   const hasStreams = streams.length > 0 && Boolean(c.screenUrl);
   show("screen-grid", hasStreams);
-  show("call-resizer", hasStreams);
+  show("call-resizer", true);
   const stageEl = $("call-stage");
-  if (hasStreams) {
-    if (!stageResizing && !stageEl.classList.contains("has-height")) {
-      const saved = Number(localStorage.getItem("duolink.stageHeight") || "0");
-      if (saved >= 180) {
-        stageEl.style.setProperty("--stage-h", `${Math.min(saved, Math.round(window.innerHeight * 0.82))}px`);
-        stageEl.classList.add("has-height");
-      }
+  if (!stageResizing && !stageEl.classList.contains("has-height")) {
+    const saved = Number(localStorage.getItem("duolink.stageHeight") || "0");
+    if (saved >= 150) {
+      stageEl.style.setProperty("--stage-h", `${Math.min(saved, Math.round(window.innerHeight * 0.82))}px`);
+      stageEl.classList.add("has-height");
     }
-  } else if (!stageResizing) {
-    stageEl.classList.remove("has-height");
   }
   if (hasStreams) {
     ensureScreenSocket(c.screenUrl);
@@ -1547,30 +1543,36 @@ $("screen-grid").addEventListener("input", (e) => {
   const resizer = $("call-resizer");
   let startY = 0;
   let startH = 0;
+  const onMove = (e) => {
+    if (!stageResizing) return;
+    const maxH = Math.round(window.innerHeight * 0.82);
+    const nextH = Math.max(150, Math.min(maxH, Math.round(startH + (e.clientY - startY))));
+    stage.style.setProperty("--stage-h", `${nextH}px`);
+    stage.classList.add("has-height");
+  };
+  const endDrag = () => {
+    if (!stageResizing) return;
+    stageResizing = false;
+    resizer.classList.remove("is-dragging");
+    document.body.style.cursor = "";
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", endDrag);
+    window.removeEventListener("pointercancel", endDrag);
+    const h = Math.round(stage.getBoundingClientRect().height);
+    try { localStorage.setItem("duolink.stageHeight", String(h)); } catch {}
+  };
   resizer.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     stageResizing = true;
     startY = e.clientY;
     startH = stage.getBoundingClientRect().height;
     resizer.classList.add("is-dragging");
-    resizer.setPointerCapture(e.pointerId);
+    document.body.style.cursor = "ns-resize";
+    try { resizer.setPointerCapture(e.pointerId); } catch {}
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", endDrag);
+    window.addEventListener("pointercancel", endDrag);
   });
-  resizer.addEventListener("pointermove", (e) => {
-    if (!stageResizing) return;
-    const maxH = Math.round(window.innerHeight * 0.82);
-    const nextH = Math.max(180, Math.min(maxH, Math.round(startH + (e.clientY - startY))));
-    stage.style.setProperty("--stage-h", `${nextH}px`);
-    stage.classList.add("has-height");
-  });
-  const endDrag = () => {
-    if (!stageResizing) return;
-    stageResizing = false;
-    resizer.classList.remove("is-dragging");
-    const h = Math.round(stage.getBoundingClientRect().height);
-    try { localStorage.setItem("duolink.stageHeight", String(h)); } catch {}
-  };
-  resizer.addEventListener("pointerup", endDrag);
-  resizer.addEventListener("pointercancel", endDrag);
 })();
 
 document.addEventListener("contextmenu", (e) => {
