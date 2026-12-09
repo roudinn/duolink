@@ -220,44 +220,6 @@ impl Biquad {
         }
     }
 
-    fn high_shelf(fc: f32, q: f32, gain_db: f32) -> Self {
-        let a = 10.0f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * std::f32::consts::PI * fc / RATE as f32;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q);
-        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
-        Self {
-            b0: (a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0,
-            b1: (-2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)) / a0,
-            b2: (a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) / a0,
-            a1: (2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)) / a0,
-            a2: ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
-            x1: 0.0,
-            x2: 0.0,
-            y1: 0.0,
-            y2: 0.0,
-        }
-    }
-
-    fn bandpass(fc: f32, q: f32) -> Self {
-        let w0 = 2.0 * std::f32::consts::PI * fc / RATE as f32;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q);
-        let a0 = 1.0 + alpha;
-        Self {
-            b0: alpha / a0,
-            b1: 0.0,
-            b2: -alpha / a0,
-            a1: (-2.0 * cos_w0) / a0,
-            a2: (1.0 - alpha) / a0,
-            x1: 0.0,
-            x2: 0.0,
-            y1: 0.0,
-            y2: 0.0,
-        }
-    }
-
     #[inline]
     fn tick(&mut self, x0: f32) -> f32 {
         let y0 = self.b0 * x0 + self.b1 * self.x1 + self.b2 * self.x2
@@ -271,71 +233,30 @@ impl Biquad {
     }
 }
 
-/// Broadcast-grade studio voice enhancer active in `Strong` mode:
-/// - 4-band vocal EQ (180 Hz warmth, 420 Hz headset-boxiness cut, 3.2 kHz presence, 9.5 kHz air)
-/// - Dynamic sibilance de-esser (~6.8 kHz) so "S/SH" consonants stay smooth, never piercing
-/// - Fast 2.6:1 vocal compressor (-20 dBFS, 6 ms attack, 75 ms release, +1.8 dB makeup)
-/// Runs post-gate so silence remains 100% digital zero.
+/// Transparent, zero-artifact vocal polish active in `Strong` mode:
+/// subtle 3-band natural EQ (+1.2 dB warmth @ 160 Hz, -1.2 dB boxiness @ 380 Hz,
+/// +1.2 dB presence @ 3.0 kHz). No compressor or de-esser so voice never sounds robotic.
 struct VoiceEnhancer {
     warmth: Biquad,
     mud_cut: Biquad,
     presence: Biquad,
-    air: Biquad,
-    sibilance_bp: Biquad,
-    deess_env: f32,
-    comp_env: f32,
 }
 
 impl VoiceEnhancer {
     fn new() -> Self {
         Self {
-            warmth: Biquad::peaking(180.0, 0.85, 2.2),
-            mud_cut: Biquad::peaking(420.0, 1.25, -2.2),
-            presence: Biquad::peaking(3200.0, 0.90, 2.5),
-            air: Biquad::high_shelf(9500.0, 0.71, 1.5),
-            sibilance_bp: Biquad::bandpass(6800.0, 1.6),
-            deess_env: 0.0,
-            comp_env: 0.0,
+            warmth: Biquad::peaking(160.0, 0.80, 1.2),
+            mud_cut: Biquad::peaking(380.0, 1.00, -1.2),
+            presence: Biquad::peaking(3000.0, 0.85, 1.2),
         }
     }
 
     fn process(&mut self, samples: &mut [f32]) {
-        let deess_atk = smooth_coeff(0.002);
-        let deess_rel = smooth_coeff(0.035);
-        let comp_atk = smooth_coeff(0.006);
-        let comp_rel = smooth_coeff(0.075);
-        const COMP_THRESH: f32 = 0.10; // -20 dBFS
-        const COMP_MAKEUP: f32 = 1.23; // +1.8 dB gentle studio density
-
         for s in samples.iter_mut() {
-            // 1. 4-band studio vocal EQ
             let mut x = self.warmth.tick(*s);
             x = self.mud_cut.tick(x);
             x = self.presence.tick(x);
-            x = self.air.tick(x);
-
-            // 2. Dynamic de-esser (tames sharp 5.5–8.5 kHz sibilance up to -6 dB)
-            let sib = self.sibilance_bp.tick(x);
-            let sib_abs = sib.abs();
-            let dc = if sib_abs > self.deess_env { deess_atk } else { deess_rel };
-            self.deess_env += (sib_abs - self.deess_env) * dc;
-            if self.deess_env > 0.035 {
-                let over = ((self.deess_env - 0.035) / 0.08).clamp(0.0, 0.50);
-                x -= sib * over;
-            }
-
-            // 3. Smooth broadcast vocal compressor (2.6:1 ratio above -20 dBFS)
-            let level = x.abs();
-            let cc = if level > self.comp_env { comp_atk } else { comp_rel };
-            self.comp_env += (level - self.comp_env) * cc;
-            let comp_gain = if self.comp_env > COMP_THRESH {
-                let ratio_exp = 1.0 / 2.6 - 1.0; // -0.615
-                (self.comp_env / COMP_THRESH).powf(ratio_exp)
-            } else {
-                1.0
-            };
-
-            *s = x * comp_gain * COMP_MAKEUP;
+            *s = x;
         }
     }
 }
@@ -511,16 +432,16 @@ impl MicProcessor {
                 } else {
                     vad1 * 0.65 + vad2 * 0.35
                 };
-                // Adaptive blend: full dual-stage attenuation on noise/non-speech, gentle blend on speech
-                // so quiet voice never gets muffled or eaten by the 2nd RNNoise pass.
-                let s2_weight = if vad1 > 0.42 { 0.25 } else { 1.0 };
-                let s1_weight = 1.0 - s2_weight;
-                for ((dst, &s1), &s2) in frame
-                    .iter_mut()
-                    .zip(stage1_out.iter())
-                    .zip(stage2_out.iter())
-                {
-                    *dst = (s1 * s1_weight + s2 * s2_weight) / 32767.0;
+                // Keep voice 100% natural on speech (88% stage1 + 12% dry, zero stage2 metallic artifacts);
+                // apply full dual-stage suppression on non-speech/noise/touches.
+                if vad1 > 0.42 {
+                    for (dst, &s1) in frame.iter_mut().zip(stage1_out.iter()) {
+                        *dst = (s1 / 32767.0) * 0.88 + (*dst) * 0.12;
+                    }
+                } else {
+                    for (dst, &s2) in frame.iter_mut().zip(stage2_out.iter()) {
+                        *dst = s2 / 32767.0;
+                    }
                 }
             } else {
                 vad_prob = vad1;
