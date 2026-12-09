@@ -97,11 +97,17 @@ async fn run_writer(
 }
 
 pub async fn host(url: String, token: [u8; 16], port: u16) {
+    // Back off with jitter so a relay that is down or unreachable does not
+    // get hammered every 5 seconds from every host in the world.
+    let mut delay = Duration::from_secs(2);
     loop {
         if let Ok(socket) = connect(&url, token, false).await {
+            delay = Duration::from_secs(2);
             let _ = serve_host(socket, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).await;
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        let jitter = Duration::from_millis(u64::from(rand::random::<u16>()) % 1500);
+        tokio::time::sleep(delay + jitter).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
     }
 }
 

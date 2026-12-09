@@ -230,24 +230,37 @@ pub(crate) fn fetch(
     check: &impl Fn() -> Result<()>,
 ) -> Result<()> {
     // No mirror server is deployed: download straight from the source (GitHub),
-    // which is reachable without our own infrastructure.
-    let _ = fs::remove_file(target);
-    let _ = writeln!(&*log, "GET {origin}");
-    let outcome = run_tool(
-        curl()?.args(["--fail", "--location", "--show-error", "--proto-redir", "=https",
-            "--connect-timeout", "15", "--max-time", "180", "--output"])
-            .arg(target).arg(origin)
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log.try_clone()?),
-        check,
-    );
-    check()?;
-    if outcome.is_err() {
-        anyhow::bail!("Не удалось скачать {name}. См. журнал.");
+    // which is reachable without our own infrastructure. A transient failure
+    // (flaky Wi-Fi, a reset connection, a truncated body) must not force the
+    // user to restart: retry a few times with a short pause before giving up.
+    let mut last: Option<anyhow::Error> = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            let pause = Duration::from_millis(400 * (attempt as u64) + u64::from(rand::random::<u8>()) % 300);
+            std::thread::sleep(pause);
+        }
+        check()?;
+        let _ = fs::remove_file(target);
+        let _ = writeln!(&*log, "GET {origin} (attempt {})", attempt + 1);
+        let outcome = run_tool(
+            curl()?.args(["--fail", "--location", "--show-error", "--proto-redir", "=https",
+                "--retry", "2", "--retry-delay", "1", "--retry-all-errors",
+                "--connect-timeout", "15", "--max-time", "180", "--output"])
+                .arg(target).arg(origin)
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(log.try_clone()?),
+            check,
+        );
+        check()?;
+        if outcome.is_err() {
+            last = Some(anyhow::anyhow!("Не удалось скачать {name}. См. журнал."));
+            continue;
+        }
+        if fs::metadata(target).is_ok_and(|meta| meta.len() > 0) && sha256(target)? == expected {
+            return Ok(());
+        }
+        let _ = writeln!(&*log, "SHA-256 mismatch");
+        let _ = fs::remove_file(target);
+        last = Some(anyhow::anyhow!("Контрольная сумма {name} не совпала."));
     }
-    if sha256(target)? == expected {
-        return Ok(());
-    }
-    let _ = writeln!(&*log, "SHA-256 mismatch");
-    let _ = fs::remove_file(target);
-    anyhow::bail!("Контрольная сумма {name} не совпала.");
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("Не удалось скачать {name}. См. журнал.")))
 }

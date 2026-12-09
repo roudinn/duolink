@@ -1928,10 +1928,11 @@ document.addEventListener("keydown", (e) => {
     send("call_toggle_deafen");
   } else if (matchesHotkey(e, hotkeys.screen)) {
     e.preventDefault();
-    if (state.call.sharing) send("stop_screen_share");
+    if (state.call.sharing) send("call_stop_screen");
     else {
-      send("list_screen_sources");
+      send("list_share_sources");
       $("screen-picker").showModal();
+      renderScreenPicker(state);
     }
   } else if (matchesHotkey(e, hotkeys.leave)) {
     e.preventDefault();
