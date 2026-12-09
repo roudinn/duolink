@@ -696,6 +696,7 @@ function buildStreamTile(s, isFocused, canFocus = true) {
   if (isFocused) tile.classList.add("is-focused");
   if (!canFocus) tile.classList.add("is-single");
   tile.dataset.streamId = s.streamId;
+  tile.style.setProperty("--ar", String((s.width || 16) / (s.height || 9)));
   tile.title = s.isSelf ? tr("Ваша демонстрация") : tr("Нажмите, чтобы увеличить");
 
   const canvas = document.createElement("canvas");
@@ -749,6 +750,55 @@ function buildStreamTile(s, isFocused, canFocus = true) {
 
   tile.append(canvas, bar);
   return tile;
+}
+
+/** Size every tile to the exact aspect ratio of its stream, so the video fills
+ *  the tile instead of floating inside a wider or taller box (no letterbox). */
+function layoutStreams() {
+  const grid = $("screen-grid");
+  if (!grid || grid.hidden || stageFullscreenId !== null) return;
+  const rect = grid.getBoundingClientRect();
+  if (rect.width < 2 || rect.height < 2) return;
+  const gap = 10;
+  const fit = (boxW, boxH, ar) => {
+    let w = boxW;
+    let h = w / ar;
+    if (h > boxH) {
+      h = boxH;
+      w = h * ar;
+    }
+    return { w: Math.max(1, Math.floor(w)), h: Math.max(1, Math.floor(h)) };
+  };
+  const arOf = (tile) => Number(tile.style.getPropertyValue("--ar")) || 16 / 9;
+
+  if (grid.classList.contains("is-focus")) {
+    const main = grid.querySelector(".screen-tile.is-focused");
+    const rail = grid.querySelector(".screen-rail");
+    if (!main || !rail) return;
+    const railW = rail.getBoundingClientRect().width || Math.min(220, rect.width * 0.22);
+    const box = fit(rect.width - railW - gap, rect.height, arOf(main));
+    main.style.width = `${box.w}px`;
+    main.style.height = `${box.h}px`;
+    for (const tile of rail.querySelectorAll(".screen-tile")) {
+      const size = fit(railW, rect.height, arOf(tile));
+      tile.style.width = `${size.w}px`;
+      tile.style.height = `${size.h}px`;
+    }
+    return;
+  }
+
+  const tiles = [...grid.querySelectorAll(".screen-tile")];
+  if (!tiles.length) return;
+  const n = tiles.length;
+  const cols = n <= 1 ? 1 : n <= 4 ? 2 : 3;
+  const rows = Math.ceil(n / cols);
+  const cellW = (rect.width - gap * (cols - 1)) / cols;
+  const cellH = (rect.height - gap * (rows - 1)) / rows;
+  for (const tile of tiles) {
+    const size = fit(cellW, cellH, arOf(tile));
+    tile.style.width = `${size.w}px`;
+    tile.style.height = `${size.h}px`;
+  }
 }
 
 function renderCall(next) {
@@ -849,6 +899,7 @@ function renderCall(next) {
         );
       }
     }
+    layoutStreams();
     // Ask the sharer for a fresh keyframe when the pinned stream changes.
     const wantWatch = focused ? focused.id : null;
     if (wantWatch !== watchedStreamId) {
