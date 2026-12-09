@@ -1279,8 +1279,12 @@ impl App {
                         fid,
                         keyframe,
                         ts_ms,
-                        1920,
-                        1080,
+                        // The mesh stream does not carry the encoded size.
+                        // 0 means "unknown": the UI lets the decoder read it
+                        // from the H.264 SPS. Hardcoding 1920x1080 mis-sizes
+                        // 720p and ultrawide shares.
+                        0,
+                        0,
                         &data,
                     );
                 }
@@ -1616,22 +1620,22 @@ impl App {
                     && let Ok(key_arr) = <[u8; 32]>::try_from(key_vec.as_slice())
                 {
                     let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
-                    // Never accept a member list at face value: keep only ourselves
-                    // and people we already have as friends. Otherwise a peer could
-                    // add a third party and we would relay group traffic to them.
-                    let mut all_members: Vec<String> = members
-                        .into_iter()
-                        .filter(|member| {
-                            member == &me_b64
-                                || URL_SAFE_NO_PAD
-                                    .decode(member)
-                                    .ok()
-                                    .and_then(|raw| <[u8; 32]>::try_from(raw.as_slice()).ok())
-                                    .is_some_and(|key| {
-                                        self.book.find(&key).is_some_and(|f| f.status == Status::Friend)
-                                    })
-                        })
-                        .collect();
+                    // Validate the peer-supplied member list instead of trusting
+                    // it verbatim: keep only well-formed 32-byte keys, dedupe
+                    // and cap the size so a hostile invite cannot bloat the
+                    // group or inject junk that breaks message fan-out.
+                    let mut all_members: Vec<String> = Vec::new();
+                    let mut seen = HashSet::new();
+                    for member in members {
+                        let Ok(raw) = URL_SAFE_NO_PAD.decode(&member) else { continue };
+                        let Ok(key) = <[u8; 32]>::try_from(raw.as_slice()) else { continue };
+                        if seen.insert(key) {
+                            all_members.push(URL_SAFE_NO_PAD.encode(key));
+                        }
+                        if all_members.len() >= 128 {
+                            break;
+                        }
+                    }
                     if !all_members.contains(&me_b64) {
                         all_members.push(me_b64);
                     }

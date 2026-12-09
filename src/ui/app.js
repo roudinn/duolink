@@ -587,12 +587,14 @@ function getOrCreateStreamState(sid) {
 
 function configureStreamDecoder(st, codec, width, height) {
   if (!st.decoder || st.decoder.state === "closed") return false;
+  // The encoded size is optional: when unknown, let the decoder take it from
+  // the H.264 SPS instead of forcing a wrong codedWidth/codedHeight.
+  const size = width && height ? { codedWidth: width, codedHeight: height } : {};
   for (const hw of ["prefer-hardware", "no-preference"]) {
     try {
       st.decoder.configure({
         codec,
-        codedWidth: width || 1920,
-        codedHeight: height || 1080,
+        ...size,
         hardwareAcceleration: hw,
         optimizeForLatency: true,
       });
@@ -629,8 +631,8 @@ function ensureScreenSocket(url) {
     const sid = dv.getBigUint64(1, false).toString(16).padStart(16, "0");
     const frameId = dv.getUint32(9, false);
     const tsMs = Number(dv.getBigUint64(13, false));
-    const frameW = dv.getUint16(21, false) || 1920;
-    const frameH = dv.getUint16(23, false) || 1080;
+    const frameW = dv.getUint16(21, false);
+    const frameH = dv.getUint16(23, false);
     const nal = buf.subarray(25);
 
     const st = getOrCreateStreamState(sid);
