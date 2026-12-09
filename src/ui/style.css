@@ -638,6 +638,18 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   flex: 0 1 auto;
 }
 .call-stage.has-height .screen-tile { max-height: 100%; }
+
+/* Screen share takes the stage: big video, compact participant strip + controls underneath */
+.call-stage.has-streams:not(.has-height) { height: clamp(380px, 66vh, 820px); }
+.call-stage.has-streams .screen-grid { flex: 1 1 0; min-height: 200px; }
+.call-stage.has-streams .screen-tile { max-height: 100%; }
+.call-stage.has-streams .call-grid { gap: 8px; }
+.call-stage.has-streams .call-card { min-width: 96px; padding: 7px 12px 6px; gap: 3px; flex-direction: row; align-items: center; }
+.call-stage.has-streams .call-card .avatar { width: 32px; height: 32px; font-size: 13px; }
+.call-stage.has-streams .call-card b { font-size: 13px; max-width: 120px; }
+.call-stage.has-streams .call-card small { display: none; }
+.call-stage.has-streams .call-controls { padding: 5px 9px; }
+.call-stage.has-streams .call-controls .round { width: 40px; height: 40px; }
 .screen-tile canvas {
   display: block;
   width: 100%;

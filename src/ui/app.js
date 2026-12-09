@@ -718,16 +718,18 @@ function renderCall(next) {
   show("call-resizer", true);
   const stageEl = $("call-stage");
   stageEl.classList.toggle("has-streams", hasStreams);
-  if (!stageResizing) {
-    const { minH, maxH } = getStageBounds(hasStreams);
-    const saved = Number(localStorage.getItem("duolink.stageHeight") || "0");
+  // Apply the saved stage height only when the stage mode changes (never on every 80 ms tick):
+  // per-tick layout measuring/rewriting made the call buttons jitter and swallow clicks.
+  const modeKey = hasStreams ? "s" : "v";
+  if (!stageResizing && stageEl.dataset.mode !== modeKey) {
+    stageEl.dataset.mode = modeKey;
+    const saved = Number(localStorage.getItem(`duolink.stageHeight.${modeKey}`) || "0");
     if (saved > 0) {
-      const clamped = Math.max(minH, Math.min(maxH, saved));
-      stageEl.style.setProperty("--stage-h", `${clamped}px`);
+      stageEl.style.setProperty("--stage-h", `${saved}px`);
       stageEl.classList.add("has-height");
-    } else if (stageEl.classList.contains("has-height")) {
-      const cur = Math.round(stageEl.getBoundingClientRect().height);
-      stageEl.style.setProperty("--stage-h", `${Math.max(minH, Math.min(maxH, cur))}px`);
+    } else {
+      stageEl.classList.remove("has-height");
+      stageEl.style.removeProperty("--stage-h");
     }
   }
   if (hasStreams) {
@@ -1622,7 +1624,7 @@ function getStageBounds(hasStreams) {
     window.removeEventListener("pointerup", endDrag);
     window.removeEventListener("pointercancel", endDrag);
     const h = Math.round(stage.getBoundingClientRect().height);
-    try { localStorage.setItem("duolink.stageHeight", String(h)); } catch {}
+    try { localStorage.setItem(`duolink.stageHeight.${stage.classList.contains("has-streams") ? "s" : "v"}`, String(h)); } catch {}
   };
   resizer.addEventListener("pointerdown", (e) => {
     e.preventDefault();
