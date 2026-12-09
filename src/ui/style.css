@@ -807,6 +807,11 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   .call-dock-title { font-size: 14px; }
   .btn { height: 40px; padding: 0 16px; font-size: 14.5px; }
   .btn.small { height: 34px; padding: 0 13px; font-size: 13.5px; }
+  #home.wide, .session { width: min(460px, 100%); margin-inline: auto; }
+  #home .btn.block, .session .btn.block { height: 50px; font-size: 16px; }
+  #home .card { padding: 22px; gap: 14px; border-radius: 26px; }
+  #home .field-label { font-size: 15.5px; }
+  #home .field { height: 48px; font-size: 15.5px; padding: 0 46px 0 16px; }
 }
 
 @media (min-width: 1550px) {
@@ -840,6 +845,13 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   .call-controls .round svg { width: 23px; height: 23px; }
   .btn { height: 42px; padding: 0 18px; font-size: 15px; }
   .btn.small { height: 36px; padding: 0 14px; font-size: 14px; }
+  #home.wide, .session { width: min(520px, 100%); margin-inline: auto; gap: 16px; }
+  #home .btn.block, .session .btn.block { height: 56px; font-size: 17px; }
+  #home .card { padding: 26px; gap: 16px; border-radius: 28px; }
+  #home .field-label { font-size: 17px; }
+  #home .field { height: 52px; font-size: 16.5px; padding: 0 50px 0 18px; }
+  .session h1 { font-size: 28px; }
+  .session .code { font-size: 18px; padding: 14px 18px; }
   dialog { width: min(560px, calc(100vw - 40px)); }
 }
 .call-card .live-badge {

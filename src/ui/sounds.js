@@ -42,7 +42,7 @@
     if (loading.has(name)) return loading.get(name);
     const ac = ensureCtx();
     if (!ac) return Promise.resolve(null);
-    const p = fetch(`/sounds/${name}.wav`)
+    const p = fetch(`/sounds/${name}.mp3`)
       .then((r) => (r.ok ? r.arrayBuffer() : null))
       .then((ab) => (ab ? ac.decodeAudioData(ab) : null))
       .then((buf) => {

@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.23";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.23";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.24";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.24";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -3133,21 +3133,21 @@ fn asset(path: &str, attachments: &Path) -> Response<Cow<'static, [u8]>> {
         "/sounds.js" => ("text/javascript; charset=utf-8", include_bytes!("ui/sounds.js")),
         "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("ui/app.js")),
         "/inter.woff2" => ("font/woff2", include_bytes!("ui/inter.woff2")),
-        "/sounds/mute.wav" => ("audio/wav", include_bytes!("../assets/sounds/mute.wav")),
-        "/sounds/unmute.wav" => ("audio/wav", include_bytes!("../assets/sounds/unmute.wav")),
-        "/sounds/deafen.wav" => ("audio/wav", include_bytes!("../assets/sounds/deafen.wav")),
-        "/sounds/undeafen.wav" => ("audio/wav", include_bytes!("../assets/sounds/undeafen.wav")),
-        "/sounds/callJoin.wav" => ("audio/wav", include_bytes!("../assets/sounds/callJoin.wav")),
-        "/sounds/callLeave.wav" => ("audio/wav", include_bytes!("../assets/sounds/callLeave.wav")),
-        "/sounds/peerJoin.wav" => ("audio/wav", include_bytes!("../assets/sounds/peerJoin.wav")),
-        "/sounds/peerLeave.wav" => ("audio/wav", include_bytes!("../assets/sounds/peerLeave.wav")),
-        "/sounds/screenStart.wav" => ("audio/wav", include_bytes!("../assets/sounds/screenStart.wav")),
-        "/sounds/screenStop.wav" => ("audio/wav", include_bytes!("../assets/sounds/screenStop.wav")),
-        "/sounds/message.wav" => ("audio/wav", include_bytes!("../assets/sounds/message.wav")),
-        "/sounds/pttDown.wav" => ("audio/wav", include_bytes!("../assets/sounds/pttDown.wav")),
-        "/sounds/pttUp.wav" => ("audio/wav", include_bytes!("../assets/sounds/pttUp.wav")),
-        "/sounds/dial.wav" => ("audio/wav", include_bytes!("../assets/sounds/dial.wav")),
-        "/sounds/ring.wav" => ("audio/wav", include_bytes!("../assets/sounds/ring.wav")),
+        "/sounds/mute.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/mute.mp3")),
+        "/sounds/unmute.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/unmute.mp3")),
+        "/sounds/deafen.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/deafen.mp3")),
+        "/sounds/undeafen.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/undeafen.mp3")),
+        "/sounds/callJoin.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/callJoin.mp3")),
+        "/sounds/callLeave.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/callLeave.mp3")),
+        "/sounds/peerJoin.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/peerJoin.mp3")),
+        "/sounds/peerLeave.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/peerLeave.mp3")),
+        "/sounds/screenStart.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/screenStart.mp3")),
+        "/sounds/screenStop.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/screenStop.mp3")),
+        "/sounds/message.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/message.mp3")),
+        "/sounds/pttDown.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/pttDown.mp3")),
+        "/sounds/pttUp.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/pttUp.mp3")),
+        "/sounds/dial.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/dial.mp3")),
+        "/sounds/ring.mp3" => ("audio/mpeg", include_bytes!("../assets/sounds/ring.mp3")),
         _ => {
             return Response::builder().status(404).body(Cow::Borrowed(&[][..])).unwrap();
         }
