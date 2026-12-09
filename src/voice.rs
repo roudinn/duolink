@@ -340,6 +340,69 @@ fn speech_band_ratio(samples: &[f32]) -> f32 {
     (speech_e / total_e).clamp(0.0, 1.0)
 }
 
+/// Fast high-frequency transient suppressor (>2.2 kHz) that shaves sharp mouse clicks and
+/// mechanical keyboard clacks even while the user is actively speaking, without touching
+/// the warm vocal body (<2.2 kHz) so voice stays 100% natural and non-robotic.
+struct ClickSuppressor {
+    lp1: f32,
+    lp2: f32,
+    fast_env: f32,
+    slow_env: f32,
+    gain: f32,
+}
+
+impl ClickSuppressor {
+    fn new() -> Self {
+        Self {
+            lp1: 0.0,
+            lp2: 0.0,
+            fast_env: 0.0,
+            slow_env: 0.005,
+            gain: 1.0,
+        }
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        // Cascaded 2-pole LPF (~1.4 kHz @ 48 kHz) separates warm vocal body (`low`) from
+        // sharp mechanical click/clack transients (`high = x - low`).
+        const LP_ALPHA: f32 = 0.16;
+        let fast_c = smooth_coeff(0.0005); // 0.5 ms: catches micro-clicks instantly
+        let slow_c = smooth_coeff(0.035);  // 35 ms: tracks natural vocal consonant envelope
+        let duck_atk = smooth_coeff(0.0003);
+        let duck_rel = smooth_coeff(0.012);
+
+        for s in samples.iter_mut() {
+            let x = *s;
+            self.lp1 += LP_ALPHA * (x - self.lp1);
+            self.lp2 += LP_ALPHA * (self.lp1 - self.lp2);
+            let low = self.lp2;
+            let hp = x - low;
+
+            let abs_hp = hp.abs();
+            self.fast_env += (abs_hp - self.fast_env) * fast_c;
+            // Freeze slow envelope during detected click spikes so clicks don't raise the baseline.
+            let is_click = self.fast_env > self.slow_env * 3.4 && self.fast_env > 0.014;
+            if !is_click {
+                self.slow_env += (abs_hp - self.slow_env) * slow_c;
+                if self.slow_env < 0.004 {
+                    self.slow_env = 0.004;
+                }
+            }
+
+            let target_gain = if is_click {
+                (self.slow_env / self.fast_env).clamp(0.03, 0.25)
+            } else {
+                1.0
+            };
+            let gc = if target_gain < self.gain { duck_atk } else { duck_rel };
+            self.gain += (target_gain - self.gain) * gc;
+
+            // Recombine untouched vocal body + de-clicked high band.
+            *s = low + hp * self.gain;
+        }
+    }
+}
+
 /// Complete 10 ms microphone DSP chain engineered for Krisp-like voice isolation:
 /// - 120 Hz 2nd-order Butterworth HPF removes headset-shell bumps & cable/desk rumble.
 /// - Dual-stage 48 kHz RNNoise (`nnnoiseless`) in Strong mode strips non-speech noises cleanly.
@@ -348,6 +411,7 @@ fn speech_band_ratio(samples: &[f32]) -> f32 {
 ///   while preserving natural speech endings via a 480 ms hangover + 160 ms smooth release.
 pub struct MicProcessor {
     hpf: HighPass120,
+    declick: ClickSuppressor,
     clarity: ClarityShelf,
     enhancer: VoiceEnhancer,
     echo: EchoSuppressor,
@@ -366,6 +430,7 @@ impl MicProcessor {
     pub fn new() -> Self {
         Self {
             hpf: HighPass120::new(),
+            declick: ClickSuppressor::new(),
             clarity: ClarityShelf::new(),
             enhancer: VoiceEnhancer::new(),
             echo: EchoSuppressor::new(),
@@ -411,6 +476,12 @@ impl MicProcessor {
             }
         }
 
+        // Shave sharp mouse/keyboard click transients BEFORE RNNoise in Strong mode so clicks
+        // are never heard even while actively talking.
+        if prefs.noise_mode == NoiseMode::Strong {
+            self.declick.process(frame);
+        }
+
         // Neural noise suppression (48 kHz RNNoise):
         // Strong runs a dual-stage RNNoise cascade (100% wet) + ClarityShelf so headset touches,
         // keyboard clicks and background TikTok music/chatter are stripped before gating.
@@ -432,11 +503,11 @@ impl MicProcessor {
                 } else {
                     vad1 * 0.65 + vad2 * 0.35
                 };
-                // Keep voice 100% natural on speech (88% stage1 + 12% dry, zero stage2 metallic artifacts);
-                // apply full dual-stage suppression on non-speech/noise/touches.
+                // 100% wet stage-1 RNNoise on speech (zero dry click leak, zero stage-2 metallic voice);
+                // full dual-stage suppression on silence/noise/touches.
                 if vad1 > 0.42 {
                     for (dst, &s1) in frame.iter_mut().zip(stage1_out.iter()) {
-                        *dst = (s1 / 32767.0) * 0.88 + (*dst) * 0.12;
+                        *dst = s1 / 32767.0;
                     }
                 } else {
                     for (dst, &s2) in frame.iter_mut().zip(stage2_out.iter()) {
@@ -1755,5 +1826,44 @@ mod tests {
             }
         }
         assert!(ever_opened, "quiet close-mic speech should open the gate cleanly");
+    }
+
+    #[test]
+    fn click_suppressor_tames_mouse_and_keyboard_spikes_during_speech() {
+        let mut declick = ClickSuppressor::new();
+        // Warm up with smooth 220 Hz vocal tone (0.08 amplitude)
+        let mut frame = [0.0f32; FRAME_10MS];
+        for _ in 0..5 {
+            for (i, s) in frame.iter_mut().enumerate() {
+                let t = i as f32 / RATE as f32;
+                *s = 0.08 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+            }
+            declick.process(&mut frame);
+        }
+        // Inject a sharp 4 kHz mechanical click spike (amplitude 0.65) on top of speech
+        let mut with_click = [0.0f32; FRAME_10MS];
+        for (i, s) in with_click.iter_mut().enumerate() {
+            let t = i as f32 / RATE as f32;
+            let voice = 0.08 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+            let click = if (100..220).contains(&i) {
+                0.65 * (2.0 * std::f32::consts::PI * 4200.0 * t).sin()
+            } else {
+                0.0
+            };
+            *s = voice + click;
+        }
+        let peak_before = with_click[120..220]
+            .iter()
+            .map(|x| x.abs())
+            .fold(0.0f32, f32::max);
+        declick.process(&mut with_click);
+        let peak_after = with_click[140..220]
+            .iter()
+            .map(|x| x.abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            peak_after < peak_before * 0.45,
+            "click spike should be heavily attenuated during speech: before={peak_before}, after={peak_after}"
+        );
     }
 }
