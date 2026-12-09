@@ -728,6 +728,48 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   100% { box-shadow: 0 0 0 0 rgb(244 244 245 / 0); }
 }
 .call-card[data-sharing="1"] { cursor: pointer; }
+
+.settings-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 0 20px 10px;
+}
+.hotkey-btn {
+  min-width: 112px;
+  padding: 6px 12px;
+  border-radius: var(--control);
+  border: 1px solid var(--sep);
+  background: var(--raised);
+  color: var(--text);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+  transition: background-color 140ms, border-color 140ms, color 140ms, box-shadow 140ms;
+}
+.hotkey-btn:hover { border-color: var(--muted); }
+.hotkey-btn.is-listening {
+  background: var(--text);
+  color: var(--bg);
+  border-color: var(--text);
+  box-shadow: 0 0 0 3px rgb(244 244 245 / .18);
+}
+.hotkey-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+}
+.update-pill {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border-radius: 999px;
+}
 .call-card .live-badge {
   position: absolute;
   top: 6px;

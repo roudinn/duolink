@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.19";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.19";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.20";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.20";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.

@@ -1001,7 +1001,11 @@ function renderSettings(next) {
   const downloading = u.state === "downloading";
   show("update-banner", (ready || downloading) && !busy);
   show("update-restart", ready);
-  if (ready) text("update-title", pick(`Обновление ${u.version}`, `Update ${u.version}`));
+  show("update-ready-pill", ready && !busy);
+  if (ready) {
+    text("update-title", pick(`Обновление ${u.version}`, `Update ${u.version}`));
+    text("update-ready-pill", pick(`Обновить до ${u.version}`, `Update to ${u.version}`));
+  }
   if (downloading) text("update-title", pick(`Обновляем до ${u.version}…`, `Updating to ${u.version}…`));
   line("video-feedback", next.guest.videoError ? notice(next.guest.message) : "", next.guest.videoError);
 
@@ -1315,7 +1319,35 @@ document.addEventListener("click", (e) => {
         $("video-title").focus();
         $("video-title").scrollIntoView({ block: "start" });
         break;
-      case "close_settings": settings.close(); break;
+      case "close_settings":
+        bindingHotkeyId = null;
+        renderHotkeys();
+        settings.close();
+        break;
+      case "settings_tab": {
+        const isHotkeys = id === "hotkeys";
+        $("settings-tab-general").classList.toggle("is-active", !isHotkeys);
+        $("settings-tab-hotkeys").classList.toggle("is-active", isHotkeys);
+        show("settings-pane-general", !isHotkeys);
+        show("settings-pane-hotkeys", isHotkeys);
+        bindingHotkeyId = null;
+        renderHotkeys();
+        break;
+      }
+      case "bind_hotkey":
+        bindingHotkeyId = bindingHotkeyId === id ? null : id;
+        renderHotkeys();
+        break;
+      case "reset_hotkeys":
+        bindingHotkeyId = null;
+        hotkeys = { ...DEFAULT_HOTKEYS };
+        saveHotkeys();
+        renderHotkeys();
+        if (state?.voicePrefs) {
+          send("set_voice_prefs", { prefs: { ...state.voicePrefs, pttKey: hotkeys.ptt.code } });
+        }
+        toast(pick("Горячие клавиши сброшены.", "Hotkeys reset to defaults."));
+        break;
       case "toggle_view": go(view === "friends" ? "play" : "friends"); break;
       case "go_play":
         send("close_chat");
@@ -1790,15 +1822,118 @@ $("chat-input").addEventListener("input", () => {
   }
 });
 
-// Call hotkeys: Ctrl+Shift+M (mute), Ctrl+Shift+D (deafen).
+const HOTKEYS_KEY = "duolink.hotkeys.v1";
+const DEFAULT_HOTKEYS = {
+  mute: { ctrl: true, shift: true, alt: false, code: "KeyM" },
+  deafen: { ctrl: true, shift: true, alt: false, code: "KeyD" },
+  ptt: { ctrl: false, shift: false, alt: false, code: "KeyV" },
+  screen: { ctrl: true, shift: true, alt: false, code: "KeyS" },
+  leave: { ctrl: true, shift: true, alt: false, code: "KeyE" },
+};
+let hotkeys = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(HOTKEYS_KEY) || "null");
+    if (raw && typeof raw === "object") {
+      return { ...DEFAULT_HOTKEYS, ...raw };
+    }
+  } catch {}
+  return { ...DEFAULT_HOTKEYS };
+})();
+let bindingHotkeyId = null;
+
+function saveHotkeys() {
+  try { localStorage.setItem(HOTKEYS_KEY, JSON.stringify(hotkeys)); } catch {}
+}
+
+function formatCode(code) {
+  if (!code) return pick("Не назначено", "Unbound");
+  if (code.startsWith("Key")) return code.slice(3);
+  if (code.startsWith("Digit")) return code.slice(5);
+  if (code === "Space") return "Space";
+  if (code === "Backquote") return "`";
+  return code;
+}
+
+function formatHotkey(hk) {
+  if (!hk || !hk.code) return pick("Не назначено", "Unbound");
+  const parts = [];
+  if (hk.ctrl) parts.push("Ctrl");
+  if (hk.alt) parts.push("Alt");
+  if (hk.shift) parts.push("Shift");
+  parts.push(formatCode(hk.code));
+  return parts.join("+");
+}
+
+function matchesHotkey(e, hk) {
+  if (!hk || !hk.code) return false;
+  return e.code === hk.code
+    && Boolean(e.ctrlKey) === Boolean(hk.ctrl)
+    && Boolean(e.shiftKey) === Boolean(hk.shift)
+    && Boolean(e.altKey) === Boolean(hk.alt);
+}
+
+function renderHotkeys() {
+  for (const btn of document.querySelectorAll(".hotkey-btn[data-id]")) {
+    const id = btn.dataset.id;
+    const listening = bindingHotkeyId === id;
+    btn.classList.toggle("is-listening", listening);
+    btn.textContent = listening
+      ? pick("Нажмите клавишу…", "Press a key…")
+      : formatHotkey(hotkeys[id]);
+  }
+}
+renderHotkeys();
+
+// Customizable call hotkeys + live keybind recorder.
 document.addEventListener("keydown", (e) => {
-  if (!state?.call || !e.ctrlKey || !e.shiftKey || e.repeat) return;
-  if (e.code === "KeyM") {
+  if (bindingHotkeyId) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.code === "Escape") {
+      bindingHotkeyId = null;
+      renderHotkeys();
+      return;
+    }
+    if (["ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight"].includes(e.code)) {
+      return;
+    }
+    const id = bindingHotkeyId;
+    if (e.code === "Backspace" || e.code === "Delete") {
+      hotkeys[id] = { ctrl: false, shift: false, alt: false, code: "" };
+    } else if (id === "ptt") {
+      hotkeys.ptt = { ctrl: false, shift: false, alt: false, code: e.code };
+      if (state?.voicePrefs) {
+        send("set_voice_prefs", { prefs: { ...state.voicePrefs, pttKey: e.code } });
+      }
+    } else {
+      hotkeys[id] = { ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, code: e.code };
+    }
+    bindingHotkeyId = null;
+    saveHotkeys();
+    renderHotkeys();
+    return;
+  }
+
+  if (!state?.call || e.repeat) return;
+  const typing = Boolean(e.target.closest("input, textarea, select"));
+  if (typing && !e.ctrlKey && !e.altKey) return;
+
+  if (matchesHotkey(e, hotkeys.mute)) {
     e.preventDefault();
     send("call_toggle_mute");
-  } else if (e.code === "KeyD") {
+  } else if (matchesHotkey(e, hotkeys.deafen)) {
     e.preventDefault();
     send("call_toggle_deafen");
+  } else if (matchesHotkey(e, hotkeys.screen)) {
+    e.preventDefault();
+    if (state.call.sharing) send("stop_screen_share");
+    else {
+      send("list_screen_sources");
+      $("screen-picker").showModal();
+    }
+  } else if (matchesHotkey(e, hotkeys.leave)) {
+    e.preventDefault();
+    send("call_leave");
   }
 });
 
@@ -1821,16 +1956,18 @@ function releasePtt() {
   send("call_set_ptt", { pressed: false });
 }
 document.addEventListener("keydown", (e) => {
-  if (!state?.call || !state.voicePrefs?.ptt || e.repeat) return;
+  if (bindingHotkeyId || !state?.call || !state.voicePrefs?.ptt || e.repeat) return;
   if (e.target.closest("input, textarea, select")) return;
-  if (e.code === (state.voicePrefs.pttKey || "KeyV")) {
+  const pttCode = hotkeys.ptt?.code || state.voicePrefs.pttKey || "KeyV";
+  if (pttCode && e.code === pttCode) {
     pttDown = true;
     window.duoSounds?.play("pttDown");
     send("call_set_ptt", { pressed: true });
   }
 });
 document.addEventListener("keyup", (e) => {
-  if (e.code === (state?.voicePrefs?.pttKey || "KeyV")) releasePtt();
+  const pttCode = hotkeys.ptt?.code || state?.voicePrefs?.pttKey || "KeyV";
+  if (pttCode && e.code === pttCode) releasePtt();
 });
 window.addEventListener("blur", releasePtt);
 for (const id of [...NUMBERS, "codec"]) $(id).addEventListener("input", save);

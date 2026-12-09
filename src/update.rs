@@ -30,7 +30,7 @@ use crate::platform::{Process, ProcessLock, system_tool};
 const REPOSITORY: &str = "roudinn/duolink";
 const ASSET: &str = "DuoLink.exe";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const RECHECK: Duration = Duration::from_secs(6 * 3600);
+const RECHECK: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "snake_case", tag = "state", content = "version")]

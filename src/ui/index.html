@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.19">
-  <script src="/i18n.js?v=1.16.19" defer></script>
-  <script src="/sounds.js?v=1.16.19" defer></script>
-  <script src="/app.js?v=1.16.19" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.20">
+  <script src="/i18n.js?v=1.16.20" defer></script>
+  <script src="/sounds.js?v=1.16.20" defer></script>
+  <script src="/app.js?v=1.16.20" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -38,6 +38,7 @@
   <header class="bar">
     <span class="brand">DuoLink</span>
     <nav class="tools" aria-label="Разделы">
+      <button type="button" id="update-ready-pill" class="btn small primary update-pill" data-action="restart" hidden>Обновить</button>
       <button type="button" id="friends-tab" class="btn nav-button" data-action="toggle_view">
         <svg aria-hidden="true"><use id="nav-icon" href="#i-people"/></svg><span id="nav-label">Друзья</span>
       </button>
@@ -282,7 +283,11 @@
         <h2 id="settings-title">Настройки</h2>
         <button type="button" class="round" data-action="close_settings" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
       </header>
-      <div class="sheet">
+      <div class="settings-tabs" role="tablist">
+        <button type="button" id="settings-tab-general" class="picker-tab is-active" data-action="settings_tab" data-id="general">Основные</button>
+        <button type="button" id="settings-tab-hotkeys" class="picker-tab" data-action="settings_tab" data-id="hotkeys">Горячие клавиши</button>
+      </div>
+      <div id="settings-pane-general" class="sheet">
         <div class="group">
           <div class="row">
             <label for="language" class="label">Язык</label>
@@ -367,6 +372,35 @@
           <label id="discord-row" class="row" hidden><span class="row-text"><span class="label">Статус в Discord</span><small>Только число игроков, без имён</small></span><input id="discord" type="checkbox" role="switch"></label>
           <label class="row"><span class="label">Запускать с Windows</span><input id="autostart" type="checkbox" role="switch"></label>
           <div class="row"><span class="label">Журналы</span><button type="button" class="btn small" data-action="logs" aria-label="Открыть журналы">Открыть</button></div>
+        </div>
+      </div>
+      <div id="settings-pane-hotkeys" class="sheet" hidden>
+        <p class="section">Звонок и голос</p>
+        <div id="hotkeys-list" class="group">
+          <div class="row">
+            <span class="row-text"><span class="label">Вкл/выкл микрофон</span><small>Быстрый мут во время звонка</small></span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="mute">Ctrl+Shift+M</button>
+          </div>
+          <div class="row">
+            <span class="row-text"><span class="label">Вкл/выкл звук (глушение)</span><small>Отключить микрофон и звук звонка</small></span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="deafen">Ctrl+Shift+D</button>
+          </div>
+          <div class="row">
+            <span class="row-text"><span class="label">Push-to-Talk</span><small>Удерживайте, чтобы говорить</small></span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="ptt">V</button>
+          </div>
+          <div class="row">
+            <span class="row-text"><span class="label">Демонстрация экрана</span><small>Открыть выбор окна или остановить демку</small></span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="screen">Ctrl+Shift+S</button>
+          </div>
+          <div class="row">
+            <span class="row-text"><span class="label">Завершить звонок</span><small>Мгновенно выйти из звонка</small></span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="leave">Ctrl+Shift+E</button>
+          </div>
+        </div>
+        <div class="hotkey-foot">
+          <small class="muted">Нажмите на клавишу, чтобы переназначить. Esc — отмена, Backspace — очистить.</small>
+          <button type="button" class="btn small" data-action="reset_hotkeys">Сбросить</button>
         </div>
       </div>
       <p id="settings-feedback" class="dialog-feedback" role="status" hidden></p>

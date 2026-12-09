@@ -406,32 +406,9 @@
   function dialPulse() {
     const b = ensureBus();
     if (!b) return;
-    // Soft, warm Discord-style outgoing ringback tone (440 Hz + 480 Hz dual tone through LPF).
-    const ac = b.ac;
-    const t0 = ac.currentTime;
-    const dur = 0.95;
-
-    const lpf = ac.createBiquadFilter();
-    lpf.type = "lowpass";
-    lpf.frequency.value = 1350;
-
-    const g = ac.createGain();
-    g.gain.setValueAtTime(0.0001, t0);
-    g.gain.linearRampToValueAtTime(0.075, t0 + 0.045);
-    g.gain.setValueAtTime(0.075, t0 + dur - 0.08);
-    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-
-    lpf.connect(g);
-    routeNode(b, g, 0, 0.35);
-
-    for (const freq of [440.0, 480.0]) {
-      const osc = ac.createOscillator();
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(freq, t0);
-      osc.connect(lpf);
-      osc.start(t0);
-      osc.stop(t0 + dur + 0.02);
-    }
+    // Soft, pleasant Discord-style outgoing ringback: mellow warm 2-note Rhodes/marimba chime.
+    mallet(b, { freq: 349.23, start: 0.0, dur: 0.28, gain: 0.09, bright: 2.3, pan: -0.10, reverb: 0.85 }); // F4
+    rhodes(b, { freq: 440.0, start: 0.16, dur: 0.42, gain: 0.085, pan: 0.10, reverb: 0.95 });            // A4
   }
 
   function dialStart() {
