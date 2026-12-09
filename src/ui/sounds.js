@@ -103,7 +103,7 @@
         return;
       }
       ringPulse();
-    }, 2700);
+    }, 4200);
   }
 
   function ringStop() {
@@ -130,7 +130,7 @@
         return;
       }
       dialPulse();
-    }, 2600);
+    }, 2400);
   }
 
   function dialStop() {
