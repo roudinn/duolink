@@ -1,6 +1,6 @@
 [package]
 name = "duolink"
-version = "1.16.27"
+version = "1.16.29"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"

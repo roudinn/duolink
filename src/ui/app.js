@@ -688,6 +688,69 @@ function setToggleIcon(btnId, active, iconOn, iconOff, labelOn, labelOff) {
   if (use) use.setAttribute("href", active ? iconOff : iconOn);
 }
 
+/** One screen-share tile: canvas + hover bar with name, volume, pin, fullscreen
+ *  and (for your own stream) a hide-preview eye. */
+function buildStreamTile(s, isFocused, canFocus = true) {
+  const tile = document.createElement("div");
+  tile.className = "screen-tile";
+  if (isFocused) tile.classList.add("is-focused");
+  if (!canFocus) tile.classList.add("is-single");
+  tile.dataset.streamId = s.streamId;
+  tile.title = s.isSelf ? tr("Ваша демонстрация") : tr("Нажмите, чтобы увеличить");
+
+  const canvas = document.createElement("canvas");
+  canvas.dataset.streamId = s.streamId;
+  canvas.width = s.width || 1920;
+  canvas.height = s.height || 1080;
+
+  const bar = document.createElement("div");
+  bar.className = "screen-bar";
+  const lbl = document.createElement("span");
+  lbl.className = "screen-label";
+  const who = document.createElement("b");
+  who.textContent = s.isSelf ? `${s.name} (${tr("Вы")})` : s.name;
+  const meta = document.createElement("small");
+  meta.textContent = `${s.width}×${s.height} · ${s.fps} FPS`;
+  lbl.append(who, meta);
+  bar.append(lbl);
+
+  if (!s.isSelf) {
+    const vol = document.createElement("input");
+    vol.type = "range";
+    vol.min = "0";
+    vol.max = "200";
+    vol.value = String(screenVolPct);
+    vol.className = "tile-vol";
+    vol.title = tr("Громкость демки");
+    bar.append(vol);
+  }
+
+  const btn = (action, icon, title, extra = "") => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "tile-btn";
+    b.dataset.action = action;
+    b.dataset.stream = s.streamId;
+    b.title = title;
+    b.setAttribute("aria-label", title);
+    b.innerHTML = `<svg aria-hidden="true"><use href="#${icon}"/></svg>`;
+    return b;
+  };
+
+  if (canFocus) {
+    if (isFocused) {
+      bar.append(btn("tile_unfocus", "i-collapse", tr("Вернуть сетку")));
+    } else {
+      bar.append(btn("tile_focus", "i-expand", tr("Увеличить")));
+    }
+  }
+  bar.append(btn("tile_fullscreen", "i-fullscreen", tr("На весь экран")));
+  if (s.isSelf) bar.append(btn("tile_hide_preview", "i-eye-off", tr("Скрыть свой превью")));
+
+  tile.append(canvas, bar);
+  return tile;
+}
+
 function renderCall(next) {
   const c = next.call;
   show("call-dock", Boolean(c));
@@ -712,12 +775,17 @@ function renderCall(next) {
     return;
   }
 
-  // Simultaneous multi-stream grid: rebuild DOM ONLY when stream list changes (zero flicker!).
-  const streams = c.streams || [];
+  // Multi-stream stage. The layout adapts like Discord: one stream fills the
+  // stage, two or more share a grid, and any stream can be pinned to the big
+  // view while the rest collapse into a side rail. The sharer's own preview can
+  // be hidden without stopping the share.
+  const allStreams = c.streams || [];
+  const streams = allStreams.filter((s) => !(s.isSelf && c.previewSelf === false));
   const screenGrid = $("screen-grid");
   const hasStreams = streams.length > 0 && Boolean(c.screenUrl);
   show("screen-grid", hasStreams);
   show("call-resizer", true);
+  show("stage-note", Boolean(c.sharing && c.previewSelf === false));
   const stageEl = $("call-stage");
   stageEl.classList.toggle("has-streams", hasStreams);
   // Apply the saved stage height only when the stage mode changes (never on every 80 ms tick):
@@ -736,57 +804,55 @@ function renderCall(next) {
   }
   if (hasStreams) {
     ensureScreenSocket(c.screenUrl);
-    screenGrid.classList.toggle("multi", streams.length > 1);
-    const sKey = streams.map((s) => `${s.streamId}:${s.width}x${s.height}@${s.fps}`).join("|");
+    screenGrid.dataset.count = String(Math.min(streams.length, 6));
+    if (!streams.some((s) => s.streamId === focusedStreamId)) focusedStreamId = null;
+    const focused = focusedStreamId && streams.length > 1
+      ? streams.find((s) => s.streamId === focusedStreamId)
+      : null;
+    const sKey = streams.map((s) => `${s.streamId}:${s.width}x${s.height}@${s.fps}`).join("|")
+      + `|focus:${focused ? focused.streamId : ""}`;
     if (screenGrid.dataset.key !== sKey) {
       screenGrid.dataset.key = sKey;
       // Close decoders for streams that stopped.
-      const alive = new Set(streams.map((s) => s.streamId));
+      const alive = new Set(allStreams.map((s) => s.streamId));
       for (const [sid, st] of streamDecoders.entries()) {
         if (!alive.has(sid)) {
           try { st.decoder?.close(); } catch {}
           streamDecoders.delete(sid);
         }
       }
-      screenGrid.replaceChildren(...streams.map((s) => {
-        const tile = document.createElement("div");
-        tile.className = "screen-tile";
-        tile.dataset.streamId = s.streamId;
-        tile.style.aspectRatio = `${s.width || 16} / ${s.height || 9}`;
-        const canvas = document.createElement("canvas");
-        canvas.dataset.streamId = s.streamId;
-        canvas.width = s.width || 1920;
-        canvas.height = s.height || 1080;
-        const bar = document.createElement("div");
-        bar.className = "screen-bar";
-        const lbl = document.createElement("span");
-        lbl.className = "screen-label";
-        lbl.textContent = `${s.isSelf ? `${s.name} (${tr("Вы")})` : s.name} · ${s.width}×${s.height} · ${s.fps} FPS`;
-        bar.append(lbl);
-        if (!s.isSelf) {
-          const vol = document.createElement("input");
-          vol.type = "range";
-          vol.min = "0";
-          vol.max = "200";
-          vol.value = String(screenVolPct);
-          vol.className = "tile-vol";
-          vol.title = tr("Громкость демки");
-          bar.append(vol);
-        }
-        const fsBtn = document.createElement("button");
-        fsBtn.type = "button";
-        fsBtn.className = "round small";
-        fsBtn.dataset.action = "tile_fullscreen";
-        fsBtn.title = tr("На весь экран");
-        fsBtn.innerHTML = '<svg aria-hidden="true"><use href="#i-fullscreen"/></svg>';
-        bar.append(fsBtn);
-        tile.append(canvas, bar);
-        return tile;
-      }));
+      const tiles = streams.map((s) => buildStreamTile(
+        s,
+        Boolean(focused) && s.streamId === focused.streamId,
+        streams.length > 1,
+      ));
+      if (focused) {
+        const main = tiles.find((t) => t.classList.contains("is-focused"));
+        const rail = document.createElement("div");
+        rail.className = "screen-rail";
+        rail.append(...tiles.filter((t) => t !== main));
+        screenGrid.classList.add("is-focus");
+        screenGrid.replaceChildren(main, rail);
+      } else {
+        screenGrid.classList.remove("is-focus");
+        screenGrid.replaceChildren(...tiles);
+      }
+    }
+    // Ask the sharer for a fresh keyframe when the pinned stream changes.
+    const wantWatch = focused ? focused.id : null;
+    if (wantWatch !== watchedStreamId) {
+      watchedStreamId = wantWatch;
+      send("call_watch_screen", { id: wantWatch });
     }
   } else {
     screenGrid.dataset.key = "";
     screenGrid.replaceChildren();
+    screenGrid.classList.remove("is-focus");
+    focusedStreamId = null;
+    if (watchedStreamId !== null) {
+      watchedStreamId = null;
+      send("call_watch_screen", { id: null });
+    }
     stopScreenPlayer();
   }
 
@@ -811,17 +877,21 @@ function renderCall(next) {
       card.dataset.peerId = p.id;
       card.dataset.isSelf = p.isSelf ? "1" : "0";
       if (!p.isSelf) card.title = tr("ПКМ — громкость и мут");
-      const badge = document.createElement("span");
-      badge.className = "live-badge";
-      badge.textContent = "LIVE";
-      badge.hidden = !p.sharing;
       const av = document.createElement("span");
       av.className = "avatar";
       avatar(av, p.name);
+      const wrap = document.createElement("span");
+      wrap.className = "avatar-wrap";
+      const flag = document.createElement("span");
+      flag.className = "share-flag";
+      flag.hidden = !p.sharing;
+      flag.title = tr("Показывает экран");
+      flag.innerHTML = '<svg aria-hidden="true"><use href="#i-screen"/></svg>';
+      wrap.append(av, flag);
       const name = document.createElement("b");
       name.textContent = p.name;
       const note = document.createElement("small");
-      card.append(badge, av, name, note);
+      card.append(wrap, name, note);
       return card;
     }));
   }
@@ -831,7 +901,7 @@ function renderCall(next) {
     card.classList.toggle("speaking", Boolean(p.speaking));
     card.classList.toggle("is-ringing", Boolean(p.ringing));
     card.dataset.sharing = p.sharing ? "1" : "0";
-    const badge = card.querySelector(".live-badge");
+    const badge = card.querySelector(".share-flag");
     if (badge) badge.hidden = !p.sharing;
     const note = card.querySelector("small");
     if (note) {
@@ -1068,6 +1138,10 @@ let pickerRes = 1080;
 let pickerFps = 60;
 let peerMenuId = null;
 let screenVolPct = 100;
+/// Stream id currently pinned to the big view; other streams go to a side rail.
+let focusedStreamId = null;
+/// Stream id the user last asked the backend to watch (to avoid IPC spam).
+let watchedStreamId = null;
 let pttDown = false;
 let stageResizing = false;
 let confirmLeaveGroup = null;
@@ -1482,6 +1556,20 @@ document.addEventListener("click", (e) => {
         send("call_stop_screen");
         $("screen-picker").close();
         break;
+      case "tile_focus":
+        focusedStreamId = b.dataset.stream || null;
+        if (state) renderCall(state);
+        break;
+      case "tile_unfocus":
+        focusedStreamId = null;
+        if (state) renderCall(state);
+        break;
+      case "tile_hide_preview":
+        send("call_set_preview", { on: false });
+        break;
+      case "tile_show_preview":
+        send("call_set_preview", { on: true });
+        break;
       case "tile_fullscreen": {
         const tile = b.closest(".screen-tile");
         if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -1580,11 +1668,40 @@ document.addEventListener("click", (e) => {
   }
 });
 
+// Click a screen tile to pin it to the big view (Discord-like); click the
+// pinned tile again to return to the grid. A short delay lets a double-click
+// reach the fullscreen handler instead of toggling the pin twice.
+let tileClickTimer = null;
+$("screen-grid").addEventListener("click", (e) => {
+  if (e.target.closest(".screen-bar")) return;
+  const tile = e.target.closest(".screen-tile");
+  if (!tile) return;
+  const sid = tile.dataset.streamId;
+  const count = (state?.call?.streams || [])
+    .filter((s) => !(s.isSelf && state.call.previewSelf === false)).length;
+  if (count < 2) return;
+  clearTimeout(tileClickTimer);
+  tileClickTimer = setTimeout(() => {
+    focusedStreamId = tile.classList.contains("is-focused") ? null : sid;
+    if (state) renderCall(state);
+  }, 200);
+});
+
+// Escape returns from the pinned stream (or fullscreen) to the grid.
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || bindingHotkeyId) return;
+  if (document.fullscreenElement) return; // the browser handles fullscreen
+  if (!focusedStreamId) return;
+  focusedStreamId = null;
+  if (state) renderCall(state);
+});
+
 // Double-click any screen tile to toggle true fullscreen (ignore bottom controls bar).
 $("screen-grid").addEventListener("dblclick", (e) => {
   if (e.target.closest(".screen-bar")) return;
   const tile = e.target.closest(".screen-tile");
   if (!tile) return;
+  clearTimeout(tileClickTimer);
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   else tile.requestFullscreen?.().catch(() => {});
 });

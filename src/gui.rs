@@ -294,6 +294,7 @@ enum Action {
     CallStartScreen { source_id: String, max_height: u32, fps: u32, audio: bool },
     CallStopScreen,
     CallWatchScreen { id: Option<String> },
+    CallSetPreview { on: bool },
     CallPeerVolume { id: String, volume: f32 },
     CallPeerMute { id: String, muted: bool },
     CallToggleScreen,
@@ -380,6 +381,7 @@ struct CallView {
     screen_url: Option<String>,
     screen_sharer: Option<String>,
     watching_id: Option<String>,
+    preview_self: bool,
     streams: Vec<ScreenStreamView>,
     screen_width: u32,
     screen_height: u32,
@@ -414,6 +416,10 @@ struct ActiveCall {
     ringing_peers: HashSet<[u8; 32]>,
     streams: HashMap<[u8; 32], StreamInfo>,
     watching_screen: Arc<Mutex<Option<[u8; 32]>>>,
+    /// Whether the sharer's own preview frames are pushed to the UI. The user
+    /// can hide their own preview to give other streams more room without
+    /// stopping the share.
+    preview_self: bool,
     voice: VoiceEngine,
     sharer: Option<ScreenSharer>,
     started_at: Instant,
@@ -1115,6 +1121,7 @@ impl App {
             screen_url,
             screen_sharer,
             watching_id,
+            preview_self: call.preview_self,
             streams,
             screen_width: watching_info.map_or(1920, |i| i.width),
             screen_height: watching_info.map_or(1080, |i| i.height),
@@ -1269,6 +1276,7 @@ impl App {
         voice.set_peers(online_peers);
 
         let watching_screen = Arc::new(Mutex::new(None));
+        let preview_self = true;
         if let Some(bridge) = self.screen_bridge.clone() {
             bridge.clear();
             let expected_hash = call_hash;
@@ -1308,6 +1316,7 @@ impl App {
             ringing_peers,
             streams: HashMap::new(),
             watching_screen,
+            preview_self,
             voice,
             sharer: None,
             started_at: now,
@@ -1326,10 +1335,9 @@ impl App {
         if let Some(bridge) = &self.screen_bridge {
             bridge.clear();
         }
-        let watch_self = valid == Some(self.identity.public);
-        if let Some(sharer) = &call.sharer {
-            sharer.set_preview(watch_self);
-        }
+        // Watching is only about requesting a fresh keyframe from a remote
+        // stream; the sharer's own preview is controlled separately by the
+        // "hide preview" toggle so hiding it does not freeze the tile.
         if let Some(k) = valid
             && k != self.identity.public
             && let Some(mesh) = &self.mesh
@@ -1348,11 +1356,13 @@ impl App {
             return Ok(());
         };
         call.sharer.take();
+        let preview_self = call.preview_self;
         let viewers: Vec<[u8; 32]> = call.peers.keys().copied().collect();
         let self_sid = stream_id_for(&self.identity.public);
         match ScreenSharer::start(mesh.clone(), bridge, call.call_hash, self_sid, cfg, viewers) {
             Ok(sharer) => {
                 let (w, h, fps) = (sharer.width, sharer.height, sharer.fps);
+                sharer.set_preview(preview_self);
                 call.streams.insert(self.identity.public, StreamInfo { width: w, height: h, fps });
                 call.sharer = Some(sharer);
                 for peer in call.peers.keys() {
@@ -2292,6 +2302,15 @@ impl App {
                     }
                 });
                 self.set_watching_screen(target);
+                self.sync_call_view();
+            }
+            Action::CallSetPreview { on } => {
+                if let Some(call) = self.active_call.as_mut() {
+                    call.preview_self = on;
+                    if let Some(sharer) = &call.sharer {
+                        sharer.set_preview(on);
+                    }
+                }
                 self.sync_call_view();
             }
             Action::CallPeerVolume { id, volume } => {
