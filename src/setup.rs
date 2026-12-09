@@ -15,7 +15,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0},
     Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW},
-    System::Threading::{CREATE_NO_WINDOW, GetExitCodeProcess, WaitForSingleObject},
+    System::Threading::{CREATE_NO_WINDOW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject},
     UI::{
         Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
         WindowsAndMessaging::SW_HIDE,
@@ -239,6 +239,15 @@ fn run_elevated(program: &Path, params: &str, tick: impl Fn() -> Result<()>) -> 
             return Ok(code);
         }
     })();
+    if result.is_err() {
+        // Cancelled or the window closed: stop the elevated installer instead of
+        // leaving it running in the background, which would also let a retry
+        // start a second installer against the same files.
+        unsafe {
+            let _ = TerminateProcess(process, 1);
+            WaitForSingleObject(process, 5_000);
+        }
+    }
     unsafe { CloseHandle(process) };
     result
 }

@@ -550,7 +550,20 @@ impl ScreenSharer {
             thread::Builder::new()
                 .name("duolink-screen-audio".into())
                 .spawn(move || {
-                    let _ = run_screen_audio_loop(mesh_a, call_hash, r_a, v_a);
+                    // WASAPI activation can fail transiently (device change,
+                    // audio-service restart). Retry with backoff instead of
+                    // silently streaming no audio for the rest of the share.
+                    let mut delay = Duration::from_millis(500);
+                    while r_a.load(Ordering::Relaxed) {
+                        match run_screen_audio_loop(mesh_a.clone(), call_hash, r_a.clone(), v_a.clone()) {
+                            Ok(()) => break,
+                            Err(_) if r_a.load(Ordering::Relaxed) => {
+                                std::thread::sleep(delay);
+                                delay = (delay * 2).min(Duration::from_secs(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
                 })
                 .ok()
         } else {
@@ -1257,8 +1270,7 @@ impl H264Encoder {
         force_idr: bool,
     ) -> Result<Vec<(Vec<u8>, bool)>> {
         use windows::Win32::Media::MediaFoundation::{
-            IMFSample, MF_E_TRANSFORM_NEED_MORE_INPUT, MFT_OUTPUT_DATA_BUFFER,
-            MFCreateMemoryBuffer, MFCreateSample,
+            IMFSample, MF_E_NOTACCEPTING, MFCreateMemoryBuffer, MFCreateSample,
         };
 
         let frame_duration_100ns = 10_000_000i64 / self.fps as i64;
@@ -1278,57 +1290,79 @@ impl H264Encoder {
             sample.SetSampleDuration(frame_duration_100ns)?;
 
             let mut out = Vec::new();
-            if self.mft.ProcessInput(0, &sample, 0).is_ok() {
-                loop {
-                    let out_sample = if self.alloc_output {
-                        let s = MFCreateSample()?;
-                        let b = MFCreateMemoryBuffer(self.out_buf_size)?;
-                        s.AddBuffer(&b)?;
-                        Some(s)
-                    } else {
-                        None
-                    };
-                    let mut out_bufs = [MFT_OUTPUT_DATA_BUFFER {
-                        dwStreamID: 0,
-                        pSample: std::mem::ManuallyDrop::new(out_sample),
-                        dwStatus: 0,
-                        pEvents: std::mem::ManuallyDrop::new(None),
-                    }];
-                    let mut status = 0u32;
-                    let hr = self.mft.ProcessOutput(0, &mut out_bufs, &mut status);
-                    let [out_buf] = out_bufs;
-                    let got_sample = std::mem::ManuallyDrop::into_inner(out_buf.pSample);
-                    let _ = std::mem::ManuallyDrop::into_inner(out_buf.pEvents);
-                    match hr {
-                        Ok(()) => {
-                            if let Some(s) = got_sample
-                                && let Ok(buf) = s.ConvertToContiguousBuffer()
-                            {
-                                let mut ptr = std::ptr::null_mut();
-                                let mut cur_len = 0u32;
-                                if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
-                                    let slice = std::slice::from_raw_parts(
-                                        ptr as *const u8,
-                                        cur_len as usize,
-                                    );
-                                    if !slice.is_empty() {
-                                        let (data, is_kf) = ensure_sps_pps_on_keyframe(
-                                            slice,
-                                            &mut self.cached_sps_pps,
-                                        );
-                                        out.push((data, is_kf));
-                                    }
-                                    let _ = buf.Unlock();
-                                }
-                            }
-                        }
-                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
-                        Err(_) => break,
+            // MF_E_NOTACCEPTING means an output sample is still pending. Drain
+            // it and retry instead of failing every following frame forever.
+            let mut attempts = 0;
+            loop {
+                match self.mft.ProcessInput(0, &sample, 0) {
+                    Ok(()) => break,
+                    Err(e) if e.code() == MF_E_NOTACCEPTING && attempts < 2 => {
+                        attempts += 1;
+                        out.extend(self.collect_output()?);
                     }
+                    Err(e) => return Err(e.into()),
                 }
             }
+            out.extend(self.collect_output()?);
             Ok(out)
         }
+    }
+
+    fn collect_output(&mut self) -> Result<Vec<(Vec<u8>, bool)>> {
+        use windows::Win32::Media::MediaFoundation::{
+            MF_E_TRANSFORM_NEED_MORE_INPUT, MFT_OUTPUT_DATA_BUFFER, MFCreateMemoryBuffer,
+            MFCreateSample,
+        };
+
+        let mut out = Vec::new();
+        unsafe {
+            loop {
+                let out_sample = if self.alloc_output {
+                    let s = MFCreateSample()?;
+                    let b = MFCreateMemoryBuffer(self.out_buf_size)?;
+                    s.AddBuffer(&b)?;
+                    Some(s)
+                } else {
+                    None
+                };
+                let mut out_bufs = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: std::mem::ManuallyDrop::new(out_sample),
+                    dwStatus: 0,
+                    pEvents: std::mem::ManuallyDrop::new(None),
+                }];
+                let mut status = 0u32;
+                let hr = self.mft.ProcessOutput(0, &mut out_bufs, &mut status);
+                let [out_buf] = out_bufs;
+                let got_sample = std::mem::ManuallyDrop::into_inner(out_buf.pSample);
+                let _ = std::mem::ManuallyDrop::into_inner(out_buf.pEvents);
+                match hr {
+                    Ok(()) => {
+                        if let Some(s) = got_sample
+                            && let Ok(buf) = s.ConvertToContiguousBuffer()
+                        {
+                            let mut ptr = std::ptr::null_mut();
+                            let mut cur_len = 0u32;
+                            if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
+                                let slice =
+                                    std::slice::from_raw_parts(ptr as *const u8, cur_len as usize);
+                                if !slice.is_empty() {
+                                    let (data, is_kf) = ensure_sps_pps_on_keyframe(
+                                        slice,
+                                        &mut self.cached_sps_pps,
+                                    );
+                                    out.push((data, is_kf));
+                                }
+                                let _ = buf.Unlock();
+                            }
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1434,51 +1468,55 @@ fn run_share_loop(
             dupl: IDXGIOutputDuplication,
             staging: Option<(ID3D11Texture2D, u32, u32)>,
         }
-        let mut dxgi: Option<DxgiState> = if let Some(mon) = monitor_info {
+        fn create_dxgi(mon: MonitorInfo) -> Option<DxgiState> {
             (|| -> Result<DxgiState> {
-                let mut device: Option<ID3D11Device> = None;
-                let mut context: Option<ID3D11DeviceContext> = None;
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    windows::Win32::Foundation::HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&[D3D_FEATURE_LEVEL_11_0]),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                )?;
-                let device = device.context("D3D11 device")?;
-                let context = context.context("D3D11 context")?;
-                let dxgi_dev: IDXGIDevice = device.cast()?;
-                let adapter = dxgi_dev.GetAdapter()?;
-                // Match exact HMONITOR instead of assuming GDI enum order == DXGI output order.
-                let mut matched_output = None;
-                let mut out_idx = 0u32;
-                while let Ok(out) = adapter.EnumOutputs(out_idx) {
-                    if let Ok(desc) = out.GetDesc()
-                        && (desc.Monitor.0 as isize) == mon.hmon
-                    {
-                        matched_output = Some(out);
-                        break;
+                unsafe {
+                    let mut device: Option<ID3D11Device> = None;
+                    let mut context: Option<ID3D11DeviceContext> = None;
+                    D3D11CreateDevice(
+                        None,
+                        D3D_DRIVER_TYPE_HARDWARE,
+                        windows::Win32::Foundation::HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        Some(&[D3D_FEATURE_LEVEL_11_0]),
+                        D3D11_SDK_VERSION,
+                        Some(&mut device),
+                        None,
+                        Some(&mut context),
+                    )?;
+                    let device = device.context("D3D11 device")?;
+                    let context = context.context("D3D11 context")?;
+                    let dxgi_dev: IDXGIDevice = device.cast()?;
+                    let adapter = dxgi_dev.GetAdapter()?;
+                    // Match exact HMONITOR instead of assuming GDI enum order == DXGI output order.
+                    let mut matched_output = None;
+                    let mut out_idx = 0u32;
+                    while let Ok(out) = adapter.EnumOutputs(out_idx) {
+                        if let Ok(desc) = out.GetDesc()
+                            && (desc.Monitor.0 as isize) == mon.hmon
+                        {
+                            matched_output = Some(out);
+                            break;
+                        }
+                        out_idx += 1;
                     }
-                    out_idx += 1;
+                    let output = matched_output.context("DXGI output for monitor not found")?;
+                    let output1: IDXGIOutput1 = output.cast()?;
+                    let dupl = output1.DuplicateOutput(&device)?;
+                    Ok(DxgiState {
+                        device,
+                        context,
+                        dupl,
+                        staging: None,
+                    })
                 }
-                let output = matched_output.context("DXGI output for monitor not found")?;
-                let output1: IDXGIOutput1 = output.cast()?;
-                let dupl = output1.DuplicateOutput(&device)?;
-                Ok(DxgiState {
-                    device,
-                    context,
-                    dupl,
-                    staging: None,
-                })
             })()
             .ok()
-        } else {
-            None
-        };
+        }
+        let mut dxgi: Option<DxgiState> = monitor_info.and_then(create_dxgi);
+        // DXGI can be lost on UAC, resolution changes and driver resets. Retry
+        // instead of degrading to the slow GDI path for the rest of the share.
+        let mut dxgi_retry_at = Instant::now() + Duration::from_secs(2);
 
         // Signal successful init to caller.
         let _ = init_tx.send(Ok(()));
@@ -1494,6 +1532,7 @@ fn run_share_loop(
         let started = Instant::now();
         let mut last_kf_at = Instant::now() - Duration::from_secs(10);
         let mut frame_id = 0u32;
+        let mut encode_errors = 0u32;
 
         while running.load(Ordering::Relaxed) {
             let tick_start = Instant::now();
@@ -1532,6 +1571,10 @@ fn run_share_loop(
                     }
                 }
             } else if let Some(mon) = monitor_info {
+                if dxgi.is_none() && Instant::now() >= dxgi_retry_at {
+                    dxgi = create_dxgi(mon);
+                    dxgi_retry_at = Instant::now() + Duration::from_secs(2);
+                }
                 let mut need_gdi = dxgi.is_none();
                 if let Some(ref mut d) = dxgi {
                     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -1602,6 +1645,7 @@ fn run_share_loop(
                             if hdr_mismatch {
                                 dxgi = None;
                                 need_gdi = true;
+                                dxgi_retry_at = Instant::now() + Duration::from_secs(2);
                             }
                         }
                         Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
@@ -1611,9 +1655,11 @@ fn run_share_loop(
                             }
                         }
                         Err(_) => {
-                            // DXGI lost (e.g. UAC/fullscreen mode switch) — drop DXGI and use GDI seamlessly.
+                            // DXGI lost (e.g. UAC/fullscreen mode switch) — use GDI
+                            // in the meantime and try to re-open duplication later.
                             dxgi = None;
                             need_gdi = true;
+                            dxgi_retry_at = Instant::now() + Duration::from_secs(2);
                         }
                     }
                 }
@@ -1666,41 +1712,53 @@ fn run_share_loop(
                     );
                 }
                 let ts_ms = started.elapsed().as_millis() as u64;
-                if let Ok(packets) = encoder.encode_nv12(&nv12_enc, ts_ms, want_kf) {
-                    let targets = viewers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    for (data, keyframe) in packets {
-                        if keyframe {
-                            last_kf_at = Instant::now();
+                match encoder.encode_nv12(&nv12_enc, ts_ms, want_kf) {
+                    Err(_) => {
+                        // Transient encoder hiccups are retried on the next
+                        // frame; a persistent failure must stop the share
+                        // instead of showing a frozen picture as "live".
+                        encode_errors += 1;
+                        if encode_errors >= 90 {
+                            break;
                         }
-                        // Local preview for the sharer in the multi-stream grid.
-                        if preview_enabled.load(Ordering::Relaxed) {
-                            bridge.push_frame(
-                                self_stream_id,
-                                frame_id,
-                                keyframe,
-                                ts_ms,
-                                encoder.out_w as u16,
-                                encoder.out_h as u16,
-                                &data,
-                            );
+                    }
+                    Ok(packets) => {
+                        encode_errors = 0;
+                        let targets = viewers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        for (data, keyframe) in packets {
+                            if keyframe {
+                                last_kf_at = Instant::now();
+                            }
+                            // Local preview for the sharer in the multi-stream grid.
+                            if preview_enabled.load(Ordering::Relaxed) {
+                                bridge.push_frame(
+                                    self_stream_id,
+                                    frame_id,
+                                    keyframe,
+                                    ts_ms,
+                                    encoder.out_w as u16,
+                                    encoder.out_h as u16,
+                                    &data,
+                                );
+                            }
+                            // Remote viewers over QUIC; if congestion drops a frame, force an immediate IDR.
+                            if !targets.is_empty()
+                                && mesh.send_video_frame(
+                                    &targets,
+                                    call_hash,
+                                    frame_id,
+                                    keyframe,
+                                    ts_ms,
+                                    Bytes::from(data),
+                                )
+                            {
+                                force_keyframe.store(true, Ordering::Relaxed);
+                            }
+                            frame_id = frame_id.wrapping_add(1);
                         }
-                        // Remote viewers over QUIC; if congestion drops a frame, force an immediate IDR.
-                        if !targets.is_empty()
-                            && mesh.send_video_frame(
-                                &targets,
-                                call_hash,
-                                frame_id,
-                                keyframe,
-                                ts_ms,
-                                Bytes::from(data),
-                            )
-                        {
-                            force_keyframe.store(true, Ordering::Relaxed);
-                        }
-                        frame_id = frame_id.wrapping_add(1);
                     }
                 }
             }

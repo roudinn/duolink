@@ -425,10 +425,6 @@ fn start_backoff(guests: &mut Vec<Guest>, at: usize, kbps: u32, disconnected: u6
 
 fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<String> {
     let address = Ipv4Addr::LOCALHOST;
-    let _lock = ProcessLock::try_acquire(r"Local\DuoLink.Host.v1")
-        .context("Не удалось зарезервировать сессию хоста.")?
-        .context("На этом ПК уже открыта сессия DuoLink.")?;
-    reserve_check(address)?;
     if !vigem_present() {
         worker.fact("Геймпады", "Нет драйвера");
     }
@@ -437,6 +433,14 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
     }
     let engine = SUNSHINE.ensure(&data, || worker.check())?;
     worker.check()?;
+    // Take the host lock only after the (slow, cancellable) engine download:
+    // holding it during a failed/cancelled download left the mutex and the
+    // reserved ports orphaned for a while, so an immediate retry reported
+    // "a session is already open" even though nothing was streaming.
+    let _lock = ProcessLock::try_acquire(r"Local\DuoLink.Host.v1")
+        .context("Не удалось зарезервировать сессию хоста.")?
+        .context("На этом ПК уже открыта сессия DuoLink.")?;
+    reserve_check(address)?;
     let _timing = StreamingTiming::hold();
 
     let identity = Arc::new(Identity::generate("DuoLink Host")?);

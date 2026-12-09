@@ -282,15 +282,20 @@ fn download_parts(release: &Release, target: &Path, parts: u64, progress: &dyn F
 fn download(release: &Release, target: &Path, progress: &dyn Fn(u8), stopping: &Mutex<bool>) -> Result<()> {
     let parts = if release.size >= 1 << 20 { PARTS } else { 1 };
     if parts > 1 {
-        match download_parts(release, target, parts, progress, stopping) {
-            Ok(()) => return Ok(()),
-            Err(_) if !*stopping.lock().unwrap() => {
-                // Fall back to a single stream if range requests or parallel
-                // streams were throttled/rejected.
-                return download_parts(release, target, 1, progress, stopping);
-            }
-            Err(error) => return Err(error),
+        let ok = match download_parts(release, target, parts, progress, stopping) {
+            Ok(()) => sha256(target).is_ok_and(|hash| hash == release.sha256),
+            Err(_) => false,
+        };
+        if ok {
+            return Ok(());
         }
+        if *stopping.lock().unwrap() {
+            bail!("Обновление отменено.");
+        }
+        // Either the parallel download failed or the assembled file did not
+        // match (some proxies ignore Range and return the whole body for every
+        // part). Remove it and retry as a single stream.
+        let _ = fs::remove_file(target);
     }
     download_parts(release, target, 1, progress, stopping)
 }
