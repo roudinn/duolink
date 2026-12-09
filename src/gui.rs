@@ -542,7 +542,9 @@ impl Pane {
             && let Some(player) = self.players.iter_mut().find(|p| p.id == id && p.state == PlayerState::Waiting)
         {
             session.decide(id, accept);
-            player.state = PlayerState::Starting;
+            if accept {
+                player.state = PlayerState::Starting;
+            }
         }
     }
 
@@ -1134,6 +1136,26 @@ impl App {
             .unwrap_or_else(|| friends::short_id(key))
     }
 
+    /// A group chat ID (`grp:<uuid>`) may only be used by a peer that is a
+    /// member of that group. Without this check any friend who remembers the
+    /// UUID could read or write the group after leaving it.
+    fn group_member(&self, chat_id: &str, key: &[u8; 32]) -> bool {
+        chat_id
+            .strip_prefix("grp:")
+            .and_then(|id| self.chat.group(id))
+            .is_some_and(|group| group.member_keys().contains(key))
+    }
+
+    /// Resolve an incoming chat ID against the sender. Direct messages always
+    /// map to the sender; group IDs are accepted only from current members.
+    fn incoming_chat_id(&self, chat_id: &str, from: &[u8; 32]) -> Option<String> {
+        if chat_id.starts_with("grp:") {
+            self.group_member(chat_id, from).then(|| chat_id.to_owned())
+        } else {
+            Some(dm_chat_id(from))
+        }
+    }
+
     fn chat_recipients(&self, chat_id: &str) -> Vec<[u8; 32]> {
         if let Some(short) = chat_id.strip_prefix("dm:") {
             return self
@@ -1377,7 +1399,10 @@ impl App {
             if let Some(mesh) = &self.mesh {
                 mesh.set_voice_sink(None);
                 mesh.set_video_sink(None);
-                for peer in call.peers.keys() {
+                // Tell everyone we are leaving: peers who already joined and
+                // those still ringing (otherwise their banner and ringtone
+                // keep going for the full timeout with nobody on the line).
+                for peer in call.peers.keys().chain(call.ringing_peers.iter()) {
                     mesh.send_packet(
                         *peer,
                         MeshPacket::CallLeave {
@@ -1549,7 +1574,9 @@ impl App {
                         expires_at: Instant::now() + Duration::from_secs(remaining),
                     });
                     self.attention = true;
-                    crate::audio::play_chime();
+                    if self.sounds {
+                        crate::audio::play_chime();
+                    }
                 }
             }
             Message::InviteDecline { at } => {
@@ -1581,19 +1608,30 @@ impl App {
                     meta: None,
                 };
                 if self.chat.insert_message(&msg).unwrap_or(false) {
-                    if self.active_chat.as_deref() == Some(cid.as_str()) {
-                        self.chat.mark_read(&cid, at);
-                    } else {
-                        crate::audio::play_chime();
-                    }
+                    self.message_arrived(&cid, at);
                 }
             }
             Message::GroupInvite { group_id, name, key, members } if is_friend => {
                 if let Ok(key_vec) = URL_SAFE_NO_PAD.decode(&key)
                     && let Ok(key_arr) = <[u8; 32]>::try_from(key_vec.as_slice())
                 {
-                    let mut all_members = members;
                     let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                    // Never accept a member list at face value: keep only ourselves
+                    // and people we already have as friends. Otherwise a peer could
+                    // add a third party and we would relay group traffic to them.
+                    let mut all_members: Vec<String> = members
+                        .into_iter()
+                        .filter(|member| {
+                            member == &me_b64
+                                || URL_SAFE_NO_PAD
+                                    .decode(member)
+                                    .ok()
+                                    .and_then(|raw| <[u8; 32]>::try_from(raw.as_slice()).ok())
+                                    .is_some_and(|key| {
+                                        self.book.find(&key).is_some_and(|f| f.status == Status::Friend)
+                                    })
+                        })
+                        .collect();
                     if !all_members.contains(&me_b64) {
                         all_members.push(me_b64);
                     }
@@ -1609,7 +1647,11 @@ impl App {
                 }
             }
             Message::GroupMsg { group_id, id, body, at } if is_friend => {
-                if self.chat.group(&group_id).is_some() {
+                if self
+                    .chat
+                    .group(&group_id)
+                    .is_some_and(|group| group.member_keys().contains(&from))
+                {
                     let cid = group_chat_id(&group_id);
                     let msg = ChatMessage {
                         id,
@@ -1622,11 +1664,7 @@ impl App {
                         meta: None,
                     };
                     if self.chat.insert_message(&msg).unwrap_or(false) {
-                        if self.active_chat.as_deref() == Some(cid.as_str()) {
-                            self.chat.mark_read(&cid, at);
-                        } else {
-                            crate::audio::play_chime();
-                        }
+                        self.message_arrived(&cid, at);
                     }
                 }
             }
@@ -1708,6 +1746,18 @@ impl App {
 
     fn ui_visible(&self) -> bool {
         self.window_visible && !self.window_minimized
+    }
+
+    /// A message for `cid` just landed. Mark it read only if the user is
+    /// actually looking at that chat; a hidden window (tray) keeps it unread
+    /// and falls back to the native chime. The web UI plays its own sound when
+    /// visible, so the native chime would otherwise double up.
+    fn message_arrived(&mut self, cid: &str, ts: u64) {
+        if self.ui_visible() && self.active_chat.as_deref() == Some(cid) {
+            self.chat.mark_read(cid, ts);
+        } else if !self.ui_visible() && self.sounds {
+            crate::audio::play_chime();
+        }
     }
 
     fn update(&mut self, view: &WebView) -> Result<()> {
@@ -1952,8 +2002,12 @@ impl App {
             }
             Action::OpenChat { chat_id } => {
                 self.active_chat = Some(chat_id.clone());
-                let now = friends::now().max(self.chat.latest_ts(&chat_id));
-                self.chat.mark_read(&chat_id, now);
+                // Mark read only up to the newest message we actually have.
+                // Using the local clock would push the cursor into the future
+                // when our clock runs ahead of the sender's, silently hiding
+                // every message that arrives until their clock catches up.
+                let latest = self.chat.latest_ts(&chat_id);
+                self.chat.mark_read(&chat_id, latest);
                 for peer in self.chat_recipients(&chat_id) {
                     self.knock_peer(peer, None, None);
                 }
@@ -1965,7 +2019,9 @@ impl App {
             }
             Action::SendMessage { chat_id, body } if self.identity.chosen => {
                 let body = body.trim().to_string();
-                if !body.is_empty() && body.len() <= 4000 {
+                // Count characters, not UTF-8 bytes: 2000 Cyrillic characters
+                // are a valid 4000-byte message and must not be dropped.
+                if !body.is_empty() && body.chars().count() <= 4000 {
                     let id = Uuid::new_v4().simple().to_string();
                     let ts = friends::now();
                     let msg = ChatMessage {
@@ -2357,7 +2413,9 @@ impl App {
         // Someone new knocked: get the host's attention.
         if self.host.waiting() > waiting {
             self.attention = true;
-            crate::audio::play_chime();
+            if self.sounds {
+                crate::audio::play_chime();
+            }
         }
         let (guest_struct, guest_latency, _) = self.guest.poll(false);
         let (setup_struct, _, setup_done) = self.setup.poll(false);
@@ -2649,10 +2707,8 @@ impl App {
                         }
                         match packet {
                             MeshPacket::Chat { id, chat_id, body, ts } => {
-                                let cid = if chat_id.starts_with("grp:") {
-                                    chat_id
-                                } else {
-                                    dm_chat_id(&from)
+                                let Some(cid) = self.incoming_chat_id(&chat_id, &from) else {
+                                    continue;
                                 };
                                 let msg = ChatMessage {
                                     id,
@@ -2665,16 +2721,15 @@ impl App {
                                     meta: None,
                                 };
                                 if self.chat.insert_message(&msg).unwrap_or(false) {
-                                    if self.active_chat.as_deref() == Some(cid.as_str()) {
-                                        self.chat.mark_read(&cid, ts);
-                                    } else {
-                                        crate::audio::play_chime();
-                                    }
+                                    self.message_arrived(&cid, ts);
                                     friends_dirty = true;
                                     structural = true;
                                 }
                             }
                             MeshPacket::File { id, chat_id, name, mime, ts, data_b64 } => {
+                                let Some(cid) = self.incoming_chat_id(&chat_id, &from) else {
+                                    continue;
+                                };
                                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data_b64)
                                     && !bytes.is_empty()
                                     && bytes.len() <= 16 * 1024 * 1024
@@ -2687,11 +2742,6 @@ impl App {
                                     // Always generate a local UUID filename to prevent path traversal via peer `id`.
                                     let stored = format!("{}.{safe_ext}", Uuid::new_v4().simple());
                                     if fs::write(self.chat.attachments_dir().join(&stored), &bytes).is_ok() {
-                                        let cid = if chat_id.starts_with("grp:") {
-                                            chat_id
-                                        } else {
-                                            dm_chat_id(&from)
-                                        };
                                         let msg = ChatMessage {
                                             id,
                                             chat_id: cid.clone(),
@@ -2703,9 +2753,7 @@ impl App {
                                             meta: Some(stored),
                                         };
                                         if self.chat.insert_message(&msg).unwrap_or(false) {
-                                            if self.active_chat.as_deref() == Some(cid.as_str()) {
-                                                self.chat.mark_read(&cid, ts);
-                                            }
+                                            self.message_arrived(&cid, ts);
                                             friends_dirty = true;
                                             structural = true;
                                         }
@@ -2713,10 +2761,8 @@ impl App {
                                 }
                             }
                             MeshPacket::SyncReq { chat_id, after_ts } => {
-                                let cid = if chat_id.starts_with("grp:") {
-                                    chat_id
-                                } else {
-                                    dm_chat_id(&from)
+                                let Some(cid) = self.incoming_chat_id(&chat_id, &from) else {
+                                    continue;
                                 };
                                 let list: Vec<SyncMessage> = self
                                     .chat
@@ -2744,10 +2790,8 @@ impl App {
                                 }
                             }
                             MeshPacket::SyncBatch { chat_id, messages } => {
-                                let cid = if chat_id.starts_with("grp:") {
-                                    chat_id
-                                } else {
-                                    dm_chat_id(&from)
+                                let Some(cid) = self.incoming_chat_id(&chat_id, &from) else {
+                                    continue;
                                 };
                                 let mut added = false;
                                 for m in messages {
@@ -2915,10 +2959,8 @@ impl App {
                                 }
                             }
                             MeshPacket::Typing { chat_id } => {
-                                let cid = if chat_id.starts_with("grp:") {
-                                    chat_id
-                                } else {
-                                    dm_chat_id(&from)
+                                let Some(cid) = self.incoming_chat_id(&chat_id, &from) else {
+                                    continue;
                                 };
                                 self.typing_map
                                     .insert((cid, from), Instant::now() + Duration::from_secs(4));

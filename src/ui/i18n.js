@@ -366,6 +366,7 @@ const EN = Object.freeze({
   "Мгновенно выйти из звонка": "Leave the call instantly",
   "Нажмите на клавишу, чтобы переназначить. Esc — отмена, Backspace — очистить.": "Press a key to rebind. Esc cancels, Backspace clears.",
   "Сбросить": "Reset",
+  "Сообщение слишком длинное.": "Message is too long.",
   "Микрофон": "Microphone",
   "Вывод": "Output",
   "Звук": "Audio",

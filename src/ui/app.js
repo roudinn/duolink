@@ -972,14 +972,21 @@ function renderChat(next) {
 
 /* ---------------- settings ---------------- */
 
+/** Don't overwrite a control the user is interacting with: a state push can
+ *  arrive between the click and the action being processed and would flip the
+ *  switch back to its old value. */
+function setIfIdle(el, prop, value) {
+  if (document.activeElement !== el) el[prop] = value;
+}
+
 function renderSettings(next) {
   show("copy-friend-code", next.me.chosen);
   text("network-note", next.network ? tr(next.network) : tr("Проверяем…"));
   $("network-check").disabled = !next.network;
   show("discord-row", next.discord !== null);
-  if (next.discord !== null) $("discord").checked = next.discord;
-  $("ui-sounds").checked = next.sounds !== false;
-  $("autostart").checked = next.autostart;
+  if (next.discord !== null) setIfIdle($("discord"), "checked", next.discord);
+  setIfIdle($("ui-sounds"), "checked", next.sounds !== false);
+  setIfIdle($("autostart"), "checked", next.autostart);
   const u = next.update;
   const busy = sessionBusy(next);
   const ready = u.state === "ready";
@@ -1027,15 +1034,15 @@ function renderSettings(next) {
     };
     fillSelect("voice-input", next.audioInputs, next.voicePrefs.inputId);
     fillSelect("voice-output", next.audioOutputs, next.voicePrefs.outputId);
-    if ($("voice-noise").value !== next.voicePrefs.noiseMode) $("voice-noise").value = next.voicePrefs.noiseMode;
-    $("voice-agc").checked = next.voicePrefs.agc !== false;
-    $("voice-aec").checked = Boolean(next.voicePrefs.aec);
-    $("voice-ptt").checked = Boolean(next.voicePrefs.ptt);
+    if ($("voice-noise").value !== next.voicePrefs.noiseMode) setIfIdle($("voice-noise"), "value", next.voicePrefs.noiseMode);
+    setIfIdle($("voice-agc"), "checked", next.voicePrefs.agc !== false);
+    setIfIdle($("voice-aec"), "checked", Boolean(next.voicePrefs.aec));
+    setIfIdle($("voice-ptt"), "checked", Boolean(next.voicePrefs.ptt));
     const gainPct = Math.round((next.voicePrefs.micGain ?? 1) * 100);
     if (document.activeElement !== $("voice-gain")) $("voice-gain").value = String(gainPct);
     text("voice-gain-val", `${gainPct}%`);
     const autoSens = next.voicePrefs.autoSensitivity !== false;
-    $("voice-auto-sens").checked = autoSens;
+    setIfIdle($("voice-auto-sens"), "checked", autoSens);
     show("voice-sens-row", !autoSens);
     const sensDb = Math.round(next.voicePrefs.sensitivityDb ?? -45);
     if (document.activeElement !== $("voice-sens")) $("voice-sens").value = String(sensDb);
@@ -1751,6 +1758,7 @@ $("chat-composer").addEventListener("submit", (e) => {
   e.preventDefault();
   const body = $("chat-input").value.trim();
   if (!body || !state?.activeChat) return;
+  if ([...body].length > 4000) return toast(tr("Сообщение слишком длинное."));
   $("chat-input").value = "";
   send("send_message", { chat_id: state.activeChat, body });
 });

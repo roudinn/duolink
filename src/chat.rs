@@ -330,9 +330,11 @@ impl ChatStore {
                                 AND u.sender != ?1
                                 AND u.ts > COALESCE(r.last_read_ts, 0)), 0)
              FROM messages m
-             INNER JOIN (
-                 SELECT chat_id, MAX(rowid) AS max_row FROM messages GROUP BY chat_id
-             ) latest ON m.rowid = latest.max_row",
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM messages n
+                 WHERE n.chat_id = m.chat_id
+                   AND (n.ts > m.ts OR (n.ts = m.ts AND n.rowid > m.rowid))
+             )",
         ) else {
             return map;
         };
@@ -410,5 +412,30 @@ mod tests {
         assert_eq!(store.summaries("me")[&chat_id].unread, 0);
         assert_eq!(store.messages(&chat_id, 50).len(), 1);
         assert_eq!(store.messages_since(&chat_id, 100, 50).len(), 1);
+    }
+
+    #[test]
+    fn summary_uses_newest_timestamp_not_insertion_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).unwrap();
+        let chat = "dm:peer";
+        let message = |id: &str, ts: u64, body: &str| ChatMessage {
+            id: id.into(),
+            chat_id: chat.into(),
+            sender: "peer".into(),
+            sender_name: "Alex".into(),
+            ts,
+            kind: "text".into(),
+            body: body.into(),
+            meta: None,
+        };
+        assert!(store.insert_message(&message("new", 200, "new")).unwrap());
+        // Gossip backfill: an older message arrives after a newer one, so its
+        // rowid is higher. The preview must still follow the timestamp.
+        assert!(store.insert_message(&message("old", 100, "old")).unwrap());
+        let summary = &store.summaries("me")[chat];
+        assert_eq!(summary.last_ts, 200);
+        assert_eq!(summary.last_preview, "new");
+        assert_eq!(summary.unread, 2);
     }
 }
