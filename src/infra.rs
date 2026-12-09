@@ -29,11 +29,20 @@ pub(crate) fn relay_url() -> String {
     String::new()
 }
 
-// Signalling runs on ntfy.sh, a public publish/subscribe service reachable
-// without our own server. Messages are already sealed (AES-256-GCM), so a
-// public topic leaks nothing. Every topic is a 32-hex hash, so it is hard to
-// guess and effectively private.
-const ORIGIN: &str = "https://ntfy.sh";
+// Signalling runs on public ntfy instances, reachable without our own server.
+// Messages are already sealed (AES-256-GCM), so a public topic leaks nothing.
+// Every topic is a 32-hex hash, so it is hard to guess and effectively private.
+//
+// A single instance has a hard quota (ntfy.sh allows 250 messages per day per
+// IP), and every DuoLink user behind the same NAT shares it. Friends and calls
+// must not die because one service said no, so the client races several public
+// instances and uses whichever is healthy.
+const ORIGINS: [&str; 4] = [
+    "https://ntfy.sh",
+    "https://ntfy.envs.net",
+    "https://ntfy.adminforge.de",
+    "https://ntfy.mzte.de",
+];
 // STUN uses public servers only (Google, Cloudflare); no private VPS.
 pub(crate) const STUN: [SocketAddrV4; 2] = [
     SocketAddrV4::new(std::net::Ipv4Addr::new(142, 250, 74, 14), 19302),
@@ -47,18 +56,33 @@ fn curl() -> Result<Command> {
     Ok(command)
 }
 
-/// Signalling origin. ntfy.sh by default; `DUOLINK_SIGNAL_URL` points the client
-/// at a self-hosted instance when the public service is rate-limited or blocked.
-fn origin() -> String {
-    std::env::var("DUOLINK_SIGNAL_URL")
-        .ok()
-        .map(|url| url.trim().trim_end_matches('/').to_owned())
-        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
-        .unwrap_or_else(|| ORIGIN.to_owned())
+/// Every signalling origin to use, best first. `DUOLINK_SIGNAL_URL` replaces the
+/// public list with a self-hosted instance.
+fn origins() -> Vec<String> {
+    if let Ok(url) = std::env::var("DUOLINK_SIGNAL_URL") {
+        let url = url.trim().trim_end_matches('/').to_owned();
+        if url.starts_with("https://") || url.starts_with("http://") {
+            return vec![url];
+        }
+    }
+    ORIGINS.iter().map(|origin| (*origin).to_owned()).collect()
 }
 
-fn signal(topic: &str) -> String {
-    format!("{}/{topic}", origin())
+/// Instances that answered "too many requests"; skipped for a while so the
+/// client does not waste a round trip on them for every message.
+static BLOCKED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+const BLOCKED_FOR: Duration = Duration::from_secs(30 * 60);
+
+fn is_blocked(origin: &str) -> bool {
+    let mut blocked = BLOCKED.lock().unwrap_or_else(|e| e.into_inner());
+    blocked.retain(|(_, until)| *until > Instant::now());
+    blocked.iter().any(|(url, _)| url == origin)
+}
+
+fn block(origin: &str) {
+    let mut blocked = BLOCKED.lock().unwrap_or_else(|e| e.into_inner());
+    blocked.retain(|(url, _)| url != origin);
+    blocked.push((origin.to_owned(), Instant::now() + BLOCKED_FOR));
 }
 
 /// ntfy's free tier allows 250 messages per day per IP; keep a margin so normal
@@ -105,9 +129,10 @@ pub(crate) struct SignalEvent {
 }
 
 pub(crate) fn post(topic: &str, body: &str, timeout: &str) -> Result<u16> {
-    // A public ntfy topic allows only 250 messages per day per IP, and the app
-    // shares that budget with every other DuoLink user behind the same NAT.
-    // A local token bucket stops a retry storm from burning it in minutes.
+    // A public ntfy instance allows only 250 messages per day per IP, and every
+    // DuoLink user behind the same NAT shares it. A local token bucket stops a
+    // retry storm from burning it, and a rate-limited instance is skipped in
+    // favour of another public one so friends and calls keep working.
     {
         let mut guard = POST_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
         let budget = guard.get_or_insert_with(PostBudget::new);
@@ -124,10 +149,34 @@ pub(crate) fn post(topic: &str, body: &str, timeout: &str) -> Result<u16> {
         budget.last = Some(Instant::now());
         budget.sent_today = budget.sent_today.saturating_add(1);
     }
+    let mut blocked_by_limit = false;
+    let mut last_error: Option<anyhow::Error> = None;
+    for origin in origins() {
+        if is_blocked(&origin) {
+            blocked_by_limit = true;
+            continue;
+        }
+        match post_to(&origin, topic, body, timeout) {
+            Ok(status) if (200..300).contains(&status) => return Ok(status),
+            Ok(429) => {
+                block(&origin);
+                blocked_by_limit = true;
+            }
+            Ok(status) => return Ok(status),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if blocked_by_limit {
+        anyhow::bail!("Лимит отправки исчерпан на всех публичных серверах. Попробуйте позже.");
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Нет связи с сигнальным сервером.")))
+}
+
+fn post_to(origin: &str, topic: &str, body: &str, timeout: &str) -> Result<u16> {
     let mut child = signal_curl()?
         .args(["--max-time", timeout, "--data-binary", "@-",
             "--output", "NUL", "--write-out", "%{http_code}"])
-        .arg(signal(topic))
+        .arg(format!("{origin}/{topic}"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -146,10 +195,29 @@ pub(crate) fn post(topic: &str, body: &str, timeout: &str) -> Result<u16> {
 }
 
 pub(crate) fn history(topic: &str, timeout: &str) -> Result<Vec<SignalEvent>> {
+    let mut events = Vec::new();
+    let mut any_ok = false;
+    let mut last_error: Option<anyhow::Error> = None;
+    for origin in origins() {
+        match history_from(&origin, topic, timeout) {
+            Ok(mut found) => {
+                any_ok = true;
+                events.append(&mut found);
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if any_ok {
+        return Ok(events);
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Нет связи.")))
+}
+
+fn history_from(origin: &str, topic: &str, timeout: &str) -> Result<Vec<SignalEvent>> {
     let request = || {
         signal_curl()?
             .args(["--fail", "--max-time", timeout, "--write-out", "\n%{http_code}"])
-            .arg(format!("{}/json?poll=1&since=all", signal(topic)))
+            .arg(format!("{origin}/{topic}/json?poll=1&since=all"))
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -163,7 +231,8 @@ pub(crate) fn history(topic: &str, timeout: &str) -> Result<Vec<SignalEvent>> {
     }
     ensure!(output.status.success(), "Нет связи.");
     let (body, _) = history_response(&output.stdout);
-    Ok(String::from_utf8_lossy(body).lines()
+    Ok(String::from_utf8_lossy(body)
+        .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .filter(|event: &SignalEvent| !event.message.is_empty())
         .collect())
@@ -176,94 +245,114 @@ fn history_response(output: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
-/// A reconnecting NDJSON subscription. Read the boundary second again after a
-/// reconnect so two posts in the same second cannot skip one another.
+/// A reconnecting NDJSON subscription, running against every signalling origin
+/// so a message posted to any public instance is still received.
 pub(crate) struct Subscription {
-    child: Arc<Mutex<Option<Child>>>,
+    children: Arc<Mutex<Vec<Child>>>,
     stop: Arc<AtomicBool>,
 }
 
 impl Subscription {
-    pub fn start(topic: String, since: u64, mut receive: impl FnMut(SignalEvent) + Send + 'static) -> Self {
-        let child = Arc::new(Mutex::new(None::<Child>));
+    pub fn start(topic: String, since: u64, receive: impl FnMut(SignalEvent) + Send + 'static) -> Self {
+        let children = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let task_child = child.clone();
-        let task_stop = stop.clone();
-        thread::spawn(move || {
-            let mut cursor = since;
-            let mut retry = 1;
-            let mut deliver = |event: SignalEvent| {
-                // Advance cursor on keepalive ticks too so idle reconnects
-                // don't keep re-fetching stale hours-old boundary messages.
-                if event.time > 0 {
-                    cursor = cursor.max(event.time);
+        let receive = Arc::new(Mutex::new(receive));
+        for origin in origins() {
+            let origin = origin.clone();
+            let topic = topic.clone();
+            let children = children.clone();
+            let stop = stop.clone();
+            let receive = receive.clone();
+            thread::spawn(move || listen(&origin, &topic, since, children, stop, receive));
+        }
+        Self { children, stop }
+    }
+}
+
+fn listen(
+    origin: &str,
+    topic: &str,
+    since: u64,
+    children: Arc<Mutex<Vec<Child>>>,
+    stop: Arc<AtomicBool>,
+    receive: Arc<Mutex<impl FnMut(SignalEvent) + Send + 'static>>,
+) {
+    let mut cursor = since;
+    let mut retry = 1;
+    let mut since = since.saturating_sub(1);
+    while !stop.load(Ordering::Relaxed) {
+        let spawn = || -> Option<Child> {
+            signal_curl()
+                .ok()?
+                .args([
+                    "--fail", "--no-buffer", "--max-time", "1800",
+                    "--keepalive-time", "30",
+                    "--speed-limit", "1", "--speed-time", "90",
+                ])
+                .arg(format!("{origin}/{topic}/json?since={since}"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        };
+        if let Some(mut process) = spawn() {
+            let stdout = process.stdout.take();
+            {
+                let mut slot = children.lock().unwrap();
+                if stop.load(Ordering::Relaxed) {
+                    let _ = process.kill();
+                    let _ = process.wait();
+                    return;
                 }
-                if event.topic == topic && !event.message.is_empty() && event.event != "keepalive" {
-                    receive(event);
-                }
-                cursor
-            };
-            let mut since = since.saturating_sub(1);
-            while !task_stop.load(Ordering::Relaxed) {
-                // ntfy sends keepalive frames every ~45 s: speed-limit 1 for
-                // 90 s + TCP keepalive detects dead Wi-Fi / sleep sockets in
-                // ~90 s instead of hanging silently for 30 minutes.
-                let spawned = signal_curl().and_then(|mut command| Ok(command
-                    .args([
-                        "--fail", "--no-buffer", "--max-time", "1800",
-                        "--keepalive-time", "30",
-                        "--speed-limit", "1", "--speed-time", "90",
-                    ])
-                    .arg(format!("{}/json?since={since}", signal(&topic)))
-                    .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?));
-                if let Ok(mut process) = spawned {
-                    let stdout = process.stdout.take();
-                    {
-                        let mut slot = task_child.lock().unwrap();
-                        if task_stop.load(Ordering::Relaxed) {
-                            let _ = process.kill();
-                            let _ = process.wait();
-                            break;
-                        }
-                        *slot = Some(process);
-                    }
-                    let mut connected = false;
-                    for line in stdout.into_iter().flat_map(|out| BufReader::new(out).lines().map_while(Result::ok)) {
-                        connected = true;
-                        retry = 1;
-                        if let Ok(event) = serde_json::from_str::<SignalEvent>(&line) {
-                            since = deliver(event).saturating_sub(1);
-                        }
-                    }
-                    let process = task_child.lock().unwrap().take();
-                    let _ = process.and_then(|mut process| process.wait().ok());
-                    if !connected && !task_stop.load(Ordering::Relaxed)
-                        && let Ok(events) = history(&topic, "4")
-                    {
-                        // When streaming is temporarily unavailable, short
-                        // HTTPS polls can still receive invitations and mail.
-                        for event in events {
-                            since = deliver(event).saturating_sub(1);
-                        }
-                        retry = 15;
-                    }
-                }
-                let jitter = rand::random::<u8>() % 30;
-                for _ in 0..retry * 10 + u64::from(jitter) {
-                    if task_stop.load(Ordering::Relaxed) { return }
-                    thread::sleep(Duration::from_millis(100));
-                }
-                retry = (retry * 2).min(15);
+                slot.push(process);
             }
-        });
-        Self { child, stop }
+            let mut connected = false;
+            for line in stdout.into_iter().flat_map(|out| BufReader::new(out).lines().map_while(Result::ok)) {
+                connected = true;
+                retry = 1;
+                if let Ok(event) = serde_json::from_str::<SignalEvent>(&line) {
+                    if event.time > 0 {
+                        cursor = cursor.max(event.time);
+                    }
+                    if event.topic == topic && !event.message.is_empty() && event.event != "keepalive" {
+                        (receive.lock().unwrap())(event);
+                    }
+                    since = cursor.saturating_sub(1);
+                }
+            }
+            let _ = children.lock().unwrap().pop().and_then(|mut p| p.wait().ok());
+            if !connected && !stop.load(Ordering::Relaxed)
+                && let Ok(events) = history_from(origin, topic, "4")
+            {
+                for event in events {
+                    if event.time > 0 {
+                        cursor = cursor.max(event.time);
+                    }
+                    if event.topic == topic && !event.message.is_empty() {
+                        (receive.lock().unwrap())(event);
+                    }
+                    since = cursor.saturating_sub(1);
+                }
+                retry = 15;
+            }
+        }
+        let jitter = rand::random::<u8>() % 30;
+        for _ in 0..retry * 10 + u64::from(jitter) {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        retry = (retry * 2).min(15);
     }
 }
 
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(mut process) = self.child.lock().unwrap().take() {
+        let mut children = self.children.lock().unwrap();
+        for mut process in children.drain(..) {
             let _ = process.kill();
             let _ = process.wait();
         }
