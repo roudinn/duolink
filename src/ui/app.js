@@ -716,15 +716,16 @@ function renderCall(next) {
   const hasStreams = streams.length > 0 && Boolean(c.screenUrl);
   show("screen-grid", hasStreams);
   show("call-resizer", hasStreams);
-  // Only apply custom dragged height when screen shares are visible (never leave a blank gap in audio-only calls).
   const stageEl = $("call-stage");
   if (hasStreams) {
-    const saved = Number(localStorage.getItem("duolink.stageHeight") || "0");
-    if (saved >= 180) {
-      stageEl.style.setProperty("--stage-h", `${Math.min(saved, Math.round(window.innerHeight * 0.82))}px`);
-      stageEl.classList.add("has-height");
+    if (!stageResizing && !stageEl.classList.contains("has-height")) {
+      const saved = Number(localStorage.getItem("duolink.stageHeight") || "0");
+      if (saved >= 180) {
+        stageEl.style.setProperty("--stage-h", `${Math.min(saved, Math.round(window.innerHeight * 0.82))}px`);
+        stageEl.classList.add("has-height");
+      }
     }
-  } else {
+  } else if (!stageResizing) {
     stageEl.classList.remove("has-height");
   }
   if (hasStreams) {
@@ -1045,6 +1046,7 @@ let pickerFps = 60;
 let peerMenuId = null;
 let screenVolPct = 100;
 let pttDown = false;
+let stageResizing = false;
 let confirmLeaveGroup = null;
 let confirmLeaveTimer = null;
 
@@ -1098,27 +1100,34 @@ function renderScreenPicker(next) {
   }
 
   const list = $("picker-list");
-  if (active.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "picker-empty";
-    empty.textContent = pickerTab === "window"
-      ? tr("Нет открытых окон приложений или игр.")
-      : tr("Экраны не найдены.");
-    list.replaceChildren(empty);
-  } else {
-    list.replaceChildren(...active.map((s) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `picker-card${s.id === pickerSourceId ? " is-selected" : ""}`;
-      btn.dataset.action = "picker_select";
-      btn.dataset.id = s.id;
-      const b = document.createElement("b");
-      b.textContent = s.title;
-      const sm = document.createElement("small");
-      sm.textContent = s.kind === "window" ? `${s.app} · ${s.width}×${s.height}` : s.app;
-      btn.append(b, sm);
-      return btn;
-    }));
+  const listKey = JSON.stringify([language.value, pickerTab, active]);
+  if (list.dataset.key !== listKey) {
+    list.dataset.key = listKey;
+    if (active.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "picker-empty";
+      empty.textContent = pickerTab === "window"
+        ? tr("Нет открытых окон приложений или игр.")
+        : tr("Экраны не найдены.");
+      list.replaceChildren(empty);
+    } else {
+      list.replaceChildren(...active.map((s) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "picker-card";
+        btn.dataset.action = "picker_select";
+        btn.dataset.id = s.id;
+        const b = document.createElement("b");
+        b.textContent = s.title;
+        const sm = document.createElement("small");
+        sm.textContent = s.kind === "window" ? `${s.app} · ${s.width}×${s.height}` : s.app;
+        btn.append(b, sm);
+        return btn;
+      }));
+    }
+  }
+  for (const card of list.querySelectorAll(".picker-card")) {
+    card.classList.toggle("is-selected", card.dataset.id === pickerSourceId);
   }
 
   for (const el of dlg.querySelectorAll('[data-action="picker_res"]')) {
@@ -1536,26 +1545,26 @@ $("screen-grid").addEventListener("input", (e) => {
 (() => {
   const stage = $("call-stage");
   const resizer = $("call-resizer");
-  let dragging = false;
   let startY = 0;
   let startH = 0;
   resizer.addEventListener("pointerdown", (e) => {
-    dragging = true;
+    e.preventDefault();
+    stageResizing = true;
     startY = e.clientY;
     startH = stage.getBoundingClientRect().height;
     resizer.classList.add("is-dragging");
     resizer.setPointerCapture(e.pointerId);
   });
   resizer.addEventListener("pointermove", (e) => {
-    if (!dragging) return;
+    if (!stageResizing) return;
     const maxH = Math.round(window.innerHeight * 0.82);
     const nextH = Math.max(180, Math.min(maxH, Math.round(startH + (e.clientY - startY))));
     stage.style.setProperty("--stage-h", `${nextH}px`);
     stage.classList.add("has-height");
   });
   const endDrag = () => {
-    if (!dragging) return;
-    dragging = false;
+    if (!stageResizing) return;
+    stageResizing = false;
     resizer.classList.remove("is-dragging");
     const h = Math.round(stage.getBoundingClientRect().height);
     try { localStorage.setItem("duolink.stageHeight", String(h)); } catch {}

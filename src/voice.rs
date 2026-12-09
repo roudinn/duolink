@@ -123,15 +123,16 @@ fn soft_limit(v: f32, threshold: f32) -> f32 {
 fn smooth_coeff(tau_sec: f32) -> f32 {
     1.0 - (-1.0 / (tau_sec * RATE as f32)).exp()
 }
-/// PC fan rumble and 50/60 Hz hum before RNNoise so neural suppression stays razor-sharp.
-struct HighPass85 {
+/// Second-order 120 Hz Butterworth high-pass filter @ 48 kHz: cuts headset-shell touches,
+/// cable rubs, desk thumps, PC fan rumble and 50/60 Hz hum before neural suppression.
+struct HighPass120 {
     x1: f32,
     x2: f32,
     y1: f32,
     y2: f32,
 }
 
-impl HighPass85 {
+impl HighPass120 {
     fn new() -> Self {
         Self {
             x1: 0.0,
@@ -142,12 +143,12 @@ impl HighPass85 {
     }
 
     fn process(&mut self, samples: &mut [f32]) {
-        // 2nd-order Butterworth HPF @ fc = 85 Hz, fs = 48000 Hz
-        const B0: f32 = 0.99217;
-        const B1: f32 = -1.98434;
-        const B2: f32 = 0.99217;
-        const A1: f32 = -1.98428;
-        const A2: f32 = 0.98440;
+        // 2nd-order Butterworth HPF @ fc = 120 Hz, fs = 48000 Hz
+        const B0: f32 = 0.98895;
+        const B1: f32 = -1.97791;
+        const B2: f32 = 0.98895;
+        const A1: f32 = -1.97779;
+        const A2: f32 = 0.97803;
         for s in samples.iter_mut() {
             let x0 = *s;
             let y0 = B0 * x0 + B1 * self.x1 + B2 * self.x2 - A1 * self.y1 - A2 * self.y2;
@@ -246,33 +247,59 @@ impl EchoSuppressor {
     }
 }
 
-/// Complete 10 ms microphone DSP chain designed for natural Discord-like speech:
-/// - RNNoise (`nnnoiseless`) removes background fans/keyboards/hum at full 48 kHz.
-/// - Input sensitivity gate (auto noise-floor or manual dB) with a generous **600 ms hangover**
-///   and smooth 150 ms release so word endings and soft consonants are NEVER clipped.
+/// Estimates fraction of frame energy above ~300 Hz (human speech formants vs low-freq
+/// headset-shell touches, cable rubs & desk thumps).
+fn speech_band_ratio(samples: &[f32]) -> f32 {
+    const ALPHA: f32 = 0.961; // 1st-order HPF @ ~300 Hz, fs = 48 kHz
+    let mut prev_x = 0.0f32;
+    let mut prev_y = 0.0f32;
+    let mut total_e = 1e-12f32;
+    let mut speech_e = 0.0f32;
+    for &x in samples {
+        let y = ALPHA * (prev_y + x - prev_x);
+        prev_x = x;
+        prev_y = y;
+        total_e += x * x;
+        speech_e += y * y;
+    }
+    (speech_e / total_e).clamp(0.0, 1.0)
+}
+
+/// Complete 10 ms microphone DSP chain engineered for Krisp-like voice isolation:
+/// - 120 Hz 2nd-order Butterworth HPF removes headset-shell bumps & cable/desk rumble.
+/// - Dual-stage 48 kHz RNNoise (`nnnoiseless`) in Strong mode strips non-speech noises cleanly.
+/// - Near-field adaptive hysteresis gate rejects both loud non-speech touches (strict VAD,
+///   no RMS bypass) and distant room speech/TikTok (far below user's close-mic level),
+///   while preserving natural speech endings via a 480 ms hangover + 160 ms smooth release.
 pub struct MicProcessor {
-    hpf: HighPass85,
+    hpf: HighPass120,
     clarity: ClarityShelf,
     echo: EchoSuppressor,
     rnnoise: Box<DenoiseState<'static>>,
+    rnnoise_stage2: Box<DenoiseState<'static>>,
     gate_gain: f32,
     vad_smooth: f32,
+    speech_streak: u8,
     hold_frames: u32,
     noise_floor: f32,
+    speech_rms_ema: f32,
     agc_gain: f32,
 }
 
 impl MicProcessor {
     pub fn new() -> Self {
         Self {
-            hpf: HighPass85::new(),
+            hpf: HighPass120::new(),
             clarity: ClarityShelf::new(),
             echo: EchoSuppressor::new(),
             rnnoise: DenoiseState::new(),
+            rnnoise_stage2: DenoiseState::new(),
             gate_gain: 0.0,
             vad_smooth: 0.0,
+            speech_streak: 0,
             hold_frames: 0,
             noise_floor: 0.002,
+            speech_rms_ema: 0.045,
             agc_gain: 1.0,
         }
     }
@@ -301,59 +328,102 @@ impl MicProcessor {
             }
         }
 
-        // Neural noise suppression (48 kHz RNNoise) + voice clarity restoration.
+        // Neural noise suppression (48 kHz RNNoise):
+        // Strong runs a dual-stage RNNoise cascade (100% wet) + ClarityShelf so headset touches,
+        // keyboard clicks and background TikTok music/chatter are stripped before gating.
+        let mut vad_prob = 1.0f32;
         if prefs.noise_mode != NoiseMode::Off {
             let mut scaled_in = [0.0f32; FRAME_10MS];
-            let mut scaled_out = [0.0f32; FRAME_10MS];
+            let mut stage1_out = [0.0f32; FRAME_10MS];
             for (dst, &src) in scaled_in.iter_mut().zip(frame.iter()) {
                 *dst = (src * 32767.0).clamp(-32768.0, 32767.0);
             }
-            let vad_prob = self.rnnoise.process_frame(&mut scaled_out, &scaled_in);
-            // Smooth VAD probability asymmetrically: rises instantly on speech, decays gently
-            // so keyboard clicks (1-2 frames) stay rejected while voice tails remain crisp.
-            let vad_alpha = if vad_prob > self.vad_smooth { 0.65 } else { 0.12 };
-            self.vad_smooth += (vad_prob - self.vad_smooth) * vad_alpha;
+            let vad1 = self.rnnoise.process_frame(&mut stage1_out, &scaled_in);
 
-            // Strong: 97% denoised (max keyboard/fan suppression); Standard: 82% denoised.
-            let wet = if prefs.noise_mode == NoiseMode::Strong { 0.97 } else { 0.82 };
-            let dry = 1.0 - wet;
-            for (dst, &src) in frame.iter_mut().zip(scaled_out.iter()) {
-                *dst = (src / 32767.0) * wet + (*dst) * dry;
+            if prefs.noise_mode == NoiseMode::Strong {
+                let mut stage2_out = [0.0f32; FRAME_10MS];
+                let vad2 = self.rnnoise_stage2.process_frame(&mut stage2_out, &stage1_out);
+                // Both stages must agree it's human speech: knocks/rubs fail sharply here.
+                vad_prob = vad1.min(vad2);
+                for (dst, &src) in frame.iter_mut().zip(stage2_out.iter()) {
+                    *dst = src / 32767.0;
+                }
+            } else {
+                vad_prob = vad1;
+                for (dst, &src) in frame.iter_mut().zip(stage1_out.iter()) {
+                    *dst = (src / 32767.0) * 0.88 + (*dst) * 0.12;
+                }
             }
-            // Restore crisp consonant presence that neural suppression can slightly soften.
             self.clarity.process(frame);
+            let vad_alpha = if vad_prob > self.vad_smooth { 0.55 } else { 0.14 };
+            self.vad_smooth += (vad_prob - self.vad_smooth) * vad_alpha;
+        } else {
+            self.vad_smooth = 1.0;
         }
 
         let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_10MS as f32).sqrt();
         let db = if rms > 1e-6 { 20.0 * rms.log10() } else { -120.0 };
+        let speech_ratio = speech_band_ratio(frame);
 
-        // Determine gate trigger (Auto Sensitivity or Manual dB slider).
+        // Near-field threshold derived from the user's own close-mic speech level:
+        // distant room voices / TikTok on a phone across the room stay below this threshold.
+        let near_field_open = (self.speech_rms_ema * 0.28).clamp(0.012, 0.045);
+
+        // Hysteresis gate: strict on OPENING (rejects headset bumps & distant TikTok),
+        // gentle on HOLDING (preserves natural speech tails & soft endings).
+        let is_currently_open = self.hold_frames > 0;
         let triggered = if prefs.auto_sensitivity {
             if self.vad_smooth < 0.20 && rms < 0.025 {
                 self.noise_floor = self.noise_floor * 0.97 + rms * 0.03;
             }
-            let floor_thresh = (self.noise_floor * 2.5).clamp(0.0022, 0.018);
+            let floor_thresh = (self.noise_floor * 2.8).clamp(0.004, 0.022);
             match prefs.noise_mode {
                 NoiseMode::Off => rms > floor_thresh,
                 NoiseMode::Standard => {
-                    (self.vad_smooth > 0.16 && rms > floor_thresh * 0.7) || rms > floor_thresh * 1.6
+                    if is_currently_open {
+                        self.vad_smooth > 0.18 && rms > floor_thresh * 0.7
+                    } else {
+                        vad_prob > 0.32 && rms > floor_thresh.max(near_field_open * 0.65)
+                    }
                 }
-                // Strong rejects non-speech transients (keyboard/mouse clicks have low vad_smooth)
-                // while keeping real speech & whispers completely intact.
                 NoiseMode::Strong => {
-                    (self.vad_smooth > 0.24 && rms > floor_thresh * 0.8) || rms > floor_thresh * 3.0
+                    let open_floor = floor_thresh.max(near_field_open);
+                    if is_currently_open {
+                        // Gentle hold so word endings never chop off.
+                        self.vad_smooth > 0.22 && rms > open_floor * 0.42
+                    } else {
+                        // Strict open: requires 3 consecutive speech frames (30 ms) with high
+                        // neural confidence, near-field loudness AND speech-band (>300 Hz) energy
+                        // so headset-shell touches/thumps & distant TikTok stay 100% silent!
+                        if vad_prob > 0.58 && rms > open_floor && speech_ratio > 0.30 {
+                            self.speech_streak = self.speech_streak.saturating_add(1);
+                        } else {
+                            self.speech_streak = 0;
+                        }
+                        self.speech_streak >= 3
+                    }
                 }
             }
         } else {
             let thresh_db = prefs.sensitivity_db.clamp(-60.0, -5.0);
-            db >= thresh_db
+            if prefs.noise_mode == NoiseMode::Strong && !is_currently_open {
+                db >= thresh_db && vad_prob > 0.35
+            } else {
+                db >= thresh_db
+            }
         };
 
-        // Generous 700 ms hangover (70 frames @ 10 ms) so word endings NEVER get cut off!
         if triggered {
-            self.hold_frames = 70;
+            self.hold_frames = 48; // 480 ms natural hangover
+            // Adapt near-field speech level only on confident, loud close-mic speech.
+            if vad_prob > 0.65 && rms > near_field_open * 1.15 {
+                self.speech_rms_ema = self.speech_rms_ema * 0.97 + rms * 0.03;
+            }
         } else if self.hold_frames > 0 {
             self.hold_frames -= 1;
+            if self.hold_frames == 0 {
+                self.speech_streak = 0;
+            }
         }
         let open = self.hold_frames > 0;
 
@@ -370,13 +440,11 @@ impl MicProcessor {
             *s *= self.gate_gain;
         }
 
-        // Discord-style Automatic Gain Control (AGC): tracks active speech RMS only
-        // (never boosts silence/background noise), pulls quiet speech up smoothly and
-        // tames loud peaks quickly so voice stays clear & consistent.
+        // Near-field Automatic Gain Control (AGC): ONLY adjusts on confident close-mic speech,
+        // capped at 2.1x so distant background audio is NEVER amplified to mic-level volume.
         if prefs.agc {
-            if open && rms > 0.008 {
-                let desired = (0.16 / rms).clamp(0.45, 3.2);
-                // Fast attack on loud shouts, smooth gentle lift on quiet speech.
+            if open && self.vad_smooth > 0.50 && rms > near_field_open * 1.1 {
+                let desired = (0.15 / rms).clamp(0.45, 2.1);
                 let rate = if desired < self.agc_gain { 0.14 } else { 0.025 };
                 self.agc_gain += (desired - self.agc_gain) * rate;
             }
@@ -390,8 +458,10 @@ impl MicProcessor {
             }
         }
 
-        // Map dBFS [-60 .. 0] linearly to [0 .. 1] so the UI meter matches the sensitivity slider!
-        let meter = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        // Meter reflects post-gate audible signal so user sees clean silence on touches/background.
+        let out_rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_10MS as f32).sqrt();
+        let out_db = if out_rms > 1e-6 { 20.0 * out_rms.log10() } else { -120.0 };
+        let meter = ((out_db + 60.0) / 60.0).clamp(0.0, 1.0);
         (open, meter)
     }
 
@@ -1496,6 +1566,59 @@ mod tests {
         let far = [0.25f32; FRAME_10MS];
         let mut near = [0.08f32; FRAME_10MS];
         let (_, lvl) = proc.process(&mut near, &far, NoiseMode::Strong, true, 1.0);
-        assert!(lvl < 0.65, "expected echo/noise suppression, got level={lvl}");
+        assert!(lvl < 0.25, "expected echo/noise suppression, got level={lvl}");
+    }
+
+    #[test]
+    fn rejects_loud_headset_bump_and_shell_touch() {
+        let mut proc = MicProcessor::new();
+        let zero_far = [0.0f32; FRAME_10MS];
+        let prefs = VoicePrefs {
+            noise_mode: NoiseMode::Strong,
+            auto_sensitivity: true,
+            agc: true,
+            ..Default::default()
+        };
+        // Simulate touching/tapping the headset shell: loud 90 Hz thump + brief impulse.
+        for f_idx in 0..5 {
+            let mut bump = [0.0f32; FRAME_10MS];
+            for (i, s) in bump.iter_mut().enumerate() {
+                let t = (f_idx * FRAME_10MS + i) as f32 / RATE as f32;
+                let thump = (2.0 * std::f32::consts::PI * 90.0 * t).sin() * 0.45;
+                let rub = if i < 60 { 0.35 * ((i as f32 * 0.9).sin()) } else { 0.0 };
+                *s = thump + rub;
+            }
+            let (open, lvl) = proc.process_with_prefs(&mut bump, &zero_far, &prefs);
+            assert!(!open, "headset bump frame {f_idx} must NOT open mic gate");
+            assert!(lvl < 0.15, "headset bump output should stay silent, got level={lvl}");
+        }
+    }
+
+    #[test]
+    fn rejects_distant_background_audio_without_agc_boost() {
+        let mut proc = MicProcessor::new();
+        let zero_far = [0.0f32; FRAME_10MS];
+        let prefs = VoicePrefs {
+            noise_mode: NoiseMode::Strong,
+            auto_sensitivity: true,
+            agc: true,
+            ..Default::default()
+        };
+        // Simulate quiet distant phone/TikTok audio (RMS ~ 0.005) across 10 frames.
+        for f_idx in 0..10 {
+            let mut bg = [0.0f32; FRAME_10MS];
+            for (i, s) in bg.iter_mut().enumerate() {
+                let t = (f_idx * FRAME_10MS + i) as f32 / RATE as f32;
+                *s = 0.006 * (2.0 * std::f32::consts::PI * 320.0 * t).sin()
+                    + 0.004 * (2.0 * std::f32::consts::PI * 950.0 * t).sin();
+            }
+            let (open, _) = proc.process_with_prefs(&mut bg, &zero_far, &prefs);
+            assert!(!open, "distant quiet background must NOT open mic gate");
+        }
+        assert!(
+            (proc.agc_gain - 1.0).abs() < 0.05,
+            "AGC must not amplify distant background, got agc_gain={}",
+            proc.agc_gain
+        );
     }
 }
