@@ -171,7 +171,7 @@ main > #play { margin-block: auto; width: 100%; }
 .friend-name { overflow: hidden; text-overflow: ellipsis; }
 .friend-handle .tag { flex: none; font-size: 12.5px; }
 .friend-sub { font-size: 12px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.panel .me-chip { align-self: stretch; height: 46px; padding: 0 8px; border-radius: var(--control); background: var(--inset); border: 1px solid var(--sep); }
+.panel .me-chip { align-self: stretch; height: 46px; padding: 0 10px 0 5px; border-radius: var(--control); background: var(--inset); border: 1px solid var(--sep); }
 .panel .me-chip:hover { background: var(--raised); }
 dialog::backdrop { background: rgb(0 0 0 / .68); backdrop-filter: blur(6px); }
 .panel .group + .group { margin-top: 10px; }
@@ -370,7 +370,7 @@ details[open]::details-content { grid-template-rows: 1fr; opacity: 1; }
 kbd { padding: 2px 8px; border-radius: 10px; background: var(--raised); color: var(--muted); font-size: 12px; }
 
 /* friends */
-.me-chip { align-self: flex-start; display: inline-flex; align-items: center; gap: 10px; height: 46px; padding: 0 8px; border: 0; border-radius: var(--control); background: var(--surface); transition: background .15s; }
+.me-chip { align-self: flex-start; display: inline-flex; align-items: center; gap: 10px; height: 46px; padding: 0 12px 0 5px; border: 0; border-radius: var(--control); background: var(--surface); transition: background .15s; }
 .me-chip:hover { background: var(--raised); }
 .me-chip:active { background: var(--press); }
 .me-chip b { font-weight: 600; }
@@ -659,18 +659,19 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
 .screen-tile {
   position: relative;
   display: flex;
+  align-items: center;
+  justify-content: center;
   min-width: 0;
   min-height: 0;
   height: 100%;
   width: 100%;
-  background: #000;
-  border-radius: 18px;
-  border: 1px solid var(--sep);
+  background: transparent;
+  border: 0;
   overflow: hidden;
   cursor: zoom-in;
-  transition: border-color 140ms;
+  transition: background-color 140ms;
 }
-.screen-tile:hover { border-color: var(--rim); }
+.screen-tile:hover { background: rgb(255 255 255 / .025); }
 .screen-tile.is-focused { cursor: zoom-out; }
 .screen-tile.is-single { cursor: default; }
 .screen-tile canvas {
@@ -678,6 +679,10 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   width: 100%;
   height: 100%;
   object-fit: contain;
+  border-radius: 14px;
+  /* No black letterbox: the video floats on the stage colour instead of
+     sitting inside a black rectangle. */
+  background: transparent;
 }
 
 /* Pinned stream + thumbnail rail */
