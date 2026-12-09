@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.15">
-  <script src="/i18n.js?v=1.16.15" defer></script>
-  <script src="/sounds.js?v=1.16.15" defer></script>
-  <script src="/app.js?v=1.16.15" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.16">
+  <script src="/i18n.js?v=1.16.16" defer></script>
+  <script src="/sounds.js?v=1.16.16" defer></script>
+  <script src="/app.js?v=1.16.16" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -352,7 +352,7 @@
           </div>
           <div class="row">
             <label for="voice-noise" class="label">Шумодав</label>
-            <span class="select-wrap wide-select"><select id="voice-noise" class="inline"><option value="strong">Усиленный (RNNoise)</option><option value="standard">Мягкий (естественный)</option><option value="off">Выкл</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
+            <span class="select-wrap wide-select"><select id="voice-noise" class="inline"><option value="strong">Усиленный + Студийный голос</option><option value="standard">Мягкий (естественный)</option><option value="off">Выкл</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
           </div>
           <label class="row"><span class="row-text"><span class="label">Авторегулировка громкости</span><small>Выравнивает тихую и громкую речь (AGC)</small></span><input id="voice-agc" type="checkbox" role="switch" checked></label>
           <label class="row"><span class="row-text"><span class="label">Эхоподавление (AEC)</span><small>Убирает звук колонок из микрофона</small></span><input id="voice-aec" type="checkbox" role="switch"></label>

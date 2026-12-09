@@ -161,8 +161,7 @@ impl HighPass120 {
     }
 }
 
-/// Subtle high-shelf clarity filter (~3.2 kHz, +1.8 dB) to restore crisp consonant definition
-/// after neural denoising so speech sounds natural and forward like Discord.
+/// Subtle high-shelf clarity filter (~3.2 kHz, +1.8 dB) used in Standard mode.
 struct ClarityShelf {
     prev_x: f32,
     prev_y: f32,
@@ -177,7 +176,6 @@ impl ClarityShelf {
     }
 
     fn process(&mut self, samples: &mut [f32]) {
-        // First-order high-pass component blended at +20% (~+1.6 dB presence above 3 kHz).
         const ALPHA: f32 = 0.68;
         for s in samples.iter_mut() {
             let x = *s;
@@ -185,6 +183,159 @@ impl ClarityShelf {
             self.prev_x = x;
             self.prev_y = hp;
             *s = x + hp * 0.20;
+        }
+    }
+}
+
+/// Direct Form I 2nd-order biquad filter (48 kHz, zero allocations).
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl Biquad {
+    fn peaking(fc: f32, q: f32, gain_db: f32) -> Self {
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * fc / RATE as f32;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha / a;
+        Self {
+            b0: (1.0 + alpha * a) / a0,
+            b1: (-2.0 * cos_w0) / a0,
+            b2: (1.0 - alpha * a) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha / a) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn high_shelf(fc: f32, q: f32, gain_db: f32) -> Self {
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * fc / RATE as f32;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        Self {
+            b0: (a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0,
+            b1: (-2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)) / a0,
+            b2: (a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) / a0,
+            a1: (2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)) / a0,
+            a2: ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn bandpass(fc: f32, q: f32) -> Self {
+        let w0 = 2.0 * std::f32::consts::PI * fc / RATE as f32;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: alpha / a0,
+            b1: 0.0,
+            b2: -alpha / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self, x0: f32) -> f32 {
+        let y0 = self.b0 * x0 + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x0;
+        self.y2 = self.y1;
+        self.y1 = y0;
+        y0
+    }
+}
+
+/// Broadcast-grade studio voice enhancer active in `Strong` mode:
+/// - 4-band vocal EQ (180 Hz warmth, 420 Hz headset-boxiness cut, 3.2 kHz presence, 9.5 kHz air)
+/// - Dynamic sibilance de-esser (~6.8 kHz) so "S/SH" consonants stay smooth, never piercing
+/// - Fast 2.6:1 vocal compressor (-20 dBFS, 6 ms attack, 75 ms release, +1.8 dB makeup)
+/// Runs post-gate so silence remains 100% digital zero.
+struct VoiceEnhancer {
+    warmth: Biquad,
+    mud_cut: Biquad,
+    presence: Biquad,
+    air: Biquad,
+    sibilance_bp: Biquad,
+    deess_env: f32,
+    comp_env: f32,
+}
+
+impl VoiceEnhancer {
+    fn new() -> Self {
+        Self {
+            warmth: Biquad::peaking(180.0, 0.85, 2.2),
+            mud_cut: Biquad::peaking(420.0, 1.25, -2.2),
+            presence: Biquad::peaking(3200.0, 0.90, 2.5),
+            air: Biquad::high_shelf(9500.0, 0.71, 1.5),
+            sibilance_bp: Biquad::bandpass(6800.0, 1.6),
+            deess_env: 0.0,
+            comp_env: 0.0,
+        }
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        let deess_atk = smooth_coeff(0.002);
+        let deess_rel = smooth_coeff(0.035);
+        let comp_atk = smooth_coeff(0.006);
+        let comp_rel = smooth_coeff(0.075);
+        const COMP_THRESH: f32 = 0.10; // -20 dBFS
+        const COMP_MAKEUP: f32 = 1.23; // +1.8 dB gentle studio density
+
+        for s in samples.iter_mut() {
+            // 1. 4-band studio vocal EQ
+            let mut x = self.warmth.tick(*s);
+            x = self.mud_cut.tick(x);
+            x = self.presence.tick(x);
+            x = self.air.tick(x);
+
+            // 2. Dynamic de-esser (tames sharp 5.5–8.5 kHz sibilance up to -6 dB)
+            let sib = self.sibilance_bp.tick(x);
+            let sib_abs = sib.abs();
+            let dc = if sib_abs > self.deess_env { deess_atk } else { deess_rel };
+            self.deess_env += (sib_abs - self.deess_env) * dc;
+            if self.deess_env > 0.035 {
+                let over = ((self.deess_env - 0.035) / 0.08).clamp(0.0, 0.50);
+                x -= sib * over;
+            }
+
+            // 3. Smooth broadcast vocal compressor (2.6:1 ratio above -20 dBFS)
+            let level = x.abs();
+            let cc = if level > self.comp_env { comp_atk } else { comp_rel };
+            self.comp_env += (level - self.comp_env) * cc;
+            let comp_gain = if self.comp_env > COMP_THRESH {
+                let ratio_exp = 1.0 / 2.6 - 1.0; // -0.615
+                (self.comp_env / COMP_THRESH).powf(ratio_exp)
+            } else {
+                1.0
+            };
+
+            *s = x * comp_gain * COMP_MAKEUP;
         }
     }
 }
@@ -277,6 +428,7 @@ fn speech_band_ratio(samples: &[f32]) -> f32 {
 pub struct MicProcessor {
     hpf: HighPass120,
     clarity: ClarityShelf,
+    enhancer: VoiceEnhancer,
     echo: EchoSuppressor,
     rnnoise: Box<DenoiseState<'static>>,
     rnnoise_stage2: Box<DenoiseState<'static>>,
@@ -294,6 +446,7 @@ impl MicProcessor {
         Self {
             hpf: HighPass120::new(),
             clarity: ClarityShelf::new(),
+            enhancer: VoiceEnhancer::new(),
             echo: EchoSuppressor::new(),
             rnnoise: DenoiseState::new(),
             rnnoise_stage2: DenoiseState::new(),
@@ -374,8 +527,8 @@ impl MicProcessor {
                 for (dst, &src) in frame.iter_mut().zip(stage1_out.iter()) {
                     *dst = (src / 32767.0) * 0.88 + (*dst) * 0.12;
                 }
+                self.clarity.process(frame);
             }
-            self.clarity.process(frame);
             let vad_alpha = if vad_prob > self.vad_smooth { 0.55 } else { 0.14 };
             self.vad_smooth += (vad_prob - self.vad_smooth) * vad_alpha;
         } else {
@@ -462,6 +615,12 @@ impl MicProcessor {
         for s in frame.iter_mut() {
             self.gate_gain += (target - self.gate_gain) * step;
             *s *= self.gate_gain;
+        }
+
+        // Studio voice enhancement (4-band broadcast EQ + de-esser + vocal compressor) in Strong mode.
+        // Runs post-gate so silence stays 100% digital zero.
+        if prefs.noise_mode == NoiseMode::Strong && self.gate_gain > 0.001 {
+            self.enhancer.process(frame);
         }
 
         // Near-field Automatic Gain Control (AGC): ONLY adjusts on confident close-mic speech,
