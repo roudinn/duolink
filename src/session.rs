@@ -17,7 +17,7 @@ use rustls::{ClientConnection, ServerConnection, StreamOwned, pki_types::ServerN
 use uuid::Uuid;
 
 use crate::{
-    audio::{AUDIO_PORT, AudioRecipient, GuestAudio, HostAudio, voice_app},
+    audio::{AUDIO_PORT, AudioRecipient, GuestAudio, HostAudio},
     bitrate::{Backoff, SAMPLE_INTERVAL},
     media::{
         DEFAULT_FEC, GuestStream, HostStream, LEGACY_PACKET_SIZE, MAX_BITRATE_KBPS,
@@ -453,13 +453,7 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
     // audio capture and stream whenever DuoLink's clean game audio is active.
     let audio = match HostAudio::start(address) {
         Ok(audio) => {
-            worker.fact(
-                "Звук",
-                match voice_app() {
-                    Some((_, name)) => format!("Без {name}"),
-                    None => "Без голосовых чатов".into(),
-                },
-            );
+            worker.fact("Звук", "Игра и система".to_owned());
             Some(audio)
         }
         Err(error) => {

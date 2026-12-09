@@ -12,7 +12,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -182,7 +182,10 @@ impl Drop for Event {
 unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 
-/// The root of a running voice-chat process tree, if any.
+/// The root of a running external voice-chat process tree, if any.
+/// Kept for diagnostics; the game-audio capture now always excludes DuoLink
+/// itself because DuoLink is the voice chat.
+#[allow(dead_code)]
 pub fn voice_app() -> Option<(u32, String)> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()? };
     let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
@@ -316,7 +319,6 @@ fn capture(
     sequence: &mut u32,
     encoder: &mut Encoder,
     exclude: u32,
-    voice_pid: &AtomicU32,
     stop: &AtomicBool,
     stop_event: &Event,
 ) -> Result<()> {
@@ -345,13 +347,6 @@ fn capture(
     let mut opus = [0; 4 + PCM_BYTES];
     let mut input = [0u16; SAMPLES];
     while !stop.load(Ordering::Relaxed) {
-        // Voice chat started or restarted (watched off the audio thread).
-        if voice_pid.load(Ordering::Relaxed) != exclude {
-            unsafe {
-                let _ = client.Stop();
-            }
-            return Ok(());
-        }
         ready.wait_or_stop(stop_event, 20);
         if stop.load(Ordering::Relaxed) {
             break;
@@ -428,7 +423,6 @@ pub struct HostAudio {
     stop_event: Arc<Event>,
     recipients: Arc<Mutex<Vec<AudioRecipient>>>,
     task: Option<thread::JoinHandle<()>>,
-    watcher: Option<thread::JoinHandle<()>>,
 }
 
 impl HostAudio {
@@ -439,7 +433,9 @@ impl HostAudio {
         socket.set_nonblocking(true)?;
         let mut encoder = opus_encoder().map_err(|error| anyhow::anyhow!("Opus encoder: {error:?}"))?;
         // Probe loopback on a scoped helper thread so we never alter or leak
-        // the caller's COM apartment.
+        // the caller's COM apartment. A machine without process-loopback
+        // support then fails early with a clear message instead of silently
+        // streaming no audio.
         let self_pid = unsafe { GetCurrentProcessId() };
         thread::spawn(move || -> Result<()> {
             let _com = ComGuard::enter()?;
@@ -450,26 +446,17 @@ impl HostAudio {
         .map_err(|_| anyhow::anyhow!("Захват звука без голосового чата недоступен."))?
         .context("Захват звука без голосового чата недоступен.")?;
 
+        // Exclude DuoLink's own audio output from the game-audio stream.
+        // DuoLink itself is the voice chat now, so its rendering of peer voices
+        // MUST NOT be captured: otherwise the guest's own voice is sent back to
+        // him as "game audio" with a short delay. Previously a running
+        // Discord/TeamSpeak was excluded instead, which left DuoLink's voice in
+        // the captured mix — exactly the "he hears himself" bug.
+        let self_pid = unsafe { GetCurrentProcessId() };
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_event = Arc::new(Event::new(true)?);
         let recipients = Arc::new(Mutex::new(Vec::new()));
-        let initial_pid = voice_app().map_or(self_pid, |(pid, _)| pid);
-        let voice_pid = Arc::new(AtomicU32::new(initial_pid));
-
-        let watch_stop = stop.clone();
-        let watch_event = stop_event.clone();
-        let watch_pid = voice_pid.clone();
-        let watcher = thread::Builder::new()
-            .name("duolink-voice-watch".into())
-            .spawn(move || {
-                while !watch_stop.load(Ordering::Relaxed) {
-                    if watch_event.wait(3000) || watch_stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let pid = voice_app().map_or(self_pid, |(pid, _)| pid);
-                    watch_pid.store(pid, Ordering::Relaxed);
-                }
-            })?;
 
         let flag = stop.clone();
         let flag_event = stop_event.clone();
@@ -483,14 +470,12 @@ impl HostAudio {
                     thread::park();
                     continue;
                 }
-                let exclude = voice_pid.load(Ordering::Relaxed);
                 if capture(
                     &socket,
                     &targets,
                     &mut sequence,
                     &mut encoder,
-                    exclude,
-                    &voice_pid,
+                    self_pid,
                     &flag,
                     &flag_event,
                 )
@@ -505,7 +490,6 @@ impl HostAudio {
             stop_event,
             recipients,
             task: Some(task),
-            watcher: Some(watcher),
         })
     }
 
@@ -531,9 +515,6 @@ impl Drop for HostAudio {
         if let Some(task) = self.task.take() {
             task.thread().unpark();
             let _ = task.join();
-        }
-        if let Some(watcher) = self.watcher.take() {
-            let _ = watcher.join();
         }
     }
 }

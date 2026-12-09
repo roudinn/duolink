@@ -380,8 +380,11 @@ impl ClickSuppressor {
 
             let abs_hp = hp.abs();
             self.fast_env += (abs_hp - self.fast_env) * fast_c;
-            // Freeze slow envelope during detected click spikes so clicks don't raise the baseline.
-            let is_click = self.fast_env > self.slow_env * 3.4 && self.fast_env > 0.014;
+            // Only a real impulse may trigger: sibilants ("с", "ш", "ф") also
+            // live in the high band but rise far slower than a 0.5 ms click.
+            // The old 3.4x / 0.014 gate caught ordinary consonants and ducked
+            // them, which made speech sound lispy and washed out.
+            let is_click = self.fast_env > self.slow_env * 6.0 && self.fast_env > 0.04;
             if !is_click {
                 self.slow_env += (abs_hp - self.slow_env) * slow_c;
                 if self.slow_env < 0.004 {
@@ -390,7 +393,7 @@ impl ClickSuppressor {
             }
 
             let target_gain = if is_click {
-                (self.slow_env / self.fast_env).clamp(0.03, 0.25)
+                (self.slow_env / self.fast_env).clamp(0.25, 0.55)
             } else {
                 1.0
             };
@@ -503,16 +506,16 @@ impl MicProcessor {
                 } else {
                     vad1 * 0.65 + vad2 * 0.35
                 };
-                // 100% wet stage-1 RNNoise on speech (zero dry click leak, zero stage-2 metallic voice);
-                // full dual-stage suppression on silence/noise/touches.
-                if vad1 > 0.42 {
-                    for (dst, &s1) in frame.iter_mut().zip(stage1_out.iter()) {
-                        *dst = s1 / 32767.0;
-                    }
-                } else {
-                    for (dst, &s2) in frame.iter_mut().zip(stage2_out.iter()) {
-                        *dst = s2 / 32767.0;
-                    }
+                // Blend the two denoisers smoothly instead of hard-switching per
+                // 10 ms frame: the switch produced audible clicks and "lisping"
+                // on consonants at speech onsets/offsets.
+                let blend = ((vad1 - 0.30) / 0.24).clamp(0.0, 1.0);
+                for ((dst, &s1), &s2) in frame
+                    .iter_mut()
+                    .zip(stage1_out.iter())
+                    .zip(stage2_out.iter())
+                {
+                    *dst = (s1 * blend + s2 * (1.0 - blend)) / 32767.0;
                 }
             } else {
                 vad_prob = vad1;
@@ -619,7 +622,7 @@ impl MicProcessor {
         // gently lifting quiet speech (up to 2.4x) while never amplifying closed/distant background.
         if prefs.agc {
             if open && self.vad_smooth > 0.42 && rms > near_field_open * 1.1 {
-                let desired = (0.14 / rms).clamp(0.45, 2.4);
+                let desired = (0.14 / rms).clamp(0.45, 2.0);
                 let rate = if desired < self.agc_gain { 0.14 } else { 0.028 };
                 self.agc_gain += (desired - self.agc_gain) * rate;
             }
