@@ -1411,3 +1411,103 @@ body.is-stage-fullscreen .screen-tile.is-fs .screen-bar:focus-within {
   align-items: center;
   gap: 6px;
 }
+
+/* Minimalist 3-bar signal quality indicator in call dock */
+.sig-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+  padding-bottom: 1px;
+  flex: none;
+}
+.sig-bars i {
+  display: block;
+  width: 2.5px;
+  border-radius: 1.5px;
+  background: var(--faint);
+  opacity: 0.35;
+  transition: background-color 180ms, opacity 180ms;
+}
+.sig-bars .b1 { height: 4px; }
+.sig-bars .b2 { height: 7.5px; }
+.sig-bars .b3 { height: 11px; }
+.sig-bars.good i { background: var(--online); opacity: 1; }
+.sig-bars.fair .b1, .sig-bars.fair .b2 { background: #fbbf24; opacity: 1; }
+.sig-bars.poor .b1 { background: var(--danger); opacity: 1; }
+
+/* Active remote call indicator on friend/group row */
+.call-live-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid rgb(74 222 128 / .35);
+  border-radius: 999px;
+  background: rgb(74 222 128 / .14);
+  color: var(--online);
+  font-size: 11px;
+  font-weight: 700;
+  flex: none;
+  transition: background-color 140ms, border-color 140ms;
+}
+.call-live-btn:hover { background: rgb(74 222 128 / .24); border-color: rgb(74 222 128 / .6); }
+.call-live-btn svg { width: 12px; height: 12px; }
+
+/* Clickable links in chat */
+.msg-link {
+  color: #93c5fd;
+  text-decoration: underline;
+  text-decoration-color: rgb(147 197 253 / .45);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.msg-link:hover { color: #bfdbfe; text-decoration-color: #bfdbfe; }
+
+/* In-app image lightbox */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 56px 24px 24px;
+  background: rgb(8 8 10 / .88);
+  backdrop-filter: blur(14px);
+  animation: fade-in 140ms var(--ease-out);
+}
+.lightbox-bar {
+  position: fixed;
+  top: 14px;
+  left: 20px;
+  right: 20px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.lightbox-caption {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lightbox img {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 14px;
+  box-shadow: 0 20px 60px rgb(0 0 0 / .7);
+  object-fit: contain;
+  cursor: zoom-in;
+  transition: transform 160ms var(--ease-out);
+}
+.lightbox img.is-zoomed {
+  cursor: zoom-out;
+  transform: scale(1.65);
+}

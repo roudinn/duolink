@@ -365,6 +365,16 @@ function friendRow(friend, busy, invited, activeChat) {
     }
     row.append(removeButton(friend));
   } else {
+    if (friend.remoteCall) {
+      const join = document.createElement("button");
+      join.type = "button";
+      join.className = "call-live-btn";
+      join.dataset.action = "quick_call_friend";
+      join.dataset.id = friend.chatId;
+      join.title = pick("В звонке — нажмите, чтобы войти", "In call — click to join");
+      join.innerHTML = `<svg aria-hidden="true"><use href="#i-phone"/></svg><span>${pick("Войти", "Join")}</span>`;
+      row.append(join);
+    }
     if (friend.unread > 0) {
       const badge = document.createElement("span");
       badge.className = "badge";
@@ -396,7 +406,7 @@ function groupRow(group, activeChat) {
   face.setAttribute("aria-hidden", "true");
   avatar(face, group.name);
   wrap.append(face);
-  if (group.inCall) {
+  if (group.inCall || group.remoteCall) {
     const dot = document.createElement("span");
     dot.className = "dot live";
     wrap.append(dot);
@@ -406,9 +416,21 @@ function groupRow(group, activeChat) {
   const name = document.createElement("b");
   name.textContent = group.name;
   const sub = document.createElement("small");
-  sub.textContent = group.lastPreview || pick(`${group.memberCount} участн.`, `${group.memberCount} members`);
+  sub.textContent = group.remoteCall
+    ? pick("Идёт звонок…", "Call active…")
+    : (group.lastPreview || pick(`${group.memberCount} участн.`, `${group.memberCount} members`));
   who.append(name, sub);
   row.append(wrap, who);
+  if (group.remoteCall) {
+    const join = document.createElement("button");
+    join.type = "button";
+    join.className = "call-live-btn";
+    join.dataset.action = "quick_call_friend";
+    join.dataset.id = group.chatId;
+    join.title = pick("Войти в звонок группы", "Join group call");
+    join.innerHTML = `<svg aria-hidden="true"><use href="#i-phone"/></svg><span>${pick("Войти", "Join")}</span>`;
+    row.append(join);
+  }
   if (group.unread > 0) {
     const badge = document.createElement("span");
     badge.className = "badge";
@@ -728,16 +750,20 @@ function buildStreamTile(s, isFocused, canFocus = true) {
   };
 
   if (!s.isSelf) {
+    const volPct = Math.round((s.volume ?? 1) * 100);
+    if (volPct > 0) lastScreenVolByPeer.set(s.id, volPct);
     const volWrap = document.createElement("div");
     volWrap.className = "tile-vol-wrap";
-    const muteBtn = btn("tile_vol_mute", screenVolPct === 0 ? "i-volume-off" : "i-volume", tr("Звук демки"));
+    const muteBtn = btn("tile_vol_mute", volPct === 0 ? "i-volume-off" : "i-volume", tr("Звук демки"));
     muteBtn.classList.add("tile-vol-btn");
+    muteBtn.dataset.peerId = s.id;
     const vol = document.createElement("input");
     vol.type = "range";
     vol.min = "0";
     vol.max = "200";
-    vol.value = String(screenVolPct);
+    vol.value = String(volPct);
     vol.className = "tile-vol";
+    vol.dataset.peerId = s.id;
     vol.title = tr("Громкость демки");
     volWrap.append(muteBtn, vol);
     bar.append(volWrap);
@@ -826,6 +852,18 @@ function renderCall(next) {
   show("call-dock", Boolean(c));
   if (c) {
     text("call-dock-title", c.title);
+    const sig = $("call-signal");
+    if (sig) {
+      const rtt = c.avgRttMs;
+      sig.classList.remove("good", "fair", "poor");
+      if (typeof rtt === "number") {
+        const cls = rtt < 80 ? "good" : rtt < 180 ? "fair" : "poor";
+        sig.classList.add(cls);
+        sig.title = `P2P · ${Math.round(rtt)} ${pick("мс", "ms")}`;
+      } else {
+        sig.title = pick("Подключение…", "Connecting…");
+      }
+    }
     setToggleIcon("dock-mute", c.muted, "#i-mic", "#i-mic-off",
       pick("Выключить микрофон (Ctrl+Shift+M)", "Mute mic (Ctrl+Shift+M)"),
       pick("Включить микрофон (Ctrl+Shift+M)", "Unmute mic (Ctrl+Shift+M)"));
@@ -934,6 +972,13 @@ function renderCall(next) {
       screenGrid.classList.remove("is-focus");
       const mainTile = buildStreamTile(focused, true, true);
       screenGrid.replaceChildren(mainTile);
+    } else if (!focused.isSelf) {
+      // Keep the focused tile's volume slider & mute icon synced to this peer's persisted volume.
+      const pct = Math.round((focused.volume ?? 1) * 100);
+      const inp = screenGrid.querySelector(`.tile-vol[data-peer-id="${focused.id}"]`);
+      if (inp && document.activeElement !== inp && Number(inp.value) !== pct) inp.value = String(pct);
+      const use = screenGrid.querySelector(`.tile-vol-btn[data-peer-id="${focused.id}"] use`);
+      if (use) use.setAttribute("href", pct === 0 ? "#i-volume-off" : "#i-volume");
     }
     if (stageFullscreenId !== null) {
       const alive = streams.some((s) => s.streamId === stageFullscreenId);
@@ -1155,7 +1200,7 @@ function renderChat(next) {
       img.className = "msg-img";
       img.src = `/att/${encodeURIComponent(m.meta)}`;
       img.alt = m.body;
-      img.dataset.action = "open_attachment";
+      img.dataset.action = "open_lightbox";
       img.dataset.file = m.meta;
       body.append(img);
     } else if (m.kind === "file" && m.meta) {
@@ -1176,7 +1221,7 @@ function renderChat(next) {
     } else {
       const txt = document.createElement("div");
       txt.className = "msg-text";
-      txt.textContent = m.body;
+      appendLinkified(txt, m.body);
       body.append(txt);
     }
     row.append(gutter, body);
@@ -1743,16 +1788,34 @@ document.addEventListener("click", (e) => {
         break;
       }
       case "tile_vol_mute": {
-        if (screenVolPct > 0) {
-          lastScreenVolPct = screenVolPct;
-          screenVolPct = 0;
+        const peerId = b.dataset.peerId || null;
+        const inp = peerId
+          ? document.querySelector(`.tile-vol[data-peer-id="${peerId}"]`)
+          : document.querySelector(".tile-vol");
+        const cur = inp ? Number(inp.value) : screenVolPct;
+        let nextPct;
+        if (cur > 0) {
+          if (peerId) lastScreenVolByPeer.set(peerId, cur);
+          else lastScreenVolPct = cur;
+          nextPct = 0;
         } else {
-          screenVolPct = lastScreenVolPct || 100;
+          nextPct = (peerId ? lastScreenVolByPeer.get(peerId) : lastScreenVolPct) || 100;
         }
-        send("call_screen_volume", { volume: screenVolPct / 100 });
-        syncStreamVolUI();
+        screenVolPct = nextPct;
+        send("call_screen_volume", { id: peerId, volume: nextPct / 100 });
+        syncStreamVolUI(peerId, nextPct);
         break;
       }
+      case "open_lightbox": {
+        if (file) openLightbox(`/att/${encodeURIComponent(file)}`, b.alt || file, file);
+        break;
+      }
+      case "lightbox_close":
+        closeLightbox();
+        break;
+      case "lightbox_open_file":
+        if (lightboxFile) send("open_attachment", { file: lightboxFile });
+        break;
       case "tile_zoom_in": setFsZoom(fsZoom + 0.35); break;
       case "tile_zoom_out": setFsZoom(fsZoom - 0.35); break;
       case "tile_zoom_reset": setFsZoom(1); break;
@@ -1872,11 +1935,73 @@ let fsPanStartY = 0;
 let fsPanOrigX = 0;
 let fsPanOrigY = 0;
 let lastScreenVolPct = 100;
+const lastScreenVolByPeer = new Map();
+let lightboxFile = null;
 
-function syncStreamVolUI() {
-  const icon = screenVolPct === 0 ? "#i-volume-off" : "#i-volume";
-  for (const inp of document.querySelectorAll(".tile-vol")) inp.value = String(screenVolPct);
-  for (const use of document.querySelectorAll(".tile-vol-btn use")) use.setAttribute("href", icon);
+function appendLinkified(el, textStr) {
+  const re = /(https?:\/\/[^\s<>'"]+)/gi;
+  let last = 0;
+  let match;
+  while ((match = re.exec(textStr)) !== null) {
+    if (match.index > last) el.append(document.createTextNode(textStr.slice(last, match.index)));
+    let url = match[1];
+    let trailing = "";
+    while (/[.,!?;:)]$/.test(url)) {
+      trailing = url.slice(-1) + trailing;
+      url = url.slice(0, -1);
+    }
+    const a = document.createElement("a");
+    a.className = "msg-link";
+    a.href = "#";
+    a.dataset.openUrl = url;
+    a.textContent = url;
+    a.title = url;
+    el.append(a);
+    if (trailing) el.append(document.createTextNode(trailing));
+    last = re.lastIndex;
+  }
+  if (last < textStr.length) el.append(document.createTextNode(textStr.slice(last)));
+}
+
+function openLightbox(src, caption, file) {
+  lightboxFile = file;
+  const lb = $("img-lightbox");
+  const img = $("lightbox-img");
+  img.src = src;
+  img.classList.remove("is-zoomed");
+  text("lightbox-caption", caption || "");
+  show("img-lightbox", true);
+}
+
+function closeLightbox() {
+  lightboxFile = null;
+  show("img-lightbox", false);
+  const img = $("lightbox-img");
+  if (img) {
+    img.src = "";
+    img.classList.remove("is-zoomed");
+  }
+}
+
+$("img-lightbox")?.addEventListener("click", (e) => {
+  if (e.target === $("img-lightbox")) closeLightbox();
+  else if (e.target === $("lightbox-img")) $("lightbox-img").classList.toggle("is-zoomed");
+});
+
+document.addEventListener("click", (e) => {
+  const link = e.target.closest("a.msg-link[data-open-url]");
+  if (!link) return;
+  e.preventDefault();
+  send("open_url", { url: link.dataset.openUrl });
+});
+
+function syncStreamVolUI(peerId, pct) {
+  const val = typeof pct === "number" ? pct : screenVolPct;
+  const icon = val === 0 ? "#i-volume-off" : "#i-volume";
+  const selInp = peerId ? `.tile-vol[data-peer-id="${peerId}"]` : ".tile-vol";
+  const selBtn = peerId ? `.tile-vol-btn[data-peer-id="${peerId}"] use` : ".tile-vol-btn use";
+  for (const inp of document.querySelectorAll(selInp)) inp.value = String(val);
+  for (const use of document.querySelectorAll(selBtn)) use.setAttribute("href", icon);
 }
 
 function showFsHud() {
@@ -1968,6 +2093,10 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.key !== "Escape") return;
+  if (!$("img-lightbox")?.hidden) {
+    closeLightbox();
+    return;
+  }
   if (stageFullscreenId !== null) {
     if (fsZoom > 1.01) setFsZoom(1);
     else setStageFullscreen(null);
@@ -2026,10 +2155,15 @@ $("screen-grid").addEventListener("dblclick", (e) => {
 });
 $("screen-grid").addEventListener("input", (e) => {
   if (e.target.classList.contains("tile-vol")) {
-    screenVolPct = Number(e.target.value);
-    if (screenVolPct > 0) lastScreenVolPct = screenVolPct;
-    send("call_screen_volume", { volume: screenVolPct / 100 });
-    syncStreamVolUI();
+    const peerId = e.target.dataset.peerId || null;
+    const pct = Number(e.target.value);
+    screenVolPct = pct;
+    if (pct > 0) {
+      if (peerId) lastScreenVolByPeer.set(peerId, pct);
+      else lastScreenVolPct = pct;
+    }
+    send("call_screen_volume", { id: peerId, volume: pct / 100 });
+    syncStreamVolUI(peerId, pct);
   }
 });
 
@@ -2293,6 +2427,7 @@ let bindingHotkeyId = null;
 
 function saveHotkeys() {
   try { localStorage.setItem(HOTKEYS_KEY, JSON.stringify(hotkeys)); } catch {}
+  send("set_hotkeys", { hotkeys });
 }
 
 function formatCode(code) {
@@ -2448,3 +2583,4 @@ window.duo = {
 restore();
 send("ready");
 send("set_language", { lang: language.value });
+send("set_hotkeys", { hotkeys });

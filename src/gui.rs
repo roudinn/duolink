@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.36";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.36";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.37";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.37";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -300,8 +300,10 @@ enum Action {
     CallPeerVolume { id: String, volume: f32 },
     CallPeerMute { id: String, muted: bool },
     CallToggleScreen,
-    CallScreenVolume { volume: f32 },
+    CallScreenVolume { #[serde(default)] id: Option<String>, volume: f32 },
     SetVoicePrefs { prefs: VoicePrefs },
+    SetHotkeys { hotkeys: HotkeyMap },
+    OpenUrl { url: String },
     ToggleMicTest,
     StopMicTest,
     RefreshDevices,
@@ -328,6 +330,7 @@ struct FriendView {
     last_preview: String,
     last_ts: u64,
     in_call: bool,
+    remote_call: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -341,6 +344,7 @@ struct GroupView {
     last_preview: String,
     last_ts: u64,
     in_call: bool,
+    remote_call: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -369,6 +373,7 @@ struct ScreenStreamView {
     width: u32,
     height: u32,
     fps: u32,
+    volume: f32,
 }
 
 #[derive(Clone, Serialize)]
@@ -391,7 +396,64 @@ struct CallView {
     mic_level: f32,
     self_speaking: bool,
     outgoing_ringing: bool,
+    avg_rtt_ms: Option<f64>,
     participants: Vec<CallParticipantView>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PeerAudioPrefs {
+    voice_volumes: HashMap<String, f32>,
+    voice_mutes: HashSet<String>,
+    screen_volumes: HashMap<String, f32>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct HotkeySpec {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    code: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct HotkeyMap {
+    mute: HotkeySpec,
+    deafen: HotkeySpec,
+    ptt: HotkeySpec,
+    screen: HotkeySpec,
+    leave: HotkeySpec,
+}
+
+impl Default for HotkeyMap {
+    fn default() -> Self {
+        Self {
+            mute: HotkeySpec { ctrl: true, shift: true, alt: false, code: "KeyM".into() },
+            deafen: HotkeySpec { ctrl: true, shift: true, alt: false, code: "KeyD".into() },
+            ptt: HotkeySpec { ctrl: false, shift: false, alt: false, code: "KeyV".into() },
+            screen: HotkeySpec { ctrl: true, shift: true, alt: false, code: "KeyS".into() },
+            leave: HotkeySpec { ctrl: true, shift: true, alt: false, code: "KeyE".into() },
+        }
+    }
+}
+
+struct GlobalHotkeyShared {
+    hotkeys: Mutex<HotkeyMap>,
+    in_call: AtomicBool,
+    ptt_enabled: AtomicBool,
+    window_focused: AtomicBool,
+    stop: AtomicBool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct WindowBounds {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    maximized: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -735,6 +797,16 @@ struct App {
     #[serde(skip)]
     attention: bool,
     #[serde(skip)]
+    flash_taskbar: bool,
+    #[serde(skip)]
+    peer_audio_prefs: PeerAudioPrefs,
+    #[serde(skip)]
+    remote_active_calls: HashMap<String, Instant>,
+    #[serde(skip)]
+    last_notify_at: Instant,
+    #[serde(skip)]
+    hotkey_shared: Arc<GlobalHotkeyShared>,
+    #[serde(skip)]
     next_announce: Option<Instant>,
     #[serde(skip)]
     updater: Option<Updater>,
@@ -779,6 +851,7 @@ impl App {
         window_visible: bool,
         prefetch_cancel: Arc<AtomicBool>,
         session_active: Arc<AtomicBool>,
+        hotkey_shared: Arc<GlobalHotkeyShared>,
     ) -> Result<Self> {
         let identity = match Me::load_or_create(&data) {
             Ok(identity) => identity,
@@ -797,6 +870,8 @@ impl App {
         let book = Book::load(&data);
         let chat = ChatStore::open(&data)?;
         let voice_prefs = load_voice_prefs(&data);
+        let peer_audio_prefs = load_peer_audio_prefs(&data);
+        hotkey_shared.ptt_enabled.store(voice_prefs.ptt, Ordering::Relaxed);
         let (audio_inputs, audio_outputs) = crate::voice::list_devices();
         let mesh = PeerMesh::start(identity.secret_bytes(), identity.public, wake.clone())
             .ok()
@@ -853,6 +928,11 @@ impl App {
             jobs: mpsc::channel(),
             wake,
             attention: false,
+            flash_taskbar: false,
+            peer_audio_prefs,
+            remote_active_calls: HashMap::new(),
+            last_notify_at: Instant::now() - Duration::from_secs(10),
+            hotkey_shared,
             next_announce,
             updater,
             quit: false,
@@ -961,6 +1041,8 @@ impl App {
             .map(|m| m.online_peers())
             .unwrap_or_default();
         let active_call_chat = self.active_call.as_ref().map(|c| c.chat_id.as_str());
+        let now = Instant::now();
+        self.remote_active_calls.retain(|_, exp| *exp > now);
 
         self.friends = self
             .book
@@ -970,6 +1052,8 @@ impl App {
                 let key = f.public()?;
                 let cid = dm_chat_id(&key);
                 let summary = summaries.get(&cid);
+                let in_call = active_call_chat == Some(cid.as_str());
+                let remote_call = !in_call && self.remote_active_calls.contains_key(&cid);
                 Some(FriendView {
                     id: f.id(),
                     chat_id: cid.clone(),
@@ -981,7 +1065,8 @@ impl App {
                     unread: summary.map_or(0, |s| s.unread),
                     last_preview: summary.map_or_else(String::new, |s| s.last_preview.clone()),
                     last_ts: summary.map_or(0, |s| s.last_ts),
-                    in_call: active_call_chat == Some(cid.as_str()),
+                    in_call,
+                    remote_call,
                 })
             })
             .collect();
@@ -993,6 +1078,8 @@ impl App {
             .map(|g| {
                 let cid = g.chat_id();
                 let summary = summaries.get(&cid);
+                let in_call = active_call_chat == Some(cid.as_str());
+                let remote_call = !in_call && self.remote_active_calls.contains_key(&cid);
                 GroupView {
                     id: g.id,
                     chat_id: cid.clone(),
@@ -1001,7 +1088,8 @@ impl App {
                     unread: summary.map_or(0, |s| s.unread),
                     last_preview: summary.map_or_else(String::new, |s| s.last_preview.clone()),
                     last_ts: summary.map_or(0, |s| s.last_ts),
-                    in_call: active_call_chat == Some(cid.as_str()),
+                    in_call,
+                    remote_call,
                 }
             })
             .collect();
@@ -1118,9 +1206,17 @@ impl App {
                 width: info.width,
                 height: info.height,
                 fps: info.fps,
+                volume: if *k == self.identity.public {
+                    1.0
+                } else {
+                    call.voice.peer_screen_volume(k)
+                },
             })
             .collect();
         streams.sort_by(|a, b| a.is_self.cmp(&b.is_self).then_with(|| a.name.cmp(&b.name)));
+
+        let rtts: Vec<f64> = participants.iter().filter_map(|p| p.rtt_ms).collect();
+        let avg_rtt_ms = (!rtts.is_empty()).then(|| rtts.iter().sum::<f64>() / rtts.len() as f64);
 
         self.call = Some(CallView {
             call_id: call.call_id.clone(),
@@ -1140,6 +1236,7 @@ impl App {
             mic_level,
             self_speaking,
             outgoing_ringing,
+            avg_rtt_ms,
             participants,
         });
     }
@@ -1277,6 +1374,9 @@ impl App {
         let call_hash = call_id_hash(&call_id);
         let title = self.chat_title(&chat_id);
         let voice = VoiceEngine::start(mesh.clone(), call_hash, self.voice_prefs.clone());
+        self.apply_saved_peer_audio(&voice);
+        self.hotkey_shared.in_call.store(true, Ordering::Relaxed);
+        self.remote_active_calls.remove(&chat_id);
         let recipients = self.chat_recipients(&chat_id);
         let mut online_peers = Vec::new();
         for &peer in &recipients {
@@ -1428,6 +1528,7 @@ impl App {
     }
 
     fn stop_active_call(&mut self) {
+        self.hotkey_shared.in_call.store(false, Ordering::Relaxed);
         if let Some(call) = self.active_call.take() {
             if let Some(mesh) = &self.mesh {
                 mesh.set_voice_sink(None);
@@ -1828,12 +1929,64 @@ impl App {
     /// A message for `cid` just landed. Mark it read only if the user is
     /// actually looking at that chat; a hidden window (tray) keeps it unread
     /// and falls back to the native chime. The web UI plays its own sound when
+    fn apply_saved_peer_audio(&self, voice: &VoiceEngine) {
+        for entry in &self.book.entries {
+            if let Some(key) = entry.public() {
+                self.apply_saved_peer_audio_one(voice, key);
+            }
+        }
+    }
+
+    fn apply_saved_peer_audio_one(&self, voice: &VoiceEngine, key: [u8; 32]) {
+        let sid = friends::short_id(&key);
+        if let Some(&v) = self.peer_audio_prefs.voice_volumes.get(&sid) {
+            voice.set_peer_volume(key, v);
+        }
+        if self.peer_audio_prefs.voice_mutes.contains(&sid) {
+            voice.set_peer_muted(key, true);
+        }
+        if let Some(&sv) = self.peer_audio_prefs.screen_volumes.get(&sid) {
+            voice.set_peer_screen_volume(key, sv);
+        }
+    }
+
+    fn maybe_notify(&mut self, title: &str, body: &str) {
+        if self.window_focused {
+            return;
+        }
+        self.flash_taskbar = true;
+        if self.last_notify_at.elapsed() >= Duration::from_secs(2) {
+            self.last_notify_at = Instant::now();
+            notify_windows(title, body);
+        }
+    }
+
     /// visible, so the native chime would otherwise double up.
     fn message_arrived(&mut self, cid: &str, ts: u64) {
         if self.ui_visible() && self.active_chat.as_deref() == Some(cid) {
             self.chat.mark_read(cid, ts);
-        } else if !self.ui_visible() && self.sounds {
-            crate::audio::play_chime();
+        } else {
+            if !self.ui_visible() && self.sounds {
+                crate::audio::play_chime();
+            }
+            if !self.window_focused {
+                let latest = self.chat.messages(cid, 1).pop();
+                let title = latest
+                    .as_ref()
+                    .map(|m| m.sender_name.clone())
+                    .unwrap_or_else(|| self.chat_title(cid));
+                let body = latest
+                    .as_ref()
+                    .map(|m| {
+                        if m.kind == "file" {
+                            format!("📎 {}", m.body)
+                        } else {
+                            m.body.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| "Новое сообщение".into());
+                self.maybe_notify(&title, &body);
+            }
         }
     }
 
@@ -2377,6 +2530,9 @@ impl App {
                 self.sync_call_view();
             }
             Action::CallPeerVolume { id, volume } => {
+                let clamped = volume.clamp(0.0, 2.0);
+                self.peer_audio_prefs.voice_volumes.insert(id.clone(), clamped);
+                let _ = save_peer_audio_prefs(&self.data, &self.peer_audio_prefs);
                 if let Some(call) = self.active_call.as_ref() {
                     let key = call
                         .peers
@@ -2385,12 +2541,18 @@ impl App {
                         .copied()
                         .or_else(|| self.friend(&id).map(|(_, k)| k));
                     if let Some(key) = key {
-                        call.voice.set_peer_volume(key, volume);
+                        call.voice.set_peer_volume(key, clamped);
                     }
                 }
                 self.sync_call_view();
             }
             Action::CallPeerMute { id, muted } => {
+                if muted {
+                    self.peer_audio_prefs.voice_mutes.insert(id.clone());
+                } else {
+                    self.peer_audio_prefs.voice_mutes.remove(&id);
+                }
+                let _ = save_peer_audio_prefs(&self.data, &self.peer_audio_prefs);
                 if let Some(call) = self.active_call.as_ref() {
                     let key = call
                         .peers
@@ -2411,14 +2573,31 @@ impl App {
                     self.start_screen_share(ShareConfig::default(), view)?;
                 }
             }
-            Action::CallScreenVolume { volume } => {
-                if let Some(call) = self.active_call.as_ref() {
-                    call.voice.set_screen_volume(volume);
+            Action::CallScreenVolume { id, volume } => {
+                let clamped = volume.clamp(0.0, 2.0);
+                if let Some(peer_id) = id {
+                    self.peer_audio_prefs.screen_volumes.insert(peer_id.clone(), clamped);
+                    let _ = save_peer_audio_prefs(&self.data, &self.peer_audio_prefs);
+                    if let Some(call) = self.active_call.as_ref() {
+                        let key = call
+                            .streams
+                            .keys()
+                            .chain(call.peers.keys())
+                            .find(|k| friends::short_id(k) == peer_id)
+                            .copied()
+                            .or_else(|| self.friend(&peer_id).map(|(_, k)| k));
+                        if let Some(key) = key {
+                            call.voice.set_peer_screen_volume(key, clamped);
+                        }
+                    }
+                } else if let Some(call) = self.active_call.as_ref() {
+                    call.voice.set_screen_volume(clamped);
                 }
-                return Ok(());
+                self.sync_call_view();
             }
             Action::SetVoicePrefs { prefs } => {
                 self.voice_prefs = prefs.clone();
+                self.hotkey_shared.ptt_enabled.store(prefs.ptt, Ordering::Relaxed);
                 let _ = save_voice_prefs(&self.data, &prefs);
                 if let Some(call) = self.active_call.as_ref() {
                     call.voice.set_prefs(prefs.clone());
@@ -2426,6 +2605,17 @@ impl App {
                 if let Some(test) = self.mic_test.as_ref() {
                     test.set_prefs(prefs);
                 }
+            }
+            Action::SetHotkeys { hotkeys } => {
+                *self.hotkey_shared.hotkeys.lock().unwrap_or_else(|e| e.into_inner()) = hotkeys.clone();
+                let _ = save_hotkeys(&self.data, &hotkeys);
+                return Ok(());
+            }
+            Action::OpenUrl { url } => {
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    open_or_toast(view, OsStr::new(&url))?;
+                }
+                return Ok(());
             }
             Action::ToggleMicTest => {
                 if self.mic_test.take().is_some() {
@@ -2930,6 +3120,16 @@ impl App {
                                         deafened: false,
                                         sharing: already_sharing,
                                     });
+                                    let sid = friends::short_id(&from);
+                                    if let Some(&v) = self.peer_audio_prefs.voice_volumes.get(&sid) {
+                                        call.voice.set_peer_volume(from, v);
+                                    }
+                                    if self.peer_audio_prefs.voice_mutes.contains(&sid) {
+                                        call.voice.set_peer_muted(from, true);
+                                    }
+                                    if let Some(&sv) = self.peer_audio_prefs.screen_volumes.get(&sid) {
+                                        call.voice.set_peer_screen_volume(from, sv);
+                                    }
                                     let list: Vec<[u8; 32]> = call.peers.keys().copied().collect();
                                     call.voice.set_peers(list.clone());
                                     if let Some(s) = &call.sharer {
@@ -2971,6 +3171,9 @@ impl App {
                                     } else {
                                         dm_chat_id(&from)
                                     };
+                                    self.remote_active_calls
+                                        .insert(cid.clone(), Instant::now() + Duration::from_secs(45));
+                                    friends_dirty = true;
                                     let declined = self
                                         .declined_calls
                                         .get(&cid)
@@ -2978,19 +3181,40 @@ impl App {
                                     if !declined {
                                         let who = self.peer_name(&from);
                                         let title = self.chat_title(&cid);
+                                        let is_fresh = self
+                                            .incoming_call
+                                            .as_ref()
+                                            .is_none_or(|ic| ic.chat_id != cid);
                                         self.incoming_call = Some(IncomingCallView {
                                             chat_id: cid,
-                                            from_name: who,
-                                            title,
+                                            from_name: who.clone(),
+                                            title: title.clone(),
                                             at: friends::now(),
                                             expires_at: Instant::now() + Duration::from_secs(35),
                                         });
+                                        if is_fresh {
+                                            self.maybe_notify(&who, &format!("Входящий звонок ({title})"));
+                                        }
                                         self.attention = true;
                                         structural = true;
                                     }
                                 }
                             }
                             MeshPacket::CallLeave { call_id } => {
+                                let before_rc = self.remote_active_calls.len();
+                                let canonical_matches: Vec<String> = self
+                                    .remote_active_calls
+                                    .keys()
+                                    .filter(|cid| self.canonical_call_id(cid) == call_id)
+                                    .cloned()
+                                    .collect();
+                                for cid in canonical_matches {
+                                    self.remote_active_calls.remove(&cid);
+                                }
+                                if self.remote_active_calls.len() != before_rc {
+                                    friends_dirty = true;
+                                    structural = true;
+                                }
                                 if self
                                     .incoming_call
                                     .as_ref()
@@ -3347,6 +3571,237 @@ fn save_voice_prefs(data: &Path, prefs: &VoicePrefs) -> Result<()> {
     Ok(())
 }
 
+fn load_peer_audio_prefs(data: &Path) -> PeerAudioPrefs {
+    fs::read(data.join("peer_audio.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_peer_audio_prefs(data: &Path, prefs: &PeerAudioPrefs) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(data)?;
+    serde_json::to_writer_pretty(&mut file, prefs)?;
+    file.persist(data.join("peer_audio.json"))?;
+    Ok(())
+}
+
+fn load_hotkeys(data: &Path) -> HotkeyMap {
+    fs::read(data.join("hotkeys.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_hotkeys(data: &Path, hotkeys: &HotkeyMap) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(data)?;
+    serde_json::to_writer_pretty(&mut file, hotkeys)?;
+    file.persist(data.join("hotkeys.json"))?;
+    Ok(())
+}
+
+fn load_window_bounds(data: &Path) -> Option<WindowBounds> {
+    fs::read(data.join("window.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+fn save_window_bounds(data: &Path, bounds: WindowBounds) {
+    if let Ok(mut file) = tempfile::NamedTempFile::new_in(data)
+        && serde_json::to_writer(&mut file, &bounds).is_ok()
+    {
+        let _ = file.persist(data.join("window.json"));
+    }
+}
+
+/// Fires a non-blocking native Windows toast notification on a detached thread.
+fn notify_windows(title: &str, body: &str) {
+    fn xml_escape(s: &str) -> String {
+        s.chars()
+            .take(140)
+            .map(|c| match c {
+                '&' => "&amp;".to_string(),
+                '<' => "&lt;".to_string(),
+                '>' => "&gt;".to_string(),
+                '"' => "&quot;".to_string(),
+                '\'' => "&apos;".to_string(),
+                '\r' | '\n' => " ".to_string(),
+                _ => c.to_string(),
+            })
+            .collect()
+    }
+    let title = xml_escape(title);
+    let body = xml_escape(body);
+    let _ = thread::Builder::new()
+        .name("duolink-toast".into())
+        .spawn(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let script = format!(
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+                 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
+                 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+                 $xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{body}</text></binding></visual><audio silent=\"true\"/></toast>'); \
+                 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+                 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('DuoLink').Show($toast);"
+            );
+            let _ = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        });
+}
+
+/// Maps DOM `KeyboardEvent.code` strings (e.g. `"KeyM"`, `"F4"`, `"Space"`) to Windows VK codes.
+fn code_to_vk(code: &str) -> Option<i32> {
+    if let Some(ch) = code.strip_prefix("Key")
+        && ch.len() == 1
+    {
+        let b = ch.as_bytes()[0].to_ascii_uppercase();
+        if b.is_ascii_uppercase() {
+            return Some(b as i32);
+        }
+    }
+    if let Some(d) = code.strip_prefix("Digit")
+        && d.len() == 1
+    {
+        let b = d.as_bytes()[0];
+        if b.is_ascii_digit() {
+            return Some(b as i32);
+        }
+    }
+    if let Some(f) = code.strip_prefix('F')
+        && let Ok(n) = f.parse::<i32>()
+        && (1..=24).contains(&n)
+    {
+        return Some(0x6F + n); // VK_F1 = 0x70
+    }
+    if let Some(np) = code.strip_prefix("Numpad")
+        && np.len() == 1
+        && let Ok(n) = np.parse::<i32>()
+    {
+        return Some(0x60 + n); // VK_NUMPAD0 = 0x60
+    }
+    Some(match code {
+        "Space" => 0x20,
+        "Tab" => 0x09,
+        "CapsLock" => 0x14,
+        "Backquote" => 0xC0,
+        "Minus" => 0xBD,
+        "Equal" => 0xBB,
+        "BracketLeft" => 0xDB,
+        "BracketRight" => 0xDD,
+        "Backslash" => 0xDC,
+        "Semicolon" => 0xBA,
+        "Quote" => 0xDE,
+        "Comma" => 0xBC,
+        "Period" => 0xBE,
+        "Slash" => 0xBF,
+        "Insert" => 0x2D,
+        "Delete" => 0x2E,
+        "Home" => 0x24,
+        "End" => 0x23,
+        "PageUp" => 0x21,
+        "PageDown" => 0x22,
+        "ArrowUp" => 0x26,
+        "ArrowDown" => 0x28,
+        "ArrowLeft" => 0x25,
+        "ArrowRight" => 0x27,
+        "Pause" => 0x13,
+        "ScrollLock" => 0x91,
+        _ => return None,
+    })
+}
+
+/// System-wide global hotkey watcher using `GetAsyncKeyState`: works reliably over
+/// fullscreen DirectX/Vulkan games without stealing focus or swallowing game keys.
+fn spawn_global_hotkey_thread(
+    shared: Arc<GlobalHotkeyShared>,
+    proxy: tao::event_loop::EventLoopProxy<Action>,
+) {
+    let _ = thread::Builder::new()
+        .name("duolink-hotkeys".into())
+        .spawn(move || {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+            let is_down = |vk: i32| unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
+            let combo_down = |spec: &HotkeySpec| -> bool {
+                let Some(vk) = code_to_vk(&spec.code) else {
+                    return false;
+                };
+                if !is_down(vk) {
+                    return false;
+                }
+                let ctrl = is_down(0x11);
+                let shift = is_down(0x10);
+                let alt = is_down(0x12);
+                ctrl == spec.ctrl && shift == spec.shift && alt == spec.alt
+            };
+
+            let mut prev_mute = false;
+            let mut prev_deafen = false;
+            let mut prev_leave = false;
+            let mut prev_ptt = false;
+
+            while !shared.stop.load(Ordering::Relaxed) {
+                if !shared.in_call.load(Ordering::Relaxed) {
+                    if prev_ptt {
+                        prev_ptt = false;
+                        let _ = proxy.send_event(Action::CallSetPtt { pressed: false });
+                    }
+                    prev_mute = false;
+                    prev_deafen = false;
+                    prev_leave = false;
+                    thread::sleep(Duration::from_millis(150));
+                    continue;
+                }
+
+                // When DuoLink window is focused, the WebView handles hotkeys (respecting text inputs).
+                if shared.window_focused.load(Ordering::Relaxed) {
+                    if prev_ptt {
+                        prev_ptt = false;
+                        let _ = proxy.send_event(Action::CallSetPtt { pressed: false });
+                    }
+                    prev_mute = false;
+                    prev_deafen = false;
+                    prev_leave = false;
+                    thread::sleep(Duration::from_millis(40));
+                    continue;
+                }
+
+                let hk = shared.hotkeys.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let m = combo_down(&hk.mute);
+                if m && !prev_mute {
+                    let _ = proxy.send_event(Action::CallToggleMute);
+                }
+                prev_mute = m;
+
+                let d = combo_down(&hk.deafen);
+                if d && !prev_deafen {
+                    let _ = proxy.send_event(Action::CallToggleDeafen);
+                }
+                prev_deafen = d;
+
+                let l = combo_down(&hk.leave);
+                if l && !prev_leave {
+                    let _ = proxy.send_event(Action::CallLeave);
+                }
+                prev_leave = l;
+
+                if shared.ptt_enabled.load(Ordering::Relaxed) {
+                    let p = code_to_vk(&hk.ptt.code).is_some_and(is_down);
+                    if p != prev_ptt {
+                        prev_ptt = p;
+                        let _ = proxy.send_event(Action::CallSetPtt { pressed: p });
+                    }
+                } else if prev_ptt {
+                    prev_ptt = false;
+                    let _ = proxy.send_event(Action::CallSetPtt { pressed: false });
+                }
+
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+}
+
 pub fn run(hidden: bool) -> Result<()> {
     let data = data_dir()?;
     fs::create_dir_all(&data)?;
@@ -3360,7 +3815,28 @@ pub fn run(hidden: bool) -> Result<()> {
         .with_min_inner_size(LogicalSize::new(420.0, 520.0))
         .with_visible(false)
         .build(&event_loop)?;
-    if let Some(monitor) = window.current_monitor() {
+    if let Some(saved) = load_window_bounds(&data)
+        && saved.w >= 420
+        && saved.h >= 520
+    {
+        let on_screen = window.available_monitors().any(|m| {
+            let mp = m.position();
+            let ms = m.size();
+            let cx = saved.x + (saved.w as i32) / 2;
+            let cy = saved.y + (saved.h as i32) / 2;
+            cx >= mp.x
+                && cx < mp.x + ms.width as i32
+                && cy >= mp.y
+                && cy < mp.y + ms.height as i32
+        });
+        if on_screen {
+            window.set_inner_size(tao::dpi::PhysicalSize::new(saved.w, saved.h));
+            window.set_outer_position(PhysicalPosition::new(saved.x, saved.y));
+            if saved.maximized {
+                window.set_maximized(true);
+            }
+        }
+    } else if let Some(monitor) = window.current_monitor() {
         let screen = monitor.size();
         let origin = monitor.position();
         // Small laptop screens at 125–150% scaling are narrower than 880×580 logical.
@@ -3417,7 +3893,26 @@ pub fn run(hidden: bool) -> Result<()> {
     crate::platform::on_show_request(move || {
         let _ = shower.send_event(Action::Show);
     });
-    let mut app = App::new(data, wake, updater, !hidden, prefetch_cancel, session_active)?;
+    let hotkey_shared = Arc::new(GlobalHotkeyShared {
+        hotkeys: Mutex::new(load_hotkeys(&data)),
+        in_call: AtomicBool::new(false),
+        ptt_enabled: AtomicBool::new(false),
+        window_focused: AtomicBool::new(!hidden),
+        stop: AtomicBool::new(false),
+    });
+    spawn_global_hotkey_thread(hotkey_shared.clone(), event_loop.create_proxy());
+    let bounds_data = data.clone();
+    let mut in_stream_fs = false;
+    let mut last_normal_bounds = load_window_bounds(&data);
+    let mut app = App::new(
+        data,
+        wake,
+        updater,
+        !hidden,
+        prefetch_cancel,
+        session_active,
+        hotkey_shared.clone(),
+    )?;
     if hidden {
         set_webview_visible(&view, false);
         memory_level(&view, true);
@@ -3434,11 +3929,13 @@ pub fn run(hidden: bool) -> Result<()> {
                 app.window_visible = true;
                 app.window_minimized = false;
                 app.window_focused = true;
+                hotkey_shared.window_focused.store(true, Ordering::Relaxed);
                 set_webview_visible(&view, true);
                 memory_level(&view, false);
                 app.flush_ui_if_dirty(&view);
             }
             WindowEvent::UserEvent(Action::SetFullscreen { on }) => {
+                in_stream_fs = on;
                 // The webview fullscreen API only fills the client area, which
                 // still shows the window frame and taskbar. Make the native
                 // window borderless-fullscreen so a shared stream truly covers
@@ -3454,6 +3951,10 @@ pub fn run(hidden: bool) -> Result<()> {
                     let _ = toast(&view, &error.to_string());
                 }
                 if app.quit {
+                    if let Some(b) = last_normal_bounds {
+                        save_window_bounds(&bounds_data, b);
+                    }
+                    hotkey_shared.stop.store(true, Ordering::Relaxed);
                     window.set_visible(false);
                     app.shutdown();
                     tray_handle.take();
@@ -3464,6 +3965,10 @@ pub fn run(hidden: bool) -> Result<()> {
             WindowEvent::MainEventsCleared => {
                 app.poll(&view, &mut tray_handle);
                 if app.quit {
+                    if let Some(b) = last_normal_bounds {
+                        save_window_bounds(&bounds_data, b);
+                    }
+                    hotkey_shared.stop.store(true, Ordering::Relaxed);
                     window.set_visible(false);
                     app.shutdown();
                     tray_handle.take();
@@ -3481,12 +3986,15 @@ pub fn run(hidden: bool) -> Result<()> {
                         app.flush_ui_if_dirty(&view);
                     }
                     window.request_user_attention(Some(UserAttentionType::Critical));
+                } else if std::mem::take(&mut app.flash_taskbar) {
+                    window.request_user_attention(Some(UserAttentionType::Informational));
                 }
                 app.announce_if_due(Instant::now());
                 app.retry_nickname_if_due(Instant::now());
             }
             WindowEvent::WindowEvent { event: NativeEvent::Focused(focused), .. } => {
                 app.window_focused = focused;
+                hotkey_shared.window_focused.store(focused, Ordering::Relaxed);
                 if app.ui_visible() {
                     memory_level(&view, !focused);
                     if focused {
@@ -3494,8 +4002,46 @@ pub fn run(hidden: bool) -> Result<()> {
                     }
                 }
             }
+            WindowEvent::WindowEvent { event: NativeEvent::Moved(pos), .. } => {
+                if !in_stream_fs && !window.is_minimized() && !window.is_maximized() {
+                    let sz = window.inner_size();
+                    if sz.width >= 420 && sz.height >= 520 {
+                        last_normal_bounds = Some(WindowBounds {
+                            x: pos.x,
+                            y: pos.y,
+                            w: sz.width,
+                            h: sz.height,
+                            maximized: false,
+                        });
+                    }
+                }
+            }
             WindowEvent::WindowEvent { event: NativeEvent::Resized(size), .. } => {
                 let minimized = size.width == 0 || size.height == 0 || window.is_minimized();
+                if !in_stream_fs && !minimized {
+                    let max = window.is_maximized();
+                    if max {
+                        if let Some(ref mut b) = last_normal_bounds {
+                            b.maximized = true;
+                        } else if let Ok(pos) = window.outer_position() {
+                            last_normal_bounds = Some(WindowBounds {
+                                x: pos.x,
+                                y: pos.y,
+                                w: size.width,
+                                h: size.height,
+                                maximized: true,
+                            });
+                        }
+                    } else if size.width >= 420 && size.height >= 520 && let Ok(pos) = window.outer_position() {
+                        last_normal_bounds = Some(WindowBounds {
+                            x: pos.x,
+                            y: pos.y,
+                            w: size.width,
+                            h: size.height,
+                            maximized: false,
+                        });
+                    }
+                }
                 if minimized != app.window_minimized {
                     app.window_minimized = minimized;
                     if minimized {
@@ -3509,10 +4055,14 @@ pub fn run(hidden: bool) -> Result<()> {
                 }
             }
             WindowEvent::WindowEvent { event: NativeEvent::CloseRequested, .. } => {
+                if let Some(b) = last_normal_bounds {
+                    save_window_bounds(&bounds_data, b);
+                }
                 // The cross hides; "Выйти" in the tray menu exits.
                 window.set_visible(false);
                 app.window_visible = false;
                 app.window_focused = false;
+                hotkey_shared.window_focused.store(false, Ordering::Relaxed);
                 set_webview_visible(&view, false);
                 memory_level(&view, true);
             }

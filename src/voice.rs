@@ -764,6 +764,7 @@ struct VoiceState {
     peer_volumes: HashMap<[u8; 32], f32>,
     peer_mutes: HashSet<[u8; 32]>,
     screen_audio: HashMap<[u8; 32], PeerAudio>,
+    peer_screen_volumes: HashMap<[u8; 32], f32>,
     screen_volume: f32,
     far_ref: VecDeque<[f32; FRAME_10MS]>,
 }
@@ -790,6 +791,7 @@ impl VoiceEngine {
             peer_volumes: HashMap::new(),
             peer_mutes: HashSet::new(),
             screen_audio: HashMap::new(),
+            peer_screen_volumes: HashMap::new(),
             screen_volume: 1.0,
             far_ref: VecDeque::with_capacity(8),
         }));
@@ -804,7 +806,11 @@ impl VoiceEngine {
                 return;
             }
             if is_screen {
-                let screen_vol = guard.screen_volume;
+                let screen_vol = guard
+                    .peer_screen_volumes
+                    .get(&from)
+                    .copied()
+                    .unwrap_or(guard.screen_volume);
                 let entry = guard.screen_audio.entry(from).or_insert_with(|| {
                     let mut sa = PeerAudio::new().expect("Opus decoder");
                     sa.volume = screen_vol;
@@ -924,12 +930,37 @@ impl VoiceEngine {
             .contains(peer)
     }
 
+    pub fn set_peer_screen_volume(&self, peer: [u8; 32], vol: f32) {
+        let clamped = vol.clamp(0.0, 2.0);
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.peer_screen_volumes.insert(peer, clamped);
+        if let Some(sa) = s.screen_audio.get_mut(&peer) {
+            sa.volume = clamped;
+        }
+    }
+
+    pub fn peer_screen_volume(&self, peer: &[u8; 32]) -> f32 {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.peer_screen_volumes
+            .get(peer)
+            .copied()
+            .unwrap_or(s.screen_volume)
+    }
+
     pub fn set_screen_volume(&self, vol: f32) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let clamped = vol.clamp(0.0, 2.0);
-        s.screen_volume = clamped;
-        for sa in s.screen_audio.values_mut() {
-            sa.volume = clamped;
+        let VoiceState {
+            screen_audio,
+            peer_screen_volumes,
+            screen_volume,
+            ..
+        } = &mut *s;
+        *screen_volume = clamped;
+        for (peer, sa) in screen_audio.iter_mut() {
+            if !peer_screen_volumes.contains_key(peer) {
+                sa.volume = clamped;
+            }
         }
     }
 
