@@ -564,7 +564,7 @@ function getOrCreateStreamState(sid) {
     st.expectedFrameId = null;
     st.decoder = new VideoDecoder({
       output(frame) {
-        const canvas = document.querySelector(`#screen-grid canvas[data-stream-id="${sid}"]`);
+        const canvas = document.querySelector(`#call-stage canvas[data-stream-id="${sid}"]`);
         if (canvas) {
           if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
             canvas.width = frame.displayWidth;
@@ -839,29 +839,68 @@ function renderCall(next) {
 
   const stageHere = Boolean(c && c.chatId === next.activeChat);
   show("call-stage", stageHere);
+  const chatView = $("chat");
   if (!stageHere) {
+    chatView?.classList.remove("is-chat-hidden");
+    chatUnreadWhileHidden = false;
     stopScreenPlayer();
     closePeerMenu();
     return;
   }
 
-  // Multi-stream stage. The layout adapts like Discord: one stream fills the
-  // stage, two or more share a grid, and any stream can be pinned to the big
-  // view while the rest collapse into a side rail. The sharer's own preview can
-  // be hidden without stopping the share.
+  // Discord-like call stage:
+  // 1) Grid mode (default): participants AND active screen shares sit together as matching 16:9 tiles,
+  //    each stream tile showing a live preview + "Смотреть" button.
+  // 2) Focused mode (after clicking "Смотреть"): watched stream opens big in its native aspect ratio
+  //    above the participants, with a middle chevron button to hide/show the bottom participant strip,
+  //    and a Fullscreen button to expand to true borderless fullscreen.
+  // 3) Full-stage mode ("Скрыть чат"): hides chat underneath while keeping the left Friends rail visible.
   const allStreams = c.streams || [];
   const streams = allStreams.filter((s) => !(s.isSelf && c.previewSelf === false));
   const screenGrid = $("screen-grid");
   const hasStreams = streams.length > 0 && Boolean(c.screenUrl);
-  show("screen-grid", hasStreams);
-  show("call-resizer", true);
+
+  if (focusedStreamId && !streams.some((s) => s.streamId === focusedStreamId)) {
+    focusedStreamId = null;
+    stripCollapsed = false;
+  }
+  const focused = hasStreams && focusedStreamId
+    ? streams.find((s) => s.streamId === focusedStreamId) || null
+    : null;
+  const isWatching = Boolean(focused);
+
+  show("screen-grid", isWatching);
+  show("toggle-strip-btn", isWatching);
+  show("call-grid", !isWatching || !stripCollapsed);
+  show("call-resizer", !chatHiddenInCall);
   show("stage-note", Boolean(c.sharing && c.previewSelf === false));
+
+  const stripBtn = $("toggle-strip-btn");
+  if (stripBtn) {
+    stripBtn.classList.toggle("is-collapsed", stripCollapsed);
+    const stLbl = stripCollapsed
+      ? pick("Показать участников", "Show participants")
+      : pick("Скрыть участников", "Hide participants");
+    stripBtn.title = stLbl;
+    stripBtn.setAttribute("aria-label", stLbl);
+  }
+
+  chatView?.classList.toggle("is-chat-hidden", chatHiddenInCall);
+  const chatBtn = $("call-toggle-chat");
+  if (chatBtn) {
+    chatBtn.classList.toggle("is-on", chatHiddenInCall);
+    chatBtn.classList.toggle("has-unread", chatHiddenInCall && chatUnreadWhileHidden);
+    const ctLbl = chatHiddenInCall ? pick("Показать чат", "Show chat") : pick("Скрыть чат", "Hide chat");
+    chatBtn.title = ctLbl;
+    chatBtn.setAttribute("aria-label", ctLbl);
+    chatBtn.setAttribute("aria-pressed", String(chatHiddenInCall));
+  }
+
   const stageEl = $("call-stage");
-  stageEl.classList.toggle("has-streams", hasStreams);
-  // Apply the saved stage height only when the stage mode changes (never on every 80 ms tick):
-  // per-tick layout measuring/rewriting made the call buttons jitter and swallow clicks.
-  const modeKey = hasStreams ? "s" : "v";
-  if (!stageResizing && stageEl.dataset.mode !== modeKey) {
+  stageEl.classList.toggle("has-streams", isWatching);
+  // Apply saved stage height only when mode changes (never per-tick, and ignored in chat-hidden mode).
+  const modeKey = isWatching ? "s" : "v";
+  if (!stageResizing && !chatHiddenInCall && stageEl.dataset.mode !== modeKey) {
     stageEl.dataset.mode = modeKey;
     const saved = Number(localStorage.getItem(`duolink.stageHeight.${modeKey}`) || "0");
     if (saved > 0) {
@@ -872,70 +911,53 @@ function renderCall(next) {
       stageEl.style.removeProperty("--stage-h");
     }
   }
+
   if (hasStreams) {
     ensureScreenSocket(c.screenUrl);
-    screenGrid.dataset.count = String(Math.min(streams.length, 6));
-    if (!streams.some((s) => s.streamId === focusedStreamId)) focusedStreamId = null;
-    const focused = focusedStreamId && streams.length > 1
-      ? streams.find((s) => s.streamId === focusedStreamId)
-      : null;
-    const sKey = streams.map((s) => `${s.streamId}:${s.width}x${s.height}@${s.fps}`).join("|")
-      + `|focus:${focused ? focused.streamId : ""}`;
-    if (screenGrid.dataset.key !== sKey) {
-      screenGrid.dataset.key = sKey;
-      // Close decoders for streams that stopped.
-      const alive = new Set(allStreams.map((s) => s.streamId));
-      for (const [sid, st] of streamDecoders.entries()) {
-        if (!alive.has(sid)) {
-          try { st.decoder?.close(); } catch {}
-          streamDecoders.delete(sid);
-        }
-      }
-      const tiles = streams.map((s) => buildStreamTile(
-        s,
-        Boolean(focused) && s.streamId === focused.streamId,
-        streams.length > 1,
-      ));
-      if (focused) {
-        const main = tiles.find((t) => t.classList.contains("is-focused"));
-        const rail = document.createElement("div");
-        rail.className = "screen-rail";
-        rail.append(...tiles.filter((t) => t !== main));
-        screenGrid.classList.add("is-focus");
-        screenGrid.replaceChildren(main, rail);
-      } else {
-        screenGrid.classList.remove("is-focus");
-        screenGrid.replaceChildren(...tiles);
+    // Close decoders for streams that stopped.
+    const alive = new Set(allStreams.map((s) => s.streamId));
+    for (const [sid, st] of streamDecoders.entries()) {
+      if (!alive.has(sid)) {
+        try { st.decoder?.close(); } catch {}
+        streamDecoders.delete(sid);
       }
     }
-    // Ask the sharer for a fresh keyframe when the pinned stream changes.
+  } else {
+    stopScreenPlayer();
+  }
+
+  if (isWatching && focused) {
+    screenGrid.dataset.count = "1";
+    const sKey = `${focused.streamId}:${focused.width}x${focused.height}@${focused.fps}`;
+    if (screenGrid.dataset.key !== sKey) {
+      screenGrid.dataset.key = sKey;
+      screenGrid.classList.remove("is-focus");
+      const mainTile = buildStreamTile(focused, true, true);
+      screenGrid.replaceChildren(mainTile);
+    }
     if (stageFullscreenId !== null) {
       const alive = streams.some((s) => s.streamId === stageFullscreenId);
       if (!alive) setStageFullscreen(null);
       for (const tile of screenGrid.querySelectorAll(".screen-tile")) {
-        tile.classList.toggle(
-          "is-fs",
-          tile.dataset.streamId === stageFullscreenId,
-        );
+        tile.classList.toggle("is-fs", tile.dataset.streamId === stageFullscreenId);
       }
     }
     layoutStreams();
-    // Ask the sharer for a fresh keyframe when the pinned stream changes.
-    const wantWatch = focused ? focused.id : null;
-    if (wantWatch !== watchedStreamId) {
-      watchedStreamId = wantWatch;
-      send("call_watch_screen", { id: wantWatch });
+    if (focused.id !== watchedStreamId) {
+      watchedStreamId = focused.id;
+      send("call_watch_screen", { id: focused.id });
     }
   } else {
-    screenGrid.dataset.key = "";
-    screenGrid.replaceChildren();
-    screenGrid.classList.remove("is-focus");
-    focusedStreamId = null;
+    if (stageFullscreenId !== null) setStageFullscreen(null);
+    if (screenGrid.dataset.key !== "") {
+      screenGrid.dataset.key = "";
+      screenGrid.replaceChildren();
+      screenGrid.classList.remove("is-focus");
+    }
     if (watchedStreamId !== null) {
       watchedStreamId = null;
       send("call_watch_screen", { id: null });
     }
-    stopScreenPlayer();
   }
 
   setToggleIcon("call-mute", c.muted, "#i-mic", "#i-mic-off",
@@ -947,13 +969,16 @@ function renderCall(next) {
   $("call-screen").classList.toggle("is-on", c.sharing);
   $("call-screen").setAttribute("aria-pressed", String(Boolean(c.sharing)));
 
-  // Flicker-free participant grid: only rebuild DOM when participant roster changes;
-  // update speaking glow, RTT, mute & LIVE badges in-place!
+  // Flicker-free unified 16:9 grid: participants + non-focused active stream preview tiles!
+  const previewStreams = hasStreams
+    ? streams.filter((s) => !focused || s.streamId !== focused.streamId)
+    : [];
   const grid = $("call-grid");
-  const rosterKey = c.participants.map((p) => `${p.id}:${p.name}:${p.isSelf}`).join("|");
+  const rosterKey = c.participants.map((p) => `${p.id}:${p.name}:${p.isSelf}`).join("|")
+    + "||" + previewStreams.map((s) => `${s.streamId}:${s.name}:${s.width}x${s.height}`).join("|");
   if (grid.dataset.key !== rosterKey) {
     grid.dataset.key = rosterKey;
-    grid.replaceChildren(...c.participants.map((p) => {
+    const nodes = c.participants.map((p) => {
       const card = document.createElement("div");
       card.className = "call-card";
       card.dataset.peerId = p.id;
@@ -975,7 +1000,44 @@ function renderCall(next) {
       const note = document.createElement("small");
       card.append(wrap, name, note);
       return card;
-    }));
+    });
+    for (const s of previewStreams) {
+      const card = document.createElement("div");
+      card.className = "call-card stream-preview-card";
+      card.dataset.streamId = s.streamId;
+      card.dataset.action = "watch_stream_tile";
+      card.dataset.stream = s.streamId;
+      card.title = pick("Нажмите, чтобы смотреть демонстрацию", "Click to watch stream");
+
+      const canvas = document.createElement("canvas");
+      canvas.dataset.streamId = s.streamId;
+      canvas.width = s.width || 1920;
+      canvas.height = s.height || 1080;
+
+      const scrim = document.createElement("div");
+      scrim.className = "stream-preview-scrim";
+      const meta = document.createElement("div");
+      meta.className = "stream-preview-meta";
+      const live = document.createElement("span");
+      live.className = "stream-live-pill";
+      live.textContent = "LIVE";
+      const nm = document.createElement("span");
+      nm.className = "stream-preview-name";
+      nm.textContent = s.isSelf ? `${s.name} (${tr("Вы")})` : s.name;
+      meta.append(live, nm);
+
+      const watchBtn = document.createElement("button");
+      watchBtn.type = "button";
+      watchBtn.className = "stream-watch-btn";
+      watchBtn.dataset.action = "watch_stream_tile";
+      watchBtn.dataset.stream = s.streamId;
+      watchBtn.textContent = pick("Смотреть", "Watch");
+
+      scrim.append(meta, watchBtn);
+      card.append(canvas, scrim);
+      nodes.push(card);
+    }
+    grid.replaceChildren(...nodes);
   }
   for (const p of c.participants) {
     const card = grid.querySelector(`.call-card[data-peer-id="${p.id}"]`);
@@ -1220,8 +1282,13 @@ let pickerRes = 1080;
 let pickerFps = 60;
 let peerMenuId = null;
 let screenVolPct = 100;
-/// Stream id currently pinned to the big view; other streams go to a side rail.
+/// Stream id currently watched in the big view above participants; null = unified 16:9 grid.
 let focusedStreamId = null;
+/// Whether the bottom participant strip under the big watched stream is collapsed.
+let stripCollapsed = false;
+/// Whether the chat underneath the call stage is hidden (full-stage Discord mode, friends rail stays visible).
+let chatHiddenInCall = false;
+let chatUnreadWhileHidden = false;
 /// Stream id the user last asked the backend to watch (to avoid IPC spam).
 let watchedStreamId = null;
 let pttDown = false;
@@ -1366,6 +1433,9 @@ function playStateSounds(prev, next) {
     const nextLast = next.messages.at(-1);
     if (nextLast && nextLast.id !== prevLast?.id && nextLast.senderName !== next.me?.name && nextLast.kind !== "call") {
       sfx.play("message");
+      if (chatHiddenInCall && next.call?.chatId === next.activeChat) {
+        chatUnreadWhileHidden = true;
+      }
     }
   }
 }
@@ -1639,12 +1709,26 @@ document.addEventListener("click", (e) => {
         $("screen-picker").close();
         break;
       case "tile_focus":
+      case "watch_stream_tile":
         focusedStreamId = b.dataset.stream || null;
         if (state) renderCall(state);
+        requestAnimationFrame(layoutStreams);
         break;
       case "tile_unfocus":
         focusedStreamId = null;
+        stripCollapsed = false;
         if (state) renderCall(state);
+        break;
+      case "toggle_participants_strip":
+        stripCollapsed = !stripCollapsed;
+        if (state) renderCall(state);
+        requestAnimationFrame(layoutStreams);
+        break;
+      case "call_toggle_chat":
+        chatHiddenInCall = !chatHiddenInCall;
+        if (!chatHiddenInCall) chatUnreadWhileHidden = false;
+        if (state) renderCall(state);
+        requestAnimationFrame(layoutStreams);
         break;
       case "tile_hide_preview":
         send("call_set_preview", { on: false });
@@ -1693,7 +1777,11 @@ document.addEventListener("click", (e) => {
       case "peer_menu_watch":
         if (peerMenuId) {
           const s = state?.call?.streams?.find((x) => x.id === peerMenuId);
-          if (s) setStageFullscreen(s.streamId);
+          if (s) {
+            focusedStreamId = s.streamId;
+            if (state) renderCall(state);
+            requestAnimationFrame(layoutStreams);
+          }
         }
         closePeerMenu();
         break;
@@ -1749,8 +1837,13 @@ document.addEventListener("click", (e) => {
   if (liveCard && liveCard.dataset.peerId) {
     const s = state?.call?.streams?.find((x) => x.id === liveCard.dataset.peerId);
     if (s) {
-      if (stageFullscreenId === s.streamId) setStageFullscreen(null);
-      else setStageFullscreen(s.streamId);
+      if (focusedStreamId !== s.streamId) {
+        focusedStreamId = s.streamId;
+        if (state) renderCall(state);
+        requestAnimationFrame(layoutStreams);
+      } else {
+        setStageFullscreen(s.streamId);
+      }
     }
     return;
   }
@@ -1762,24 +1855,8 @@ document.addEventListener("click", (e) => {
   }
 });
 
-// Click a screen tile to pin it to the big view (Discord-like); click the
-// pinned tile again to return to the grid. A short delay lets a double-click
-// reach the fullscreen handler instead of toggling the pin twice.
-let tileClickTimer = null;
-$("screen-grid").addEventListener("click", (e) => {
-  if (e.target.closest(".screen-bar")) return;
-  const tile = e.target.closest(".screen-tile");
-  if (!tile) return;
-  const sid = tile.dataset.streamId;
-  const count = (state?.call?.streams || [])
-    .filter((s) => !(s.isSelf && state.call.previewSelf === false)).length;
-  if (count < 2) return;
-  clearTimeout(tileClickTimer);
-  tileClickTimer = setTimeout(() => {
-    focusedStreamId = tile.classList.contains("is-focused") ? null : sid;
-    if (state) renderCall(state);
-  }, 200);
-});
+// Watching mode is entered via "Смотреть" on any stream preview tile in #call-grid,
+// exited via the collapse button or Esc, and expanded to fullscreen via double-click or button.
 
 // Fullscreen for a stream is handled by us, not by the browser API: WebView2
 // does not resize the native window for `requestFullscreen`, which left the
@@ -1933,12 +2010,17 @@ window.addEventListener("pointerup", () => {
   document.body.classList.remove("is-fs-panning");
 });
 
+// Keep the watched stream sized edge-to-edge in its exact native aspect ratio
+// whenever the window, stage resizer, participant strip, or chat visibility changes.
+if (typeof ResizeObserver !== "undefined") {
+  new ResizeObserver(() => layoutStreams()).observe($("screen-grid"));
+}
+
 // Double-click any screen tile to toggle true fullscreen (ignore bottom controls bar).
 $("screen-grid").addEventListener("dblclick", (e) => {
   if (e.target.closest(".screen-bar")) return;
   const tile = e.target.closest(".screen-tile");
   if (!tile) return;
-  clearTimeout(tileClickTimer);
   if (stageFullscreenId !== null) setStageFullscreen(null);
   else setStageFullscreen(tile.dataset.streamId);
 });
