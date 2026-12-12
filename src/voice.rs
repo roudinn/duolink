@@ -161,28 +161,40 @@ impl HighPass120 {
     }
 }
 
-/// Subtle high-shelf clarity filter (~3.2 kHz, +1.8 dB) used in Standard mode.
-struct ClarityShelf {
-    prev_x: f32,
-    prev_y: f32,
+/// Gentle 2nd-order Butterworth low-pass filter at 11 kHz (48 kHz sample rate).
+/// Removes high-frequency USB/headset preamp hiss (>11 kHz) without dulling speech consonants.
+struct LowPass11k {
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
 }
 
-impl ClarityShelf {
+impl LowPass11k {
     fn new() -> Self {
         Self {
-            prev_x: 0.0,
-            prev_y: 0.0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
         }
     }
 
     fn process(&mut self, samples: &mut [f32]) {
-        const ALPHA: f32 = 0.68;
+        // 2nd-order Butterworth LPF @ fc = 11000 Hz, fs = 48000 Hz
+        const B0: f32 = 0.25691;
+        const B1: f32 = 0.51383;
+        const B2: f32 = 0.25691;
+        const A1: f32 = -0.19582;
+        const A2: f32 = 0.22347;
         for s in samples.iter_mut() {
-            let x = *s;
-            let hp = ALPHA * (self.prev_y + x - self.prev_x);
-            self.prev_x = x;
-            self.prev_y = hp;
-            *s = x + hp * 0.20;
+            let x0 = *s;
+            let y0 = B0 * x0 + B1 * self.x1 + B2 * self.x2 - A1 * self.y1 - A2 * self.y2;
+            self.x2 = self.x1;
+            self.x1 = x0;
+            self.y2 = self.y1;
+            self.y1 = y0;
+            *s = y0;
         }
     }
 }
@@ -233,30 +245,26 @@ impl Biquad {
     }
 }
 
-/// Transparent, zero-artifact vocal polish active in `Strong` mode:
-/// subtle 3-band natural EQ (+1.2 dB warmth @ 160 Hz, -1.2 dB boxiness @ 380 Hz,
-/// +1.2 dB presence @ 3.0 kHz). No compressor or de-esser so voice never sounds robotic.
+/// Transparent, zero-hiss vocal polish active in `Strong` mode:
+/// subtle 2-band natural EQ (+1.0 dB warmth @ 160 Hz, -1.2 dB boxiness @ 380 Hz).
+/// No high-frequency boost so sibilants and preamp hiss are never accentuated.
 struct VoiceEnhancer {
     warmth: Biquad,
     mud_cut: Biquad,
-    presence: Biquad,
 }
 
 impl VoiceEnhancer {
     fn new() -> Self {
         Self {
-            warmth: Biquad::peaking(160.0, 0.80, 1.2),
+            warmth: Biquad::peaking(160.0, 0.80, 1.0),
             mud_cut: Biquad::peaking(380.0, 1.00, -1.2),
-            presence: Biquad::peaking(3000.0, 0.85, 1.2),
         }
     }
 
     fn process(&mut self, samples: &mut [f32]) {
         for s in samples.iter_mut() {
-            let mut x = self.warmth.tick(*s);
-            x = self.mud_cut.tick(x);
-            x = self.presence.tick(x);
-            *s = x;
+            let x = self.warmth.tick(*s);
+            *s = self.mud_cut.tick(x);
         }
     }
 }
@@ -414,12 +422,11 @@ impl ClickSuppressor {
 ///   while preserving natural speech endings via a 480 ms hangover + 160 ms smooth release.
 pub struct MicProcessor {
     hpf: HighPass120,
+    lpf: LowPass11k,
     declick: ClickSuppressor,
-    clarity: ClarityShelf,
     enhancer: VoiceEnhancer,
     echo: EchoSuppressor,
     rnnoise: Box<DenoiseState<'static>>,
-    rnnoise_stage2: Box<DenoiseState<'static>>,
     gate_gain: f32,
     vad_smooth: f32,
     speech_streak: u8,
@@ -433,12 +440,11 @@ impl MicProcessor {
     pub fn new() -> Self {
         Self {
             hpf: HighPass120::new(),
+            lpf: LowPass11k::new(),
             declick: ClickSuppressor::new(),
-            clarity: ClarityShelf::new(),
             enhancer: VoiceEnhancer::new(),
             echo: EchoSuppressor::new(),
             rnnoise: DenoiseState::new(),
-            rnnoise_stage2: DenoiseState::new(),
             gate_gain: 0.0,
             vad_smooth: 0.0,
             speech_streak: 0,
@@ -485,9 +491,9 @@ impl MicProcessor {
             self.declick.process(frame);
         }
 
-        // Neural noise suppression (48 kHz RNNoise):
-        // Strong runs a dual-stage RNNoise cascade (100% wet) + ClarityShelf so headset touches,
-        // keyboard clicks and background TikTok music/chatter are stripped before gating.
+        // Phase-pure neural noise suppression (48 kHz RNNoise):
+        // Single-stage 100% wet RNNoise + 11 kHz LPF eliminates the 10 ms comb-filter hiss/lisp
+        // that occurred when blending two out-of-phase RNNoise stages or dry+wet signals.
         let mut vad_prob = 1.0f32;
         if prefs.noise_mode != NoiseMode::Off {
             let mut scaled_in = [0.0f32; FRAME_10MS];
@@ -495,35 +501,11 @@ impl MicProcessor {
             for (dst, &src) in scaled_in.iter_mut().zip(frame.iter()) {
                 *dst = (src * 32767.0).clamp(-32768.0, 32767.0);
             }
-            let vad1 = self.rnnoise.process_frame(&mut stage1_out, &scaled_in);
-
-            if prefs.noise_mode == NoiseMode::Strong {
-                let mut stage2_out = [0.0f32; FRAME_10MS];
-                let vad2 = self.rnnoise_stage2.process_frame(&mut stage2_out, &stage1_out);
-                // Preserve Stage-1 VAD on quiet close-mic speech; use weighted agreement on noise.
-                vad_prob = if vad1 > 0.45 {
-                    vad1
-                } else {
-                    vad1 * 0.65 + vad2 * 0.35
-                };
-                // Blend the two denoisers smoothly instead of hard-switching per
-                // 10 ms frame: the switch produced audible clicks and "lisping"
-                // on consonants at speech onsets/offsets.
-                let blend = ((vad1 - 0.30) / 0.24).clamp(0.0, 1.0);
-                for ((dst, &s1), &s2) in frame
-                    .iter_mut()
-                    .zip(stage1_out.iter())
-                    .zip(stage2_out.iter())
-                {
-                    *dst = (s1 * blend + s2 * (1.0 - blend)) / 32767.0;
-                }
-            } else {
-                vad_prob = vad1;
-                for (dst, &src) in frame.iter_mut().zip(stage1_out.iter()) {
-                    *dst = (src / 32767.0) * 0.88 + (*dst) * 0.12;
-                }
-                self.clarity.process(frame);
+            vad_prob = self.rnnoise.process_frame(&mut stage1_out, &scaled_in);
+            for (dst, &src) in frame.iter_mut().zip(stage1_out.iter()) {
+                *dst = src / 32767.0;
             }
+            self.lpf.process(frame);
             let vad_alpha = if vad_prob > self.vad_smooth { 0.55 } else { 0.14 };
             self.vad_smooth += (vad_prob - self.vad_smooth) * vad_alpha;
         } else {

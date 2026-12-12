@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.34">
-  <script src="/i18n.js?v=1.16.34" defer></script>
-  <script src="/sounds.js?v=1.16.34" defer></script>
-  <script src="/app.js?v=1.16.34" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.35">
+  <script src="/i18n.js?v=1.16.35" defer></script>
+  <script src="/sounds.js?v=1.16.35" defer></script>
+  <script src="/app.js?v=1.16.35" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -36,6 +36,10 @@
     <symbol id="i-expand" viewBox="0 0 24 24"><path d="M15 3h6v6m0-6-7 7M9 21H3v-6m0 6 7-7"/></symbol>
     <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M21 3h-6m6 0-7 7M3 21h6m-6 0 7-7"/></symbol>
     <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M10.6 5.1A9.9 9.9 0 0 1 12 5c5.4 0 9 4.7 9 7a11 11 0 0 1-2.4 3.4M6.3 6.4A11.6 11.6 0 0 0 3 12c0 2.3 3.6 7 9 7a9.7 9.7 0 0 0 4-.9M3 3l18 18M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4zM15.5 8.5a5 5 0 0 1 0 7M19 5a9 9 0 0 1 0 14"/></symbol>
+    <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4zM22 9l-6 6M16 9l6 6"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-exit-fs" viewBox="0 0 24 24"><path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/></symbol>
   </svg>
 
   <header class="bar">
@@ -90,7 +94,7 @@
 
         <div class="panel-foot">
           <form id="add-form" class="inline-form">
-            <input id="add-input" class="field" placeholder="ник#0000 или DLF-…" autocomplete="off" spellcheck="false" maxlength="200" aria-label="Ник с тегом или код друга">
+            <input id="add-input" class="field" placeholder="Добавить друга: ник#0000" autocomplete="off" spellcheck="false" maxlength="200" aria-label="Ник с тегом или код друга">
             <button type="submit" id="add-button" class="round add-btn" title="Добавить друга" aria-label="Добавить друга"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
           </form>
           <button type="button" id="me-chip" class="me-chip" data-action="copy_handle" title="Скопировать свой ник">
@@ -208,7 +212,7 @@
           <form id="guest-form" class="card">
             <label for="guest-code" class="field-label">Код сессии</label>
             <div class="field-wrap">
-              <input id="guest-code" class="field mono" placeholder="DL2-…" autocomplete="off" spellcheck="false" maxlength="256" aria-describedby="guest-result">
+              <input id="guest-code" class="field mono" placeholder="Вставьте код сессии…" autocomplete="off" spellcheck="false" maxlength="256" aria-describedby="guest-result">
               <button type="button" class="inner" data-action="paste" aria-label="Вставить код" title="Вставить код"><svg aria-hidden="true"><use href="#i-paste"/></svg></button>
             </div>
             <button type="submit" class="btn block">Подключиться</button>

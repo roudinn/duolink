@@ -715,21 +715,10 @@ function buildStreamTile(s, isFocused, canFocus = true) {
   lbl.append(who, meta);
   bar.append(lbl);
 
-  if (!s.isSelf) {
-    const vol = document.createElement("input");
-    vol.type = "range";
-    vol.min = "0";
-    vol.max = "200";
-    vol.value = String(screenVolPct);
-    vol.className = "tile-vol";
-    vol.title = tr("Громкость демки");
-    bar.append(vol);
-  }
-
-  const btn = (action, icon, title, extra = "") => {
+  const btn = (action, icon, title, extraClass = "") => {
     const b = document.createElement("button");
     b.type = "button";
-    b.className = "tile-btn";
+    b.className = extraClass ? `tile-btn ${extraClass}` : "tile-btn";
     b.dataset.action = action;
     b.dataset.stream = s.streamId;
     b.title = title;
@@ -738,15 +727,46 @@ function buildStreamTile(s, isFocused, canFocus = true) {
     return b;
   };
 
+  if (!s.isSelf) {
+    const volWrap = document.createElement("div");
+    volWrap.className = "tile-vol-wrap";
+    const muteBtn = btn("tile_vol_mute", screenVolPct === 0 ? "i-volume-off" : "i-volume", tr("Звук демки"));
+    muteBtn.classList.add("tile-vol-btn");
+    const vol = document.createElement("input");
+    vol.type = "range";
+    vol.min = "0";
+    vol.max = "200";
+    vol.value = String(screenVolPct);
+    vol.className = "tile-vol";
+    vol.title = tr("Громкость демки");
+    volWrap.append(muteBtn, vol);
+    bar.append(volWrap);
+  }
+
+  // Fullscreen-only zoom controls (-, 100%, +); mouse wheel also zooms smoothly 1x..4x.
+  const zoomGroup = document.createElement("div");
+  zoomGroup.className = "tile-zoom-group fs-only";
+  const zOut = btn("tile_zoom_out", "i-minus", pick("Отдалить", "Zoom out"));
+  const zVal = document.createElement("button");
+  zVal.type = "button";
+  zVal.className = "tile-zoom-val";
+  zVal.dataset.action = "tile_zoom_reset";
+  zVal.title = pick("Сбросить масштаб (0)", "Reset zoom (0)");
+  zVal.textContent = "100%";
+  const zIn = btn("tile_zoom_in", "i-plus", pick("Приблизить", "Zoom in"));
+  zoomGroup.append(zOut, zVal, zIn);
+  bar.append(zoomGroup);
+
   if (canFocus) {
     if (isFocused) {
-      bar.append(btn("tile_unfocus", "i-collapse", tr("Вернуть сетку")));
+      bar.append(btn("tile_unfocus", "i-collapse", tr("Вернуть сетку"), "fs-hide"));
     } else {
-      bar.append(btn("tile_focus", "i-expand", tr("Увеличить")));
+      bar.append(btn("tile_focus", "i-expand", tr("Увеличить"), "fs-hide"));
     }
   }
-  bar.append(btn("tile_fullscreen", "i-fullscreen", tr("На весь экран")));
-  if (s.isSelf) bar.append(btn("tile_hide_preview", "i-eye-off", tr("Скрыть свой превью")));
+  bar.append(btn("tile_fullscreen", "i-fullscreen", tr("На весь экран"), "fs-hide"));
+  bar.append(btn("tile_fullscreen", "i-exit-fs", pick("Выйти из полноэкранного режима (Esc)", "Exit fullscreen (Esc)"), "fs-only"));
+  if (s.isSelf) bar.append(btn("tile_hide_preview", "i-eye-off", tr("Скрыть свой превью"), "fs-hide"));
 
   tile.append(canvas, bar);
   return tile;
@@ -1638,6 +1658,20 @@ document.addEventListener("click", (e) => {
         else if (tile) setStageFullscreen(tile.dataset.streamId);
         break;
       }
+      case "tile_vol_mute": {
+        if (screenVolPct > 0) {
+          lastScreenVolPct = screenVolPct;
+          screenVolPct = 0;
+        } else {
+          screenVolPct = lastScreenVolPct || 100;
+        }
+        send("call_screen_volume", { volume: screenVolPct / 100 });
+        syncStreamVolUI();
+        break;
+      }
+      case "tile_zoom_in": setFsZoom(fsZoom + 0.35); break;
+      case "tile_zoom_out": setFsZoom(fsZoom - 0.35); break;
+      case "tile_zoom_reset": setFsZoom(1); break;
       case "watch_screen":
         send("call_watch_screen", { id: id || null });
         break;
@@ -1714,10 +1748,9 @@ document.addEventListener("click", (e) => {
   const liveCard = e.target.closest(".call-card[data-sharing='1']");
   if (liveCard && liveCard.dataset.peerId) {
     const s = state?.call?.streams?.find((x) => x.id === liveCard.dataset.peerId);
-    const tile = s && document.querySelector(`.screen-tile[data-stream-id="${s.streamId}"]`);
-    if (tile) {
-      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-      else tile.requestFullscreen?.().catch(() => {});
+    if (s) {
+      if (stageFullscreenId === s.streamId) setStageFullscreen(null);
+      else setStageFullscreen(s.streamId);
     }
     return;
   }
@@ -1752,35 +1785,152 @@ $("screen-grid").addEventListener("click", (e) => {
 // does not resize the native window for `requestFullscreen`, which left the
 // window frame, the top bar and the taskbar visible around the video.
 let stageFullscreenId = null;
+let fsZoom = 1;
+let fsPanX = 0;
+let fsPanY = 0;
+let fsHudTimer = null;
+let fsPanning = false;
+let fsPanStartX = 0;
+let fsPanStartY = 0;
+let fsPanOrigX = 0;
+let fsPanOrigY = 0;
+let lastScreenVolPct = 100;
+
+function syncStreamVolUI() {
+  const icon = screenVolPct === 0 ? "#i-volume-off" : "#i-volume";
+  for (const inp of document.querySelectorAll(".tile-vol")) inp.value = String(screenVolPct);
+  for (const use of document.querySelectorAll(".tile-vol-btn use")) use.setAttribute("href", icon);
+}
+
+function showFsHud() {
+  if (stageFullscreenId === null) return;
+  document.body.classList.add("is-fs-hud");
+  clearTimeout(fsHudTimer);
+  fsHudTimer = setTimeout(() => {
+    if (stageFullscreenId === null) return;
+    if (document.querySelector(".screen-tile.is-fs .screen-bar:hover")) return;
+    document.body.classList.remove("is-fs-hud");
+  }, 2400);
+}
+
+function applyFsTransform() {
+  const tile = document.querySelector(".screen-tile.is-fs");
+  const canvas = tile?.querySelector("canvas");
+  if (!canvas) return;
+  if (fsZoom <= 1.01) {
+    fsZoom = 1;
+    fsPanX = 0;
+    fsPanY = 0;
+    canvas.style.transform = "";
+  } else {
+    const maxX = (window.innerWidth * (fsZoom - 1)) / 2;
+    const maxY = (window.innerHeight * (fsZoom - 1)) / 2;
+    fsPanX = Math.max(-maxX, Math.min(maxX, fsPanX));
+    fsPanY = Math.max(-maxY, Math.min(maxY, fsPanY));
+    canvas.style.transform = `translate(${Math.round(fsPanX)}px, ${Math.round(fsPanY)}px) scale(${fsZoom.toFixed(3)})`;
+  }
+  document.body.classList.toggle("is-fs-zoomed", fsZoom > 1.01);
+  const lbl = tile.querySelector(".tile-zoom-val");
+  if (lbl) lbl.textContent = `${Math.round(fsZoom * 100)}%`;
+}
+
+function setFsZoom(nextZoom, pivotX = window.innerWidth / 2, pivotY = window.innerHeight / 2) {
+  if (stageFullscreenId === null) return;
+  const clamped = Math.max(1, Math.min(4, nextZoom));
+  if (clamped <= 1.01) {
+    fsZoom = 1;
+    fsPanX = 0;
+    fsPanY = 0;
+  } else {
+    const cx = pivotX - window.innerWidth / 2;
+    const cy = pivotY - window.innerHeight / 2;
+    const ratio = clamped / fsZoom;
+    fsPanX = cx - (cx - fsPanX) * ratio;
+    fsPanY = cy - (cy - fsPanY) * ratio;
+    fsZoom = clamped;
+  }
+  applyFsTransform();
+  showFsHud();
+}
 
 function setStageFullscreen(streamId) {
   const body = document.body;
   if (!streamId) {
     if (stageFullscreenId === null) return;
+    const prevCanvas = document.querySelector(".screen-tile.is-fs canvas");
+    if (prevCanvas) prevCanvas.style.transform = "";
     stageFullscreenId = null;
-    body.classList.remove("is-stage-fullscreen");
+    fsZoom = 1;
+    fsPanX = 0;
+    fsPanY = 0;
+    fsPanning = false;
+    clearTimeout(fsHudTimer);
+    body.classList.remove("is-stage-fullscreen", "is-fs-hud", "is-fs-zoomed", "is-fs-panning");
     body.removeAttribute("data-fs-tile");
     send("set_fullscreen", { on: false });
     if (state) renderCall(state);
     return;
   }
   stageFullscreenId = streamId;
+  fsZoom = 1;
+  fsPanX = 0;
+  fsPanY = 0;
   body.classList.add("is-stage-fullscreen");
   body.dataset.fsTile = streamId;
   send("set_fullscreen", { on: true });
   if (state) renderCall(state);
+  applyFsTransform();
+  showFsHud();
 }
 
-// Escape returns from fullscreen first, then from the pinned stream.
+// Escape resets zoom first, then exits fullscreen, then unpins stream. '0' resets zoom.
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape" || bindingHotkeyId) return;
+  if (bindingHotkeyId) return;
+  if (stageFullscreenId !== null && e.key === "0" && !e.target.closest("input, textarea")) {
+    setFsZoom(1);
+    return;
+  }
+  if (e.key !== "Escape") return;
   if (stageFullscreenId !== null) {
-    setStageFullscreen(null);
+    if (fsZoom > 1.01) setFsZoom(1);
+    else setStageFullscreen(null);
     return;
   }
   if (!focusedStreamId) return;
   focusedStreamId = null;
   if (state) renderCall(state);
+});
+
+// Mouse wheel zoom (1x..4x) + drag-to-pan + auto-hiding HUD in fullscreen (Discord-like).
+window.addEventListener("mousemove", () => {
+  if (stageFullscreenId !== null) showFsHud();
+});
+$("screen-grid").addEventListener("wheel", (e) => {
+  if (stageFullscreenId === null) return;
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+  setFsZoom(fsZoom * factor, e.clientX, e.clientY);
+}, { passive: false });
+$("screen-grid").addEventListener("pointerdown", (e) => {
+  if (stageFullscreenId === null || fsZoom <= 1.01 || e.button !== 0) return;
+  if (e.target.closest(".screen-bar")) return;
+  fsPanning = true;
+  fsPanStartX = e.clientX;
+  fsPanStartY = e.clientY;
+  fsPanOrigX = fsPanX;
+  fsPanOrigY = fsPanY;
+  document.body.classList.add("is-fs-panning");
+});
+window.addEventListener("pointermove", (e) => {
+  if (!fsPanning) return;
+  fsPanX = fsPanOrigX + (e.clientX - fsPanStartX);
+  fsPanY = fsPanOrigY + (e.clientY - fsPanStartY);
+  applyFsTransform();
+});
+window.addEventListener("pointerup", () => {
+  if (!fsPanning) return;
+  fsPanning = false;
+  document.body.classList.remove("is-fs-panning");
 });
 
 // Double-click any screen tile to toggle true fullscreen (ignore bottom controls bar).
@@ -1795,7 +1945,9 @@ $("screen-grid").addEventListener("dblclick", (e) => {
 $("screen-grid").addEventListener("input", (e) => {
   if (e.target.classList.contains("tile-vol")) {
     screenVolPct = Number(e.target.value);
+    if (screenVolPct > 0) lastScreenVolPct = screenVolPct;
     send("call_screen_volume", { volume: screenVolPct / 100 });
+    syncStreamVolUI();
   }
 });
 
