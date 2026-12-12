@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.37";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.37";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.38";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.38";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -274,16 +274,22 @@ enum Action {
     Wake,
     SetDiscord { on: bool },
     SetSounds { on: bool },
+    SetDnd { on: bool },
+    SetAvatar { data_b64: String },
     SetAutostart { on: bool },
     SetLanguage { lang: String },
     OpenChat { chat_id: String },
     CloseChat,
-    SendMessage { chat_id: String, body: String },
+    SendMessage { chat_id: String, body: String, #[serde(default)] reply_to: Option<String> },
+    EditMessage { chat_id: String, id: String, body: String },
+    DeleteMessage { chat_id: String, id: String },
+    ToggleReaction { chat_id: String, id: String, emoji: String },
     SendTyping { chat_id: String },
     SendFile { chat_id: String, name: String, mime: String, data_b64: String },
     CreateGroup { name: String, members: Vec<String> },
     LeaveGroup { group_id: String },
     CallStart { chat_id: String },
+    CallInvitePeer { id: String },
     AcceptCall { chat_id: String },
     DeclineCall { chat_id: String },
     CallLeave,
@@ -504,6 +510,7 @@ struct IncomingCallView {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MeView {
+    id: String,
     name: String,
     tag: String,
     chosen: bool,
@@ -732,6 +739,8 @@ struct App {
     /// Discord status switch; `None` when this build has no Discord application.
     discord: Option<bool>,
     sounds: bool,
+    dnd: bool,
+    avatars: HashMap<String, String>,
     autostart: bool,
     network: Option<&'static str>,
     me: MeView,
@@ -887,9 +896,11 @@ impl App {
             update: update::Status::Idle,
             discord: presence.as_ref().map(|_| discord_pref(&data)),
             sounds: sounds_pref(&data),
+            dnd: dnd_pref(&data),
+            avatars: load_avatar_index(&data),
             autostart: crate::platform::autostart_enabled(),
             network: None,
-            me: MeView { name: String::new(), tag: String::new(), chosen: false },
+            me: MeView { id: String::new(), name: String::new(), tag: String::new(), chosen: false },
             friends: Vec::new(),
             groups: Vec::new(),
             active_chat: None,
@@ -1028,12 +1039,13 @@ impl App {
 
     /// Mirrors identity, friends, groups, and active chat into the serialized state.
     fn sync(&mut self) {
+        let my_id = friends::short_id(&self.identity.public);
         self.me = MeView {
+            id: my_id.clone(),
             name: self.identity.name.clone(),
             tag: friends::tag_label(&self.identity.name, &self.identity.public),
             chosen: self.identity.chosen,
         };
-        let my_id = friends::short_id(&self.identity.public);
         let summaries = self.chat.summaries(&my_id);
         let online = self
             .mesh
@@ -1095,7 +1107,7 @@ impl App {
             .collect();
 
         if let Some(cid) = &self.active_chat {
-            self.messages = self.chat.messages(cid, 150);
+            self.messages = self.chat.messages_for_user(cid, 150, &my_id);
             let now = Instant::now();
             self.typing = self
                 .typing_map
@@ -1784,6 +1796,7 @@ impl App {
                     kind: "text".into(),
                     body,
                     meta: None,
+                    ..Default::default()
                 };
                 if self.chat.insert_message(&msg).unwrap_or(false) {
                     self.message_arrived(&cid, at);
@@ -1840,6 +1853,7 @@ impl App {
                         kind: "text".into(),
                         body,
                         meta: None,
+                        ..Default::default()
                     };
                     if self.chat.insert_message(&msg).unwrap_or(false) {
                         self.message_arrived(&cid, at);
@@ -1899,6 +1913,7 @@ impl App {
                             kind: "call".into(),
                             body: format!("{who} начал звонок"),
                             meta: Some(cid.clone()),
+                            ..Default::default()
                         };
                         let _ = self.chat.insert_message(&msg);
                         self.incoming_call = Some(IncomingCallView {
@@ -1951,7 +1966,7 @@ impl App {
     }
 
     fn maybe_notify(&mut self, title: &str, body: &str) {
-        if self.window_focused {
+        if self.window_focused || self.dnd {
             return;
         }
         self.flash_taskbar = true;
@@ -1966,10 +1981,10 @@ impl App {
         if self.ui_visible() && self.active_chat.as_deref() == Some(cid) {
             self.chat.mark_read(cid, ts);
         } else {
-            if !self.ui_visible() && self.sounds {
+            if !self.ui_visible() && self.sounds && !self.dnd {
                 crate::audio::play_chime();
             }
-            if !self.window_focused {
+            if !self.window_focused && !self.dnd {
                 let latest = self.chat.messages(cid, 1).pop();
                 let title = latest
                     .as_ref()
@@ -2046,14 +2061,40 @@ impl App {
                 if !on && let Some(presence) = &self.presence {
                     presence.set(PresenceStatus::Off);
                 }
-                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds).is_err() {
+                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd).is_err() {
                     toast(view, "Не удалось сохранить настройку Discord.")?;
                 }
             }
             Action::SetSounds { on } => {
                 self.sounds = on;
-                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds).is_err() {
+                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd).is_err() {
                     toast(view, "Не удалось сохранить настройку звуков.")?;
+                }
+            }
+            Action::SetDnd { on } => {
+                self.dnd = on;
+                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd).is_err() {
+                    toast(view, "Не удалось сохранить статус.")?;
+                }
+            }
+            Action::SetAvatar { data_b64 } => {
+                let my_id = friends::short_id(&self.identity.public);
+                if data_b64.is_empty() {
+                    let _ = fs::remove_file(self.data.join("avatars").join(format!("{my_id}.img")));
+                    self.avatars.remove(&my_id);
+                } else {
+                    use base64::engine::general_purpose::STANDARD;
+                    if let Ok(bytes) = STANDARD.decode(data_b64.as_bytes())
+                        && bytes.len() <= 96 * 1024
+                        && let Some(ver) = save_avatar_bytes(&self.data, &my_id, &bytes)
+                    {
+                        self.avatars.insert(my_id, ver);
+                    }
+                }
+                if let Some(mesh) = &self.mesh {
+                    for peer in mesh.online_peers() {
+                        mesh.send_packet(peer, MeshPacket::Avatar { data_b64: data_b64.clone() });
+                    }
                 }
             }
             Action::SetAutostart { on } => match crate::platform::set_autostart(on) {
@@ -2247,13 +2288,14 @@ impl App {
                 self.active_chat = None;
                 self.messages.clear();
             }
-            Action::SendMessage { chat_id, body } if self.identity.chosen => {
+            Action::SendMessage { chat_id, body, reply_to } if self.identity.chosen => {
                 let body = body.trim().to_string();
                 // Count characters, not UTF-8 bytes: 2000 Cyrillic characters
                 // are a valid 4000-byte message and must not be dropped.
                 if !body.is_empty() && body.chars().count() <= 4000 {
                     let id = Uuid::new_v4().simple().to_string();
                     let ts = friends::now();
+                    let reply_clean = reply_to.filter(|r| !r.is_empty());
                     let msg = ChatMessage {
                         id: id.clone(),
                         chat_id: chat_id.clone(),
@@ -2263,6 +2305,8 @@ impl App {
                         kind: "text".into(),
                         body: body.clone(),
                         meta: None,
+                        reply_to: reply_clean.clone(),
+                        ..Default::default()
                     };
                     let _ = self.chat.insert_message(&msg);
                     self.chat.mark_read(&chat_id, ts);
@@ -2276,6 +2320,7 @@ impl App {
                                     chat_id: chat_id.clone(),
                                     body: body.clone(),
                                     ts,
+                                    reply_to: reply_clean.clone(),
                                 },
                             )
                         });
@@ -2301,6 +2346,67 @@ impl App {
                                 );
                             }
                             self.knock_peer(peer, None, None);
+                        }
+                    }
+                    self.sync();
+                }
+            }
+            Action::EditMessage { chat_id, id, body } if self.identity.chosen => {
+                let body = body.trim().to_string();
+                let my_id = friends::short_id(&self.identity.public);
+                if !body.is_empty()
+                    && body.chars().count() <= 4000
+                    && self.chat.edit_message(&id, &my_id, &body).unwrap_or(false)
+                {
+                    if let Some(mesh) = &self.mesh {
+                        for peer in self.chat_recipients(&chat_id) {
+                            mesh.send_packet(
+                                peer,
+                                MeshPacket::ChatEdit {
+                                    id: id.clone(),
+                                    chat_id: chat_id.clone(),
+                                    body: body.clone(),
+                                },
+                            );
+                        }
+                    }
+                    self.sync();
+                }
+            }
+            Action::DeleteMessage { chat_id, id } if self.identity.chosen => {
+                let my_id = friends::short_id(&self.identity.public);
+                if self.chat.delete_message(&id, &my_id).unwrap_or(false) {
+                    if let Some(mesh) = &self.mesh {
+                        for peer in self.chat_recipients(&chat_id) {
+                            mesh.send_packet(
+                                peer,
+                                MeshPacket::ChatDelete {
+                                    id: id.clone(),
+                                    chat_id: chat_id.clone(),
+                                },
+                            );
+                        }
+                    }
+                    self.sync();
+                }
+            }
+            Action::ToggleReaction { chat_id, id, emoji } if self.identity.chosen => {
+                let my_id = friends::short_id(&self.identity.public);
+                if !emoji.is_empty()
+                    && emoji.chars().count() <= 8
+                    && let Ok(on) = self.chat.toggle_reaction(&id, &my_id, &emoji)
+                {
+                    if let Some(mesh) = &self.mesh {
+                        for peer in self.chat_recipients(&chat_id) {
+                            mesh.send_packet(
+                                peer,
+                                MeshPacket::ChatReact {
+                                    id: id.clone(),
+                                    chat_id: chat_id.clone(),
+                                    emoji: emoji.clone(),
+                                    on,
+                                },
+                            );
                         }
                     }
                     self.sync();
@@ -2339,6 +2445,7 @@ impl App {
                             kind: if is_img { "image" } else { "file" }.into(),
                             body: name.clone(),
                             meta: Some(stored_name),
+                            ..Default::default()
                         };
                         let _ = self.chat.insert_message(&msg);
                         self.chat.mark_read(&chat_id, ts);
@@ -2434,6 +2541,104 @@ impl App {
             }
             Action::CallStart { chat_id } if self.identity.chosen => {
                 self.start_call(chat_id, view)?;
+            }
+            Action::CallInvitePeer { id } if self.identity.chosen => {
+                if let Some((friend, new_key)) = self.friend(&id)
+                    && let Some(call_snapshot) = self.active_call.as_ref().map(|c| {
+                        (c.call_id.clone(), c.chat_id.clone(), c.peers.keys().copied().collect::<Vec<_>>())
+                    })
+                {
+                    let (call_id, current_chat_id, current_peers) = call_snapshot;
+                    let new_b64 = URL_SAFE_NO_PAD.encode(new_key);
+                    let target_chat_id = if let Some(gid) = current_chat_id.strip_prefix("grp:") {
+                        if let Some(mut grp) = self.chat.group(gid) {
+                            if !grp.members.contains(&new_b64) {
+                                grp.members.push(new_b64.clone());
+                                let _ = self.chat.upsert_group(&grp);
+                                let invite = Message::GroupInvite {
+                                    group_id: grp.id.clone(),
+                                    name: grp.name.clone(),
+                                    key: grp.key_b64(),
+                                    members: grp.members.clone(),
+                                };
+                                for k in grp.member_keys() {
+                                    if k != self.identity.public {
+                                        self.tell(&k, &invite);
+                                    }
+                                }
+                            }
+                        }
+                        current_chat_id.clone()
+                    } else {
+                        // Seamlessly upgrade 1-on-1 DM call to a group call without dropping VoiceEngine!
+                        let mut member_keys = vec![self.identity.public];
+                        if let Some(dm_short) = current_chat_id.strip_prefix("dm:")
+                            && let Some((_, k)) = self.friend(dm_short)
+                        {
+                            member_keys.push(k);
+                        }
+                        for k in &current_peers {
+                            if !member_keys.contains(k) {
+                                member_keys.push(*k);
+                            }
+                        }
+                        if !member_keys.contains(&new_key) {
+                            member_keys.push(new_key);
+                        }
+                        let mut names: Vec<String> = member_keys
+                            .iter()
+                            .filter(|k| **k != self.identity.public)
+                            .map(|k| self.peer_name(k))
+                            .collect();
+                        names.truncate(3);
+                        let gname = names.join(", ");
+                        let mut key = [0u8; 32];
+                        rand::thread_rng().fill_bytes(&mut key);
+                        let grp = Group {
+                            id: Uuid::new_v4().simple().to_string()[..12].to_string(),
+                            name: if gname.is_empty() { friend.name.clone() } else { gname },
+                            key,
+                            members: member_keys.iter().map(|k| URL_SAFE_NO_PAD.encode(k)).collect(),
+                            created_at: friends::now(),
+                        };
+                        let gcid = grp.chat_id();
+                        let _ = self.chat.upsert_group(&grp);
+                        let invite = Message::GroupInvite {
+                            group_id: grp.id.clone(),
+                            name: grp.name.clone(),
+                            key: grp.key_b64(),
+                            members: grp.members.clone(),
+                        };
+                        for k in &member_keys {
+                            if *k != self.identity.public {
+                                self.tell(k, &invite);
+                            }
+                        }
+                        if let Some(call) = self.active_call.as_mut() {
+                            call.chat_id = gcid.clone();
+                            call.title = grp.name.clone();
+                        }
+                        self.active_chat = Some(gcid.clone());
+                        gcid
+                    };
+
+                    if let Some(call) = self.active_call.as_mut() {
+                        call.ringing_peers.insert(new_key);
+                        call.started_at = Instant::now();
+                    }
+                    if let Some(mesh) = &self.mesh {
+                        mesh.send_packet(
+                            new_key,
+                            MeshPacket::CallJoin {
+                                call_id: call_id.clone(),
+                                chat_id: target_chat_id.clone(),
+                            },
+                        );
+                    }
+                    self.knock_peer(new_key, Some(call_id), Some(target_chat_id));
+                    self.sync();
+                    toast(view, &format!("Зовём {} в звонок…", friend.name))?;
+                }
             }
             Action::AcceptCall { chat_id } if self.identity.chosen => {
                 self.incoming_call = None;
@@ -2958,6 +3163,12 @@ impl App {
                         let dm = dm_chat_id(&peer);
                         let after = self.chat.latest_ts(&dm).saturating_sub(60);
                         mesh.send_packet(peer, MeshPacket::SyncReq { chat_id: dm, after_ts: after });
+                        // Share our custom avatar (if set) on P2P connect.
+                        let my_id = friends::short_id(&self.identity.public);
+                        if let Ok(bytes) = fs::read(self.data.join("avatars").join(format!("{my_id}.img"))) {
+                            use base64::engine::general_purpose::STANDARD;
+                            mesh.send_packet(peer, MeshPacket::Avatar { data_b64: STANDARD.encode(bytes) });
+                        }
                         for g in self.chat.groups() {
                             if g.member_keys().contains(&peer) {
                                 let cid = g.chat_id();
@@ -3002,7 +3213,7 @@ impl App {
                             continue;
                         }
                         match packet {
-                            MeshPacket::Chat { id, chat_id, body, ts } => {
+                            MeshPacket::Chat { id, chat_id, body, ts, reply_to } => {
                                 let Some(cid) = self.incoming_chat_id(&chat_id, &from) else {
                                     continue;
                                 };
@@ -3015,11 +3226,68 @@ impl App {
                                     kind: "text".into(),
                                     body,
                                     meta: None,
+                                    reply_to,
+                                    ..Default::default()
                                 };
                                 if self.chat.insert_message(&msg).unwrap_or(false) {
                                     self.message_arrived(&cid, ts);
                                     friends_dirty = true;
                                     structural = true;
+                                }
+                            }
+                            MeshPacket::ChatEdit { id, chat_id, body } => {
+                                if self.incoming_chat_id(&chat_id, &from).is_some()
+                                    && !body.trim().is_empty()
+                                    && body.chars().count() <= 4000
+                                    && self
+                                        .chat
+                                        .edit_message(&id, &friends::short_id(&from), body.trim())
+                                        .unwrap_or(false)
+                                {
+                                    friends_dirty = true;
+                                    structural = true;
+                                }
+                            }
+                            MeshPacket::ChatDelete { id, chat_id } => {
+                                if self.incoming_chat_id(&chat_id, &from).is_some()
+                                    && self
+                                        .chat
+                                        .delete_message(&id, &friends::short_id(&from))
+                                        .unwrap_or(false)
+                                {
+                                    friends_dirty = true;
+                                    structural = true;
+                                }
+                            }
+                            MeshPacket::ChatReact { id, chat_id, emoji, on } => {
+                                if self.incoming_chat_id(&chat_id, &from).is_some()
+                                    && !emoji.is_empty()
+                                    && emoji.chars().count() <= 8
+                                    && self
+                                        .chat
+                                        .set_reaction(&id, &friends::short_id(&from), &emoji, on)
+                                        .unwrap_or(false)
+                                {
+                                    friends_dirty = true;
+                                    structural = true;
+                                }
+                            }
+                            MeshPacket::Avatar { data_b64 } => {
+                                let sid = friends::short_id(&from);
+                                if data_b64.is_empty() {
+                                    let _ = fs::remove_file(self.data.join("avatars").join(format!("{sid}.img")));
+                                    if self.avatars.remove(&sid).is_some() {
+                                        structural = true;
+                                    }
+                                } else {
+                                    use base64::engine::general_purpose::STANDARD;
+                                    if let Ok(bytes) = STANDARD.decode(data_b64.as_bytes())
+                                        && bytes.len() <= 96 * 1024
+                                        && let Some(ver) = save_avatar_bytes(&self.data, &sid, &bytes)
+                                    {
+                                        self.avatars.insert(sid, ver);
+                                        structural = true;
+                                    }
                                 }
                             }
                             MeshPacket::File { id, chat_id, name, mime, ts, data_b64 } => {
@@ -3047,6 +3315,7 @@ impl App {
                                             kind: if mime.starts_with("image/") { "image" } else { "file" }.into(),
                                             body: name,
                                             meta: Some(stored),
+                                            ..Default::default()
                                         };
                                         if self.chat.insert_message(&msg).unwrap_or(false) {
                                             self.message_arrived(&cid, ts);
@@ -3073,6 +3342,8 @@ impl App {
                                         kind: m.kind,
                                         body: m.body,
                                         meta: m.meta,
+                                        reply_to: m.reply_to,
+                                        edited: m.edited,
                                     })
                                     .collect();
                                 if !list.is_empty() {
@@ -3100,6 +3371,9 @@ impl App {
                                         kind: m.kind,
                                         body: m.body,
                                         meta: m.meta,
+                                        reply_to: m.reply_to,
+                                        edited: m.edited,
+                                        reactions: Vec::new(),
                                     };
                                     added |= self.chat.insert_message(&msg).unwrap_or(false);
                                 }
@@ -3471,7 +3745,29 @@ fn open_or_toast(view: &WebView, target: &OsStr) -> Result<()> {
     Ok(())
 }
 
-fn asset(path: &str, attachments: &Path) -> Response<Cow<'static, [u8]>> {
+fn asset(path: &str, attachments: &Path, avatars: &Path) -> Response<Cow<'static, [u8]>> {
+    if let Some(id) = path.strip_prefix("/av/") {
+        if !id.is_empty()
+            && id.len() <= 32
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && let Ok(bytes) = fs::read(avatars.join(format!("{id}.img")))
+        {
+            let ct = if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+                "image/webp"
+            } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            return Response::builder()
+                .header("Content-Type", ct)
+                .header("Cache-Control", "no-store")
+                .header("X-Content-Type-Options", "nosniff")
+                .body(Cow::Owned(bytes))
+                .unwrap();
+        }
+        return Response::builder().status(404).body(Cow::Borrowed(&[][..])).unwrap();
+    }
     if let Some(file) = path.strip_prefix("/att/") {
         if !file.is_empty()
             && !file.contains('/')
@@ -3550,11 +3846,51 @@ fn sounds_pref(data: &Path) -> bool {
         .unwrap_or(true)
 }
 
-fn save_prefs(data: &Path, discord: bool, sounds: bool) -> Result<()> {
+fn dnd_pref(data: &Path) -> bool {
+    fs::read(data.join("prefs.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value["dnd"].as_bool())
+        .unwrap_or(false)
+}
+
+fn save_prefs(data: &Path, discord: bool, sounds: bool, dnd: bool) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(data)?;
-    serde_json::to_writer(&mut file, &serde_json::json!({ "discord": discord, "sounds": sounds }))?;
+    serde_json::to_writer(&mut file, &serde_json::json!({ "discord": discord, "sounds": sounds, "dnd": dnd }))?;
     file.persist(data.join("prefs.json"))?;
     Ok(())
+}
+
+fn avatar_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(bytes);
+    hex::encode(&h[..4])
+}
+
+fn load_avatar_index(data: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let dir = data.join("avatars");
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("img")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(bytes) = fs::read(&path)
+            {
+                out.insert(stem.to_owned(), avatar_hash(&bytes));
+            }
+        }
+    }
+    out
+}
+
+fn save_avatar_bytes(data: &Path, id: &str, bytes: &[u8]) -> Option<String> {
+    let dir = data.join("avatars");
+    fs::create_dir_all(&dir).ok()?;
+    let mut file = tempfile::NamedTempFile::new_in(&dir).ok()?;
+    file.write_all(bytes).ok()?;
+    file.persist(dir.join(format!("{id}.img"))).ok()?;
+    Some(avatar_hash(bytes))
 }
 
 fn load_voice_prefs(data: &Path) -> VoicePrefs {
@@ -3859,7 +4195,9 @@ pub fn run(hidden: bool) -> Result<()> {
     // The update check runs while the window and WebView2 start.
     let updater = Updater::start(wake.clone());
     let attachments_dir = data.join("attachments");
+    let avatars_dir = data.join("avatars");
     let _ = fs::create_dir_all(&attachments_dir);
+    let _ = fs::create_dir_all(&avatars_dir);
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_additional_browser_args(BROWSER_ARGS)
         .with_background_color((11, 11, 12, 255))
@@ -3871,7 +4209,7 @@ pub fn run(hidden: bool) -> Result<()> {
         .with_drag_drop_handler(|_| true)
         .with_navigation_handler(|url| url == VIEW || url == WINDOWS_VIEW)
         .with_custom_protocol("duolink".into(), move |_, request| {
-            asset(request.uri().path(), &attachments_dir)
+            asset(request.uri().path(), &attachments_dir, &avatars_dir)
         })
         .with_ipc_handler(move |request| {
             if matches!(request.uri().to_string().as_str(), VIEW | WINDOWS_VIEW)

@@ -45,6 +45,10 @@ pub struct SyncMessage {
     pub body: String,
     #[serde(default)]
     pub meta: Option<String>,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    #[serde(default)]
+    pub edited: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +59,26 @@ pub enum MeshPacket {
         chat_id: String,
         body: String,
         ts: u64,
+        #[serde(default)]
+        reply_to: Option<String>,
+    },
+    ChatEdit {
+        id: String,
+        chat_id: String,
+        body: String,
+    },
+    ChatDelete {
+        id: String,
+        chat_id: String,
+    },
+    ChatReact {
+        id: String,
+        chat_id: String,
+        emoji: String,
+        on: bool,
+    },
+    Avatar {
+        data_b64: String,
     },
     Typing {
         chat_id: String,
@@ -869,6 +893,7 @@ mod tests {
                 chat_id: "dm:test".into(),
                 body: "привет".into(),
                 ts: 123,
+                reply_to: None,
             }
         ));
         m1.send_voice(&[p2], 99, 7, b"opus-frame");

@@ -37,8 +37,30 @@ const text = (id, value) => { const el = $(id); if (el.textContent !== value) el
 const show = (id, on) => { $(id).hidden = !on; };
 const initial = (name) => [...(name || "?")][0];
 
-function avatar(el, name) {
-  el.textContent = initial(name);
+function avatar(el, name, peerId) {
+  const ver = peerId ? state?.avatars?.[peerId] : null;
+  if (ver) {
+    const key = `${peerId}:${ver}`;
+    if (el.dataset.avVer !== key) {
+      el.dataset.avVer = key;
+      el.style.backgroundImage = `url("/av/${encodeURIComponent(peerId)}?v=${ver}")`;
+    }
+    el.classList.add("has-photo");
+    if (el.textContent !== "") el.textContent = "";
+  } else {
+    if (el.dataset.avVer) {
+      delete el.dataset.avVer;
+      el.style.backgroundImage = "";
+    }
+    el.classList.remove("has-photo");
+    const ch = initial(name);
+    if (el.textContent !== ch) el.textContent = ch;
+  }
+}
+
+function avatarsKey(map) {
+  if (!map) return "";
+  return Object.keys(map).sort().map((k) => `${k}:${map[k]}`).join(",");
 }
 
 function line(id, message, error = false) {
@@ -320,7 +342,7 @@ function friendRow(friend, busy, invited, activeChat) {
   const face = document.createElement("span");
   face.className = "avatar";
   face.setAttribute("aria-hidden", "true");
-  avatar(face, friend.name);
+  avatar(face, friend.name, friend.id);
   wrap.append(face);
   if (friend.online || friend.inCall) {
     const dot = document.createElement("span");
@@ -483,7 +505,23 @@ function renderFriends(next) {
   }
   text("me-name", next.me.name);
   text("me-tag", `#${next.me.tag}`);
-  avatar($("me-avatar"), next.me.name);
+  avatar($("me-avatar"), next.me.name, next.me.id);
+  const isDnd = Boolean(next.dnd);
+  const meDot = $("me-dot");
+  if (meDot) {
+    meDot.classList.toggle("dnd", isDnd);
+    meDot.classList.toggle("live", !isDnd);
+  }
+  const dndBtn = $("me-dnd-btn");
+  if (dndBtn) {
+    dndBtn.classList.toggle("is-dnd", isDnd);
+    dndBtn.setAttribute("aria-pressed", String(isDnd));
+    const dLbl = isDnd
+      ? pick("Не беспокоить (вкл) — нажмите, чтобы выключить", "Do Not Disturb (on) — click to turn off")
+      : pick("Не беспокоить — отключить звуки и уведомления", "Do Not Disturb — mute sounds & notifications");
+    dndBtn.title = dLbl;
+    dndBtn.setAttribute("aria-label", dLbl);
+  }
   $("me-chip").setAttribute("aria-label", `${tr("Скопировать свой ник")} ${next.me.name}#${next.me.tag}`);
   $("add-button").disabled = next.lookingUp;
   $("add-button").title = tr(next.lookingUp ? "Ищем…" : "Добавить друга");
@@ -518,7 +556,7 @@ function renderFriends(next) {
     }
   }
 
-  const key = JSON.stringify([language.value, sections, busy, confirmRemove, [...invited], next.activeChat]);
+  const key = JSON.stringify([language.value, sections, busy, confirmRemove, [...invited], next.activeChat, avatarsKey(next.avatars)]);
   const root = $("friend-sections");
   if (root.dataset.key !== key) {
     root.dataset.key = key;
@@ -1031,7 +1069,7 @@ function renderCall(next) {
       if (!p.isSelf) card.title = tr("ПКМ — громкость и мут");
       const av = document.createElement("span");
       av.className = "avatar";
-      avatar(av, p.name);
+      avatar(av, p.name, p.id);
       const wrap = document.createElement("span");
       wrap.className = "avatar-wrap";
       const flag = document.createElement("span");
@@ -1087,6 +1125,8 @@ function renderCall(next) {
   for (const p of c.participants) {
     const card = grid.querySelector(`.call-card[data-peer-id="${p.id}"]`);
     if (!card) continue;
+    const av = card.querySelector(".avatar");
+    if (av) avatar(av, p.name, p.id);
     card.classList.toggle("speaking", Boolean(p.speaking));
     card.classList.toggle("is-ringing", Boolean(p.ringing));
     card.dataset.sharing = p.sharing ? "1" : "0";
@@ -1112,11 +1152,15 @@ function renderChat(next) {
   renderCall(next);
   const cid = next.activeChat;
   if (!cid) return;
+  if (lastActiveChatForComposer !== cid) {
+    lastActiveChatForComposer = cid;
+    cancelComposerMode(false);
+  }
   const isGroup = cid.startsWith("grp:");
   const friend = !isGroup ? next.friends.find((f) => f.chatId === cid) : null;
   const group = isGroup ? (next.groups || []).find((g) => g.chatId === cid) : null;
   const title = friend ? friend.name : group ? group.name : cid;
-  avatar($("chat-avatar"), title);
+  avatar($("chat-avatar"), title, friend?.id);
   text("chat-title", title);
   text("chat-sub", friend
     ? (friend.online ? tr("В сети · P2P") : tr("Офлайн · доставка через почту"))
@@ -1138,7 +1182,7 @@ function renderChat(next) {
   const box = $("chat-messages");
   // Only include inThisCall in memo key when chat is empty (welcome card buttons),
   // so existing messages & images never flash when starting/ending a call.
-  const key = JSON.stringify([language.value, cid, list, list.length === 0 ? inThisCall : 0]);
+  const key = JSON.stringify([language.value, cid, list, list.length === 0 ? inThisCall : 0, avatarsKey(next.avatars)]);
   if (box.dataset.key === key) return;
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
   box.dataset.key = key;
@@ -1147,7 +1191,7 @@ function renderChat(next) {
     welcome.className = "chat-welcome";
     const av = document.createElement("span");
     av.className = "avatar large";
-    avatar(av, title);
+    avatar(av, title, friend?.id);
     const h = document.createElement("h3");
     h.textContent = title;
     const p = document.createElement("p");
@@ -1166,25 +1210,44 @@ function renderChat(next) {
     box.replaceChildren(welcome);
     return;
   }
+  const msgById = new Map(list.map((x) => [x.id, x]));
   const rows = [];
   let prevSender = null;
   let prevTs = 0;
   for (const m of list) {
-    const grouped = m.sender === prevSender && Math.abs(m.ts - prevTs) < 300 && m.kind === "text";
+    const grouped = m.sender === prevSender && Math.abs(m.ts - prevTs) < 300 && m.kind === "text" && !m.replyTo;
     prevSender = m.sender;
     prevTs = m.ts;
     const row = document.createElement("div");
     row.className = `msg${grouped ? " grouped" : ""}`;
+    row.dataset.msgId = m.id;
     const gutter = document.createElement("div");
     gutter.className = "msg-gutter";
     if (!grouped) {
       const av = document.createElement("span");
       av.className = "avatar small";
-      avatar(av, m.senderName);
+      avatar(av, m.senderName, m.sender);
       gutter.append(av);
     }
     const body = document.createElement("div");
     body.className = "msg-body";
+    if (m.replyTo) {
+      const target = msgById.get(m.replyTo);
+      const quote = document.createElement("div");
+      quote.className = "msg-reply-quote";
+      if (target) {
+        const who = document.createElement("b");
+        who.textContent = `↩ ${target.senderName}`;
+        const snip = document.createElement("span");
+        snip.textContent = (target.body || "").replace(/\s+/g, " ").slice(0, 90);
+        quote.append(who, snip);
+      } else {
+        const snip = document.createElement("span");
+        snip.textContent = pick("↩ Сообщение удалено", "↩ Message deleted");
+        quote.append(snip);
+      }
+      body.append(quote);
+    }
     if (!grouped) {
       const meta = document.createElement("div");
       meta.className = "msg-meta";
@@ -1222,7 +1285,67 @@ function renderChat(next) {
       const txt = document.createElement("div");
       txt.className = "msg-text";
       appendLinkified(txt, m.body);
+      if (m.edited) {
+        const ed = document.createElement("span");
+        ed.className = "msg-edited";
+        ed.textContent = pick("(изм.)", "(edited)");
+        txt.append(ed);
+      }
       body.append(txt);
+    }
+    if (m.reactions && m.reactions.length > 0) {
+      const rbar = document.createElement("div");
+      rbar.className = "msg-reactions";
+      for (const r of m.reactions) {
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = `react-pill${r.me ? " is-me" : ""}`;
+        pill.dataset.action = "toggle_reaction";
+        pill.dataset.id = m.id;
+        pill.dataset.emoji = r.emoji;
+        const em = document.createElement("span");
+        em.textContent = r.emoji;
+        const cnt = document.createElement("b");
+        cnt.textContent = String(r.count);
+        pill.append(em, cnt);
+        rbar.append(pill);
+      }
+      body.append(rbar);
+    }
+    if (m.kind !== "call" && m.kind !== "system") {
+      const act = document.createElement("div");
+      act.className = "msg-actions";
+      for (const emoji of QUICK_REACTIONS) {
+        const rb = document.createElement("button");
+        rb.type = "button";
+        rb.className = "msg-act-btn";
+        rb.dataset.action = "toggle_reaction";
+        rb.dataset.id = m.id;
+        rb.dataset.emoji = emoji;
+        rb.title = emoji;
+        rb.textContent = emoji;
+        act.append(rb);
+      }
+      const sep = document.createElement("span");
+      sep.className = "msg-act-sep";
+      act.append(sep);
+      const mkBtn = (action, icon, title, danger = false) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `msg-act-btn${danger ? " is-danger" : ""}`;
+        btn.dataset.action = action;
+        btn.dataset.id = m.id;
+        btn.title = title;
+        btn.setAttribute("aria-label", title);
+        btn.innerHTML = `<svg aria-hidden="true"><use href="#${icon}"/></svg>`;
+        return btn;
+      };
+      act.append(mkBtn("reply_msg", "i-reply", pick("Ответить", "Reply")));
+      if (m.sender === next.me?.id) {
+        if (m.kind === "text") act.append(mkBtn("edit_msg", "i-edit", pick("Изменить", "Edit")));
+        act.append(mkBtn("delete_msg", "i-trash", pick("Удалить", "Delete"), true));
+      }
+      row.append(act);
     }
     row.append(gutter, body);
     rows.push(row);
@@ -1242,11 +1365,14 @@ function setIfIdle(el, prop, value) {
 
 function renderSettings(next) {
   show("copy-friend-code", next.me.chosen);
+  avatar($("settings-avatar"), next.me.name, next.me.id);
+  show("avatar-clear-btn", Boolean(next.avatars?.[next.me.id]));
   text("network-note", next.network ? tr(next.network) : tr("Проверяем…"));
   $("network-check").disabled = !next.network;
   show("discord-row", next.discord !== null);
   if (next.discord !== null) setIfIdle($("discord"), "checked", next.discord);
   setIfIdle($("ui-sounds"), "checked", next.sounds !== false);
+  setIfIdle($("pref-dnd"), "checked", Boolean(next.dnd));
   setIfIdle($("autostart"), "checked", next.autostart);
   const u = next.update;
   const busy = sessionBusy(next);
@@ -1340,6 +1466,76 @@ let pttDown = false;
 let stageResizing = false;
 let confirmLeaveGroup = null;
 let confirmLeaveTimer = null;
+const QUICK_REACTIONS = ["👍", "❤️", "😂", "🔥"];
+let replyToMsg = null;
+let editingMsg = null;
+let lastActiveChatForComposer = null;
+
+function renderComposerBanner() {
+  const cid = state?.activeChat;
+  const activeEdit = editingMsg && editingMsg.chatId === cid ? editingMsg : null;
+  const activeReply = replyToMsg && replyToMsg.chatId === cid ? replyToMsg : null;
+  if (!activeEdit && !activeReply) {
+    show("composer-banner", false);
+    return;
+  }
+  show("composer-banner", true);
+  if (activeEdit) {
+    text("composer-banner-text", pick("Редактирование сообщения", "Editing message"));
+  } else {
+    const preview = (activeReply.body || "").replace(/\s+/g, " ").slice(0, 72);
+    text("composer-banner-text", pick(`Ответ ${activeReply.senderName}: ${preview}`, `Replying to ${activeReply.senderName}: ${preview}`));
+  }
+}
+
+function cancelComposerMode(clearInput = false) {
+  const wasEditing = Boolean(editingMsg);
+  replyToMsg = null;
+  editingMsg = null;
+  if (clearInput || wasEditing) $("chat-input").value = "";
+  renderComposerBanner();
+}
+
+function openAddToCallModal() {
+  if (!state?.call) return;
+  const inCallIds = new Set((state.call.participants || []).map((p) => p.id));
+  const candidates = (state.friends || [])
+    .filter((f) => f.status === "friend" && !inCallIds.has(f.id))
+    .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
+  const list = $("add-to-call-list");
+  if (candidates.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "picker-empty";
+    empty.textContent = pick("Все друзья уже в этом звонке.", "All friends are already in this call.");
+    list.replaceChildren(empty);
+  } else {
+    list.replaceChildren(...candidates.map((f) => {
+      const row = document.createElement("div");
+      row.className = "invite-call-row";
+      const wrap = document.createElement("span");
+      wrap.className = "avatar-wrap";
+      const av = document.createElement("span");
+      av.className = "avatar small";
+      avatar(av, f.name, f.id);
+      wrap.append(av);
+      if (f.online) {
+        const dot = document.createElement("span");
+        dot.className = "dot live";
+        wrap.append(dot);
+      }
+      const who = document.createElement("div");
+      who.className = "invite-call-who";
+      const nm = document.createElement("b");
+      nm.textContent = `${f.name}#${f.tag}`;
+      const sub = document.createElement("small");
+      sub.textContent = f.online ? tr("В сети") : tr("Офлайн");
+      who.append(nm, sub);
+      row.append(wrap, who, button(pick("Позвать", "Invite"), "call_invite_peer", f.id, true));
+      return row;
+    }));
+  }
+  $("add-to-call-modal").showModal();
+}
 
 function closePeerMenu() {
   peerMenuId = null;
@@ -1434,12 +1630,13 @@ function renderScreenPicker(next) {
 function playStateSounds(prev, next) {
   const sfx = window.duoSounds;
   if (!sfx) return;
-  sfx.setEnabled(next.sounds !== false);
+  const isDnd = Boolean(next.dnd);
+  sfx.setEnabled(next.sounds !== false && !isDnd);
 
-  if (next.incomingCall) sfx.ringStart();
+  if (next.incomingCall && !isDnd) sfx.ringStart();
   else sfx.ringStop();
 
-  if (next.call?.outgoingRinging) sfx.dialStart();
+  if (next.call?.outgoingRinging && !isDnd) sfx.dialStart();
   else sfx.dialStop();
 
   if (!prev) return;
@@ -1662,6 +1859,63 @@ document.addEventListener("click", (e) => {
         break;
       }
       case "close_group_modal": $("group-modal").close(); break;
+      case "open_add_to_call": openAddToCallModal(); break;
+      case "close_add_to_call": $("add-to-call-modal").close(); break;
+      case "call_invite_peer":
+        if (id) send("call_invite_peer", { id });
+        $("add-to-call-modal").close();
+        break;
+      case "toggle_dnd":
+        send("set_dnd", { on: !state?.dnd });
+        break;
+      case "pick_avatar":
+        $("avatar-file").click();
+        break;
+      case "clear_avatar":
+        send("set_avatar", { data_b64: "" });
+        break;
+      case "reply_msg": {
+        const m = (state?.messages || []).find((x) => x.id === id);
+        if (m && state?.activeChat) {
+          editingMsg = null;
+          replyToMsg = { chatId: state.activeChat, id: m.id, senderName: m.senderName, body: m.body };
+          renderComposerBanner();
+          $("chat-input").focus();
+        }
+        break;
+      }
+      case "edit_msg": {
+        const m = (state?.messages || []).find((x) => x.id === id);
+        if (m && state?.activeChat) {
+          replyToMsg = null;
+          editingMsg = { chatId: state.activeChat, id: m.id, body: m.body };
+          renderComposerBanner();
+          const inp = $("chat-input");
+          inp.value = m.body;
+          inp.focus();
+          inp.setSelectionRange(inp.value.length, inp.value.length);
+        }
+        break;
+      }
+      case "delete_msg":
+        if (id && state?.activeChat) {
+          if (editingMsg?.id === id || replyToMsg?.id === id) {
+            cancelComposerMode(editingMsg?.id === id);
+          }
+          send("delete_message", { chat_id: state.activeChat, id });
+        }
+        break;
+      case "toggle_reaction": {
+        const emoji = b.dataset.emoji;
+        if (id && emoji && state?.activeChat) {
+          send("toggle_reaction", { chat_id: state.activeChat, id, emoji });
+        }
+        break;
+      }
+      case "cancel_composer_mode":
+        cancelComposerMode(false);
+        $("chat-input").focus();
+        break;
       case "chat_call":
         if (state?.activeChat) send("call_start", { chat_id: state.activeChat });
         break;
@@ -2097,6 +2351,10 @@ document.addEventListener("keydown", (e) => {
     closeLightbox();
     return;
   }
+  if (replyToMsg || editingMsg) {
+    cancelComposerMode(false);
+    return;
+  }
   if (stageFullscreenId !== null) {
     if (fsZoom > 1.01) setFsZoom(1);
     else setStageFullscreen(null);
@@ -2297,8 +2555,41 @@ $("nick-settings").addEventListener("submit", (e) => {
 
 $("discord").addEventListener("change", (e) => send("set_discord", { on: e.target.checked }));
 $("ui-sounds").addEventListener("change", (e) => send("set_sounds", { on: e.target.checked }));
+$("pref-dnd").addEventListener("change", (e) => send("set_dnd", { on: e.target.checked }));
 $("autostart").addEventListener("change", (e) => send("set_autostart", { on: e.target.checked }));
 $("screen-picker").addEventListener("click", (e) => { if (e.target === $("screen-picker")) $("screen-picker").close(); });
+$("add-to-call-modal").addEventListener("click", (e) => { if (e.target === $("add-to-call-modal")) $("add-to-call-modal").close(); });
+
+$("avatar-file").addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file || !file.type.startsWith("image/")) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      const size = 128;
+      const canvas = document.createElement("canvas");
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext("2d");
+      const side = Math.min(img.naturalWidth, img.naturalHeight);
+      const sx = (img.naturalWidth - side) / 2;
+      const sy = (img.naturalHeight - side) / 2;
+      ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+      let dataUrl = canvas.toDataURL("image/webp", 0.85);
+      if (!dataUrl.startsWith("data:image/webp")) dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+      const comma = dataUrl.indexOf(",");
+      const data_b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+      send("set_avatar", { data_b64 });
+    };
+    img.onerror = () => {
+      toast(pick("Не удалось прочитать изображение.", "Could not load image."));
+    };
+    img.src = String(reader.result || "");
+  };
+  reader.readAsDataURL(file);
+});
 
 function pushVoicePrefs() {
   if (!state?.voicePrefs) return;
@@ -2334,7 +2625,16 @@ $("chat-composer").addEventListener("submit", (e) => {
   if (!body || !state?.activeChat) return;
   if ([...body].length > 4000) return toast(tr("Сообщение слишком длинное."));
   $("chat-input").value = "";
-  send("send_message", { chat_id: state.activeChat, body });
+  if (editingMsg && editingMsg.chatId === state.activeChat) {
+    send("edit_message", { chat_id: state.activeChat, id: editingMsg.id, body });
+    editingMsg = null;
+    renderComposerBanner();
+  } else {
+    const reply_to = replyToMsg && replyToMsg.chatId === state.activeChat ? replyToMsg.id : null;
+    send("send_message", { chat_id: state.activeChat, body, reply_to });
+    replyToMsg = null;
+    renderComposerBanner();
+  }
 });
 
 function uploadChatFile(file) {

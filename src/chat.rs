@@ -44,6 +44,14 @@ impl Group {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReactionGroup {
+    pub emoji: String,
+    pub count: usize,
+    pub me: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
     pub id: String,
     pub chat_id: String,
@@ -56,6 +64,12 @@ pub struct ChatMessage {
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default)]
+    pub edited: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<ReactionGroup>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -114,8 +128,17 @@ impl ChatStore {
              CREATE TABLE IF NOT EXISTS read_state (
                  chat_id TEXT PRIMARY KEY,
                  last_read_ts INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS reactions (
+                 msg_id TEXT NOT NULL,
+                 sender TEXT NOT NULL,
+                 emoji TEXT NOT NULL,
+                 PRIMARY KEY (msg_id, sender, emoji)
              );",
         )?;
+        // Safe idempotent migrations for existing chat.db files.
+        let _ = db.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT", []);
+        let _ = db.execute("ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0", []);
         Ok(Self { db, attachments_dir })
     }
 
@@ -231,8 +254,8 @@ impl ChatStore {
     /// Inserts a message idempotently (by `id`). Returns `true` if it was newly added.
     pub fn insert_message(&self, msg: &ChatMessage) -> Result<bool> {
         let changed = self.db.execute(
-            "INSERT OR IGNORE INTO messages (id, chat_id, sender, sender_name, ts, kind, body, meta)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR IGNORE INTO messages (id, chat_id, sender, sender_name, ts, kind, body, meta, reply_to, edited)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 msg.id,
                 msg.chat_id,
@@ -241,31 +264,74 @@ impl ChatStore {
                 msg.ts as i64,
                 msg.kind,
                 msg.body,
-                msg.meta
+                msg.meta,
+                msg.reply_to,
+                if msg.edited { 1i64 } else { 0i64 }
             ],
         )?;
         Ok(changed > 0)
     }
 
-    pub fn messages(&self, chat_id: &str, limit: usize) -> Vec<ChatMessage> {
+    pub fn edit_message(&self, id: &str, sender: &str, new_body: &str) -> Result<bool> {
+        let changed = self.db.execute(
+            "UPDATE messages SET body = ?1, edited = 1 WHERE id = ?2 AND sender = ?3 AND kind = 'text'",
+            params![new_body, id, sender],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_message(&self, id: &str, sender: &str) -> Result<bool> {
+        let changed = self.db.execute(
+            "DELETE FROM messages WHERE id = ?1 AND sender = ?2",
+            params![id, sender],
+        )?;
+        if changed > 0 {
+            let _ = self.db.execute("DELETE FROM reactions WHERE msg_id = ?1", [id]);
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn set_reaction(&self, msg_id: &str, sender: &str, emoji: &str, on: bool) -> Result<bool> {
+        let changed = if on {
+            self.db.execute(
+                "INSERT OR IGNORE INTO reactions (msg_id, sender, emoji) VALUES (?1, ?2, ?3)",
+                params![msg_id, sender, emoji],
+            )?
+        } else {
+            self.db.execute(
+                "DELETE FROM reactions WHERE msg_id = ?1 AND sender = ?2 AND emoji = ?3",
+                params![msg_id, sender, emoji],
+            )?
+        };
+        Ok(changed > 0)
+    }
+
+    pub fn toggle_reaction(&self, msg_id: &str, sender: &str, emoji: &str) -> Result<bool> {
+        let exists: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM reactions WHERE msg_id = ?1 AND sender = ?2 AND emoji = ?3)",
+                params![msg_id, sender, emoji],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        let on = !exists;
+        self.set_reaction(msg_id, sender, emoji, on)?;
+        Ok(on)
+    }
+
+    fn reactions_for(&self, msg_id: &str, my_id: &str) -> Vec<ReactionGroup> {
         let Ok(mut stmt) = self.db.prepare(
-            "SELECT id, chat_id, sender, sender_name, ts, kind, body, meta FROM (
-                 SELECT id, chat_id, sender, sender_name, ts, kind, body, meta
-                 FROM messages WHERE chat_id = ?1 ORDER BY ts DESC, id DESC LIMIT ?2
-             ) ORDER BY ts ASC, id ASC",
+            "SELECT emoji, COUNT(*), MAX(CASE WHEN sender = ?2 THEN 1 ELSE 0 END)
+             FROM reactions WHERE msg_id = ?1 GROUP BY emoji ORDER BY MIN(rowid) ASC",
         ) else {
             return Vec::new();
         };
-        stmt.query_map(params![chat_id, limit as i64], |row| {
-            Ok(ChatMessage {
-                id: row.get(0)?,
-                chat_id: row.get(1)?,
-                sender: row.get(2)?,
-                sender_name: row.get(3)?,
-                ts: row.get::<_, i64>(4)?.max(0) as u64,
-                kind: row.get(5)?,
-                body: row.get(6)?,
-                meta: row.get(7)?,
+        stmt.query_map(params![msg_id, my_id], |row| {
+            Ok(ReactionGroup {
+                emoji: row.get(0)?,
+                count: row.get::<_, i64>(1)?.max(0) as usize,
+                me: row.get::<_, i64>(2)? != 0,
             })
         })
         .ok()
@@ -275,9 +341,49 @@ impl ChatStore {
         .collect()
     }
 
+    pub fn messages(&self, chat_id: &str, limit: usize) -> Vec<ChatMessage> {
+        self.messages_for_user(chat_id, limit, "")
+    }
+
+    pub fn messages_for_user(&self, chat_id: &str, limit: usize, my_id: &str) -> Vec<ChatMessage> {
+        let Ok(mut stmt) = self.db.prepare(
+            "SELECT id, chat_id, sender, sender_name, ts, kind, body, meta, reply_to, edited FROM (
+                 SELECT id, chat_id, sender, sender_name, ts, kind, body, meta, reply_to, edited
+                 FROM messages WHERE chat_id = ?1 ORDER BY ts DESC, id DESC LIMIT ?2
+             ) ORDER BY ts ASC, id ASC",
+        ) else {
+            return Vec::new();
+        };
+        let mut out: Vec<ChatMessage> = stmt
+            .query_map(params![chat_id, limit as i64], |row| {
+                Ok(ChatMessage {
+                    id: row.get(0)?,
+                    chat_id: row.get(1)?,
+                    sender: row.get(2)?,
+                    sender_name: row.get(3)?,
+                    ts: row.get::<_, i64>(4)?.max(0) as u64,
+                    kind: row.get(5)?,
+                    body: row.get(6)?,
+                    meta: row.get(7)?,
+                    reply_to: row.get(8)?,
+                    edited: row.get::<_, i64>(9).unwrap_or(0) != 0,
+                    reactions: Vec::new(),
+                })
+            })
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        for msg in &mut out {
+            msg.reactions = self.reactions_for(&msg.id, my_id);
+        }
+        out
+    }
+
     pub fn messages_since(&self, chat_id: &str, after_ts: u64, limit: usize) -> Vec<ChatMessage> {
         let Ok(mut stmt) = self.db.prepare(
-            "SELECT id, chat_id, sender, sender_name, ts, kind, body, meta
+            "SELECT id, chat_id, sender, sender_name, ts, kind, body, meta, reply_to, edited
              FROM messages WHERE chat_id = ?1 AND ts >= ?2 ORDER BY ts ASC, id ASC LIMIT ?3",
         ) else {
             return Vec::new();
@@ -292,6 +398,9 @@ impl ChatStore {
                 kind: row.get(5)?,
                 body: row.get(6)?,
                 meta: row.get(7)?,
+                reply_to: row.get(8)?,
+                edited: row.get::<_, i64>(9).unwrap_or(0) != 0,
+                reactions: Vec::new(),
             })
         })
         .ok()
@@ -399,6 +508,7 @@ mod tests {
             kind: "text".into(),
             body: "Го играть".into(),
             meta: None,
+            ..Default::default()
         };
         assert!(store.insert_message(&m1).unwrap());
         // Duplicate insert must be ignored (gossip/ntfy idempotency).
@@ -428,6 +538,7 @@ mod tests {
             kind: "text".into(),
             body: body.into(),
             meta: None,
+            ..Default::default()
         };
         assert!(store.insert_message(&message("new", 200, "new")).unwrap());
         // Gossip backfill: an older message arrives after a newer one, so its
@@ -437,5 +548,64 @@ mod tests {
         assert_eq!(summary.last_ts, 200);
         assert_eq!(summary.last_preview, "new");
         assert_eq!(summary.unread, 2);
+    }
+
+    #[test]
+    fn reply_edit_delete_and_reactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).unwrap();
+        let chat = "dm:peer";
+        let m1 = ChatMessage {
+            id: "m1".into(),
+            chat_id: chat.into(),
+            sender: "me".into(),
+            sender_name: "Me".into(),
+            ts: 100,
+            kind: "text".into(),
+            body: "hello".into(),
+            ..Default::default()
+        };
+        let m2 = ChatMessage {
+            id: "m2".into(),
+            chat_id: chat.into(),
+            sender: "peer".into(),
+            sender_name: "Alex".into(),
+            ts: 105,
+            kind: "text".into(),
+            body: "reply".into(),
+            reply_to: Some("m1".into()),
+            ..Default::default()
+        };
+        assert!(store.insert_message(&m1).unwrap());
+        assert!(store.insert_message(&m2).unwrap());
+
+        // Only the author can edit or delete.
+        assert!(!store.edit_message("m1", "peer", "hacked").unwrap());
+        assert!(store.edit_message("m1", "me", "hello edited").unwrap());
+        assert!(store.toggle_reaction("m1", "me", "👍").unwrap());
+        assert!(store.set_reaction("m1", "peer", "👍", true).unwrap());
+
+        let msgs = store.messages_for_user(chat, 50, "me");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].body, "hello edited");
+        assert!(msgs[0].edited);
+        assert_eq!(msgs[0].reactions.len(), 1);
+        assert_eq!(msgs[0].reactions[0].emoji, "👍");
+        assert_eq!(msgs[0].reactions[0].count, 2);
+        assert!(msgs[0].reactions[0].me);
+        assert_eq!(msgs[1].reply_to.as_deref(), Some("m1"));
+
+        // Toggle off own reaction.
+        assert!(!store.toggle_reaction("m1", "me", "👍").unwrap());
+        let msgs = store.messages_for_user(chat, 50, "me");
+        assert_eq!(msgs[0].reactions[0].count, 1);
+        assert!(!msgs[0].reactions[0].me);
+
+        // Delete removes message and cascades reactions.
+        assert!(!store.delete_message("m1", "peer").unwrap());
+        assert!(store.delete_message("m1", "me").unwrap());
+        let msgs = store.messages_for_user(chat, 50, "me");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].id, "m2");
     }
 }
