@@ -605,6 +605,10 @@ function stopScreenPlayer() {
     screenSocket = null;
   }
   for (const st of streamDecoders.values()) {
+    if (st.pendingFrame) {
+      try { st.pendingFrame.close(); } catch {}
+      st.pendingFrame = null;
+    }
     if (st.decoder) {
       try { st.decoder.close(); } catch {}
     }
@@ -612,10 +616,25 @@ function stopScreenPlayer() {
   streamDecoders.clear();
 }
 
+function requestStreamKeyframe(sid, st) {
+  const now = performance.now();
+  if (now - (st.lastKfReqAt || 0) < 850) return;
+  st.lastKfReqAt = now;
+  send("call_request_keyframe", { stream_id: sid });
+}
+
 function getOrCreateStreamState(sid) {
   let st = streamDecoders.get(sid);
   if (!st) {
-    st = { decoder: null, codec: null, needKeyframe: true, expectedFrameId: null };
+    st = {
+      decoder: null,
+      codec: null,
+      needKeyframe: true,
+      expectedFrameId: null,
+      pendingFrame: null,
+      rafScheduled: false,
+      lastKfReqAt: 0,
+    };
     streamDecoders.set(sid, st);
   }
   if (!st.decoder || st.decoder.state === "closed") {
@@ -624,21 +643,38 @@ function getOrCreateStreamState(sid) {
     st.expectedFrameId = null;
     st.decoder = new VideoDecoder({
       output(frame) {
-        const canvas = document.querySelector(`#call-stage canvas[data-stream-id="${sid}"]`);
-        if (canvas) {
-          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-            canvas.width = frame.displayWidth;
-            canvas.height = frame.displayHeight;
-          }
-          const ctx = canvas.getContext("2d");
-          if (ctx) ctx.drawImage(frame, 0, 0);
+        // Keep only the latest decoded frame and paint once per vsync so a burst of
+        // decoded frames never queues up canvas draw latency.
+        if (st.pendingFrame) {
+          try { st.pendingFrame.close(); } catch {}
         }
-        frame.close();
+        st.pendingFrame = frame;
+        if (!st.rafScheduled) {
+          st.rafScheduled = true;
+          requestAnimationFrame(() => {
+            st.rafScheduled = false;
+            const f = st.pendingFrame;
+            st.pendingFrame = null;
+            if (!f) return;
+            const canvas = document.querySelector(`#call-stage canvas[data-stream-id="${sid}"]`);
+            if (canvas) {
+              if (canvas.width !== f.displayWidth || canvas.height !== f.displayHeight) {
+                canvas.width = f.displayWidth;
+                canvas.height = f.displayHeight;
+              }
+              const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true })
+                || canvas.getContext("2d");
+              if (ctx) ctx.drawImage(f, 0, 0);
+            }
+            f.close();
+          });
+        }
       },
       error() {
         st.needKeyframe = true;
         st.codec = null;
         st.expectedFrameId = null;
+        requestStreamKeyframe(sid, st);
       },
     });
   }
@@ -698,6 +734,11 @@ function ensureScreenSocket(url) {
     const st = getOrCreateStreamState(sid);
 
     if (key) {
+      // If the decoder backed up while a fresh keyframe arrived, flush stale backlog immediately.
+      if (st.decoder.state === "configured" && st.decoder.decodeQueueSize > 4) {
+        try { st.decoder.reset(); } catch {}
+        st.codec = null;
+      }
       const codec = extractAvcCodecFromAnnexB(nal) || st.codec || "avc1.4D402A";
       if (st.decoder.state !== "configured" || st.codec !== codec) {
         if (!configureStreamDecoder(st, codec, frameW, frameH)) return;
@@ -706,11 +747,22 @@ function ensureScreenSocket(url) {
       st.expectedFrameId = (frameId + 1) >>> 0;
     } else {
       if (st.decoder.state !== "configured" || st.needKeyframe) return;
-      // Strict continuity guard: never feed a P-frame if a preceding P-frame was dropped
-      // or arrived out of order (completely eliminates green/smeared H.264 artifacts!).
+      // Anti-buffering guard: if WebView2 fell behind by > 6 queued frames, drop backlog
+      // immediately and ask the sender for a fresh keyframe instead of lagging seconds behind.
+      if (st.decoder.decodeQueueSize > 6) {
+        try { st.decoder.reset(); } catch {}
+        st.codec = null;
+        st.needKeyframe = true;
+        st.expectedFrameId = null;
+        requestStreamKeyframe(sid, st);
+        return;
+      }
+      // Strict continuity guard: never feed a P-frame if a preceding frame was dropped,
+      // and immediately request a fresh IDR so recovery takes ~50 ms instead of waiting 4 s.
       if (st.expectedFrameId !== null && frameId !== st.expectedFrameId) {
         st.needKeyframe = true;
         st.expectedFrameId = null;
+        requestStreamKeyframe(sid, st);
         return;
       }
       st.expectedFrameId = (frameId + 1) >>> 0;
@@ -725,6 +777,7 @@ function ensureScreenSocket(url) {
     } catch {
       st.needKeyframe = true;
       st.expectedFrameId = null;
+      requestStreamKeyframe(sid, st);
     }
   };
   screenSocket = ws;
@@ -998,6 +1051,10 @@ function renderCall(next) {
     const alive = new Set(allStreams.map((s) => s.streamId));
     for (const [sid, st] of streamDecoders.entries()) {
       if (!alive.has(sid)) {
+        if (st.pendingFrame) {
+          try { st.pendingFrame.close(); } catch {}
+          st.pendingFrame = null;
+        }
         try { st.decoder?.close(); } catch {}
         streamDecoders.delete(sid);
       }

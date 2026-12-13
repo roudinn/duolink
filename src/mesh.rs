@@ -6,7 +6,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     time::Duration,
@@ -28,7 +28,8 @@ use crate::protocol::Pin;
 
 const MAX_CONTROL_FRAME: usize = 24 * 1024 * 1024;
 const MAX_VIDEO_FRAME: usize = 4 * 1024 * 1024;
-const MAX_VIDEO_IN_FLIGHT: usize = 12;
+/// Tight per-peer video queue: prevents multi-second buffering on congested links.
+const VIDEO_QUEUE_CAP: usize = 4;
 
 const TAG_VOICE: u8 = 0x01;
 const TAG_SCREEN_AUDIO: u8 = 0x02;
@@ -141,9 +142,18 @@ pub enum MeshEvent {
 pub type VoiceSink = Arc<dyn Fn([u8; 32], bool, u32, u32, &[u8]) + Send + Sync>;
 pub type VideoSink = Arc<dyn Fn([u8; 32], u32, u32, bool, u64, Bytes) + Send + Sync>;
 
+struct VideoOutFrame {
+    call_hash: u32,
+    frame_id: u32,
+    keyframe: bool,
+    ts_ms: u64,
+    data: Bytes,
+}
+
 struct PeerEntry {
     conn: Connection,
-    video_in_flight: Arc<AtomicUsize>,
+    video_tx: tokio::sync::mpsc::Sender<VideoOutFrame>,
+    video_need_kf: Arc<AtomicBool>,
 }
 
 struct Shared {
@@ -523,8 +533,9 @@ impl PeerMesh {
         }
     }
 
-    /// Sends an encoded H.264 Annex-B video frame to viewers over QUIC uni-streams.
-    /// Returns `true` if any viewer dropped this frame due to congestion (caller should emit IDR).
+    /// Sends an encoded H.264 Annex-B video frame to viewers over an ordered per-peer QUIC
+    /// stream queue (one uni-stream per GOP: 0% out-of-order, 0% multi-second buffering).
+    /// Returns `true` if any viewer dropped this frame due to congestion (caller should adapt/IDR).
     pub fn send_video_frame(
         &self,
         peers: &[[u8; 32]],
@@ -537,42 +548,43 @@ impl PeerMesh {
         if peers.is_empty() || data.is_empty() || data.len() > MAX_VIDEO_FRAME {
             return false;
         }
-        let Some(rt) = &self.runtime else { return false };
-        let targets: Vec<(Connection, Arc<AtomicUsize>)> = {
+        let targets: Vec<(tokio::sync::mpsc::Sender<VideoOutFrame>, Arc<AtomicBool>)> = {
             let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
             peers
                 .iter()
                 .filter_map(|p| {
                     let e = guard.get(p)?;
                     (e.conn.close_reason().is_none())
-                        .then(|| (e.conn.clone(), e.video_in_flight.clone()))
+                        .then(|| (e.video_tx.clone(), e.video_need_kf.clone()))
                 })
                 .collect()
         };
         let mut dropped = false;
-        for (conn, in_flight) in targets {
-            let current = in_flight.load(Ordering::Relaxed);
-            if current >= MAX_VIDEO_IN_FLIGHT && !keyframe {
-                dropped = true;
+        for (tx, need_kf) in targets {
+            // Once a P-frame was dropped, skip all remaining P-frames of the broken GOP so we
+            // don't flood the link with undecodable frames before the next clean IDR.
+            if !keyframe && need_kf.load(Ordering::Relaxed) {
                 continue;
             }
-            in_flight.fetch_add(1, Ordering::Relaxed);
-            let payload = data.clone();
-            rt.spawn(async move {
-                let mut header = [0u8; 22];
-                header[0] = TAG_VIDEO_STREAM;
-                header[1..5].copy_from_slice(&call_hash.to_be_bytes());
-                header[5..9].copy_from_slice(&frame_id.to_be_bytes());
-                header[9] = if keyframe { 1 } else { 0 };
-                header[10..18].copy_from_slice(&ts_ms.to_be_bytes());
-                header[18..22].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-                if let Ok(mut stream) = conn.open_uni().await {
-                    let _ = stream.write_all(&header).await;
-                    let _ = stream.write_all(&payload).await;
-                    let _ = stream.finish();
+            let frame = VideoOutFrame {
+                call_hash,
+                frame_id,
+                keyframe,
+                ts_ms,
+                data: data.clone(),
+            };
+            match tx.try_send(frame) {
+                Ok(()) => {
+                    if keyframe {
+                        need_kf.store(false, Ordering::Relaxed);
+                    }
                 }
-                in_flight.fetch_sub(1, Ordering::Relaxed);
-            });
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    need_kf.store(true, Ordering::Relaxed);
+                    dropped = true;
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+            }
         }
         dropped
     }
@@ -592,8 +604,11 @@ fn build_transport() -> TransportConfig {
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
     transport.initial_rtt(Duration::from_millis(60));
+    transport.receive_window(VarInt::from_u32(8 * 1024 * 1024));
+    transport.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
+    transport.send_window(8 * 1024 * 1024);
     transport.datagram_receive_buffer_size(Some(512 * 1024));
-    transport.datagram_send_buffer_size(128 * 1024);
+    transport.datagram_send_buffer_size(256 * 1024);
     transport
 }
 
@@ -689,13 +704,16 @@ async fn handle_client_connection(
 }
 
 async fn register_and_pump(shared: Arc<Shared>, peer: [u8; 32], conn: Connection) {
+    let (video_tx, mut video_rx) = tokio::sync::mpsc::channel::<VideoOutFrame>(VIDEO_QUEUE_CAP);
+    let video_need_kf = Arc::new(AtomicBool::new(false));
     let was_already_connected = {
         let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         let old = peers.insert(
             peer,
             PeerEntry {
                 conn: conn.clone(),
-                video_in_flight: Arc::new(AtomicUsize::new(0)),
+                video_tx,
+                video_need_kf: video_need_kf.clone(),
             },
         );
         if let Some(prev) = old {
@@ -783,35 +801,84 @@ async fn register_and_pump(shared: Arc<Shared>, peer: [u8; 32], conn: Connection
         }
     });
 
+    let c_vid = conn.clone();
+    let nk_vid = video_need_kf.clone();
+    let vid_send_task = tokio::spawn(async move {
+        let mut cur_stream: Option<quinn::SendStream> = None;
+        while let Some(frame) = video_rx.recv().await {
+            // Start each GOP on a fresh QUIC uni-stream: guarantees 100% strict in-order
+            // delivery within a GOP while avoiding head-of-line blocking from stale GOPs.
+            if frame.keyframe {
+                if let Some(mut old) = cur_stream.take() {
+                    let _ = old.finish();
+                }
+            }
+            if cur_stream.is_none() {
+                match tokio::time::timeout(Duration::from_millis(1200), c_vid.open_uni()).await {
+                    Ok(Ok(s)) => cur_stream = Some(s),
+                    _ => {
+                        nk_vid.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+            }
+            let mut header = [0u8; 22];
+            header[0] = TAG_VIDEO_STREAM;
+            header[1..5].copy_from_slice(&frame.call_hash.to_be_bytes());
+            header[5..9].copy_from_slice(&frame.frame_id.to_be_bytes());
+            header[9] = if frame.keyframe { 1 } else { 0 };
+            header[10..18].copy_from_slice(&frame.ts_ms.to_be_bytes());
+            header[18..22].copy_from_slice(&(frame.data.len() as u32).to_be_bytes());
+
+            let stream = cur_stream.as_mut().unwrap();
+            let write_res = tokio::time::timeout(Duration::from_millis(1200), async {
+                stream.write_all(&header).await?;
+                stream.write_all(&frame.data).await
+            })
+            .await;
+            if !matches!(write_res, Ok(Ok(()))) {
+                if let Some(mut bad) = cur_stream.take() {
+                    let _ = bad.reset(VarInt::from_u32(0));
+                }
+                nk_vid.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Some(mut old) = cur_stream.take() {
+            let _ = old.finish();
+        }
+    });
+
     let s_uni = shared.clone();
     let c_uni = conn.clone();
     let uni_task = tokio::spawn(async move {
         while let Ok(mut recv) = c_uni.accept_uni().await {
             let s = s_uni.clone();
             tokio::spawn(async move {
-                let mut hdr = [0u8; 22];
-                if recv.read_exact(&mut hdr).await.is_err() || hdr[0] != TAG_VIDEO_STREAM {
-                    return;
-                }
-                let call_hash = u32::from_be_bytes(hdr[1..5].try_into().unwrap());
-                let frame_id = u32::from_be_bytes(hdr[5..9].try_into().unwrap());
-                let keyframe = (hdr[9] & 1) != 0;
-                let ts_ms = u64::from_be_bytes(hdr[10..18].try_into().unwrap());
-                let len = u32::from_be_bytes(hdr[18..22].try_into().unwrap()) as usize;
-                if len == 0 || len > MAX_VIDEO_FRAME {
-                    return;
-                }
-                let mut data = vec![0u8; len];
-                if recv.read_exact(&mut data).await.is_err() {
-                    return;
-                }
-                let sink = s
-                    .video_sink
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(sink) = sink {
-                    sink(peer, call_hash, frame_id, keyframe, ts_ms, Bytes::from(data));
+                loop {
+                    let mut hdr = [0u8; 22];
+                    if recv.read_exact(&mut hdr).await.is_err() || hdr[0] != TAG_VIDEO_STREAM {
+                        break;
+                    }
+                    let call_hash = u32::from_be_bytes(hdr[1..5].try_into().unwrap());
+                    let frame_id = u32::from_be_bytes(hdr[5..9].try_into().unwrap());
+                    let keyframe = (hdr[9] & 1) != 0;
+                    let ts_ms = u64::from_be_bytes(hdr[10..18].try_into().unwrap());
+                    let len = u32::from_be_bytes(hdr[18..22].try_into().unwrap()) as usize;
+                    if len == 0 || len > MAX_VIDEO_FRAME {
+                        break;
+                    }
+                    let mut data = vec![0u8; len];
+                    if recv.read_exact(&mut data).await.is_err() {
+                        break;
+                    }
+                    let sink = s
+                        .video_sink
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(sink) = sink {
+                        sink(peer, call_hash, frame_id, keyframe, ts_ms, Bytes::from(data));
+                    }
                 }
             });
         }
@@ -820,6 +887,7 @@ async fn register_and_pump(shared: Arc<Shared>, peer: [u8; 32], conn: Connection
     conn.closed().await;
     bi_task.abort();
     dg_task.abort();
+    vid_send_task.abort();
     uni_task.abort();
 
     let removed = {

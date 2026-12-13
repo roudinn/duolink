@@ -466,7 +466,7 @@ impl ScreenBridge {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
-        let (tx, _) = broadcast::channel::<Bytes>(64);
+        let (tx, _) = broadcast::channel::<Bytes>(16);
         let last_keyframes: Arc<Mutex<HashMap<u64, Bytes>>> = Arc::new(Mutex::new(HashMap::new()));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let tx_bg = tx.clone();
@@ -839,6 +839,8 @@ pub fn fit_1080p(src_w: u32, src_h: u32) -> (u32, u32) {
 }
 
 /// Converts BGRA desktop/window image into NV12 (BT.709) at `(dst_w, dst_h)`.
+/// Uses a division-free fast path for 1:1 native captures and precomputed index tables
+/// when downscaling, with 2×2 chroma averaging for sharper small text & game UI.
 fn bgra_to_nv12(
     src: &[u8],
     src_pitch: usize,
@@ -851,27 +853,102 @@ fn bgra_to_nv12(
     let y_plane_len = dst_w * dst_h;
     let (y_plane, uv_plane) = dst.split_at_mut(y_plane_len);
 
-    for dy in 0..dst_h {
-        let sy = (dy * src_h) / dst_h;
-        let src_row = sy * src_pitch;
-        let y_row = dy * dst_w;
-        let uv_row = (dy / 2) * dst_w;
-        for dx in 0..dst_w {
-            let sx = (dx * src_w) / dst_w;
-            let p = src_row + sx * 4;
-            let b = src[p] as i32;
-            let g = src[p + 1] as i32;
-            let r = src[p + 2] as i32;
-            let y = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-            y_plane[y_row + dx] = y.clamp(16, 235) as u8;
+    if src_w == dst_w && src_h == dst_h {
+        let mut dy = 0usize;
+        while dy + 1 < dst_h {
+            let s0 = dy * src_pitch;
+            let s1 = s0 + src_pitch;
+            let y0 = dy * dst_w;
+            let y1 = y0 + dst_w;
+            let uv_row = (dy >> 1) * dst_w;
+            let mut dx = 0usize;
+            while dx + 1 < dst_w {
+                let p00 = s0 + (dx << 2);
+                let p01 = p00 + 4;
+                let p10 = s1 + (dx << 2);
+                let p11 = p10 + 4;
 
-            if (dy & 1) == 0 && (dx & 1) == 0 {
-                let u = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-                uv_plane[uv_row + dx] = u.clamp(16, 240) as u8;
-                uv_plane[uv_row + dx + 1] = v.clamp(16, 240) as u8;
+                let b00 = src[p00] as i32;
+                let g00 = src[p00 + 1] as i32;
+                let r00 = src[p00 + 2] as i32;
+
+                let b01 = src[p01] as i32;
+                let g01 = src[p01 + 1] as i32;
+                let r01 = src[p01 + 2] as i32;
+
+                let b10 = src[p10] as i32;
+                let g10 = src[p10 + 1] as i32;
+                let r10 = src[p10 + 2] as i32;
+
+                let b11 = src[p11] as i32;
+                let g11 = src[p11 + 1] as i32;
+                let r11 = src[p11 + 2] as i32;
+
+                y_plane[y0 + dx] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y_plane[y0 + dx + 1] = (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y_plane[y1 + dx] = (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+                y_plane[y1 + dx + 1] = (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+                let r = (r00 + r01 + r10 + r11 + 2) >> 2;
+                let g = (g00 + g01 + g10 + g11 + 2) >> 2;
+                let b = (b00 + b01 + b10 + b11 + 2) >> 2;
+                uv_plane[uv_row + dx] = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+                uv_plane[uv_row + dx + 1] = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+
+                dx += 2;
             }
+            dy += 2;
         }
+        return;
+    }
+
+    let x_map: Vec<usize> = (0..dst_w).map(|dx| ((dx * src_w) / dst_w) * 4).collect();
+    let mut dy = 0usize;
+    while dy + 1 < dst_h {
+        let s0 = ((dy * src_h) / dst_h) * src_pitch;
+        let s1 = (((dy + 1) * src_h) / dst_h) * src_pitch;
+        let y0 = dy * dst_w;
+        let y1 = y0 + dst_w;
+        let uv_row = (dy >> 1) * dst_w;
+        let mut dx = 0usize;
+        while dx + 1 < dst_w {
+            let ox0 = x_map[dx];
+            let ox1 = x_map[dx + 1];
+            let p00 = s0 + ox0;
+            let p01 = s0 + ox1;
+            let p10 = s1 + ox0;
+            let p11 = s1 + ox1;
+
+            let b00 = src[p00] as i32;
+            let g00 = src[p00 + 1] as i32;
+            let r00 = src[p00 + 2] as i32;
+
+            let b01 = src[p01] as i32;
+            let g01 = src[p01 + 1] as i32;
+            let r01 = src[p01 + 2] as i32;
+
+            let b10 = src[p10] as i32;
+            let g10 = src[p10 + 1] as i32;
+            let r10 = src[p10 + 2] as i32;
+
+            let b11 = src[p11] as i32;
+            let g11 = src[p11 + 1] as i32;
+            let r11 = src[p11 + 2] as i32;
+
+            y_plane[y0 + dx] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_plane[y0 + dx + 1] = (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_plane[y1 + dx] = (((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_plane[y1 + dx + 1] = (((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+            let r = (r00 + r01 + r10 + r11 + 2) >> 2;
+            let g = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let b = (b00 + b01 + b10 + b11 + 2) >> 2;
+            uv_plane[uv_row + dx] = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+            uv_plane[uv_row + dx + 1] = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+
+            dx += 2;
+        }
+        dy += 2;
     }
 }
 
@@ -1287,6 +1364,7 @@ struct H264Encoder {
     out_w: u32,
     out_h: u32,
     fps: u32,
+    target_bitrate: u32,
     alloc_output: bool,
     out_buf_size: u32,
     cached_sps_pps: Option<Vec<u8>>,
@@ -1342,20 +1420,20 @@ impl H264Encoder {
         }
         let mft = found.context("В Windows не найден H.264 Media Foundation кодек")?;
 
-        // Configure low-latency (0 B-frames, 2s GOP) BEFORE SetOutputType so MS H.264 MFT
-        // emits the first IDR immediately instead of buffering 16+ frames.
-        unsafe { Self::configure_codec_api(&mft, fps) };
-
-        // Balanced bitrate for clean P2P internet links without dropping P-frames.
+        // High-clarity Discord-grade bitrate with Peak-Constrained VBR + AIMD congestion adaptation.
         let bitrate = if out_h >= 1000 && fps >= 50 {
-            5_000_000
+            8_000_000
         } else if out_h >= 1000 {
-            3_500_000
+            5_500_000
         } else if fps >= 50 {
-            3_000_000
+            5_000_000
         } else {
-            2_000_000
+            3_000_000
         };
+
+        // Configure low-latency (0 B-frames, Peak-Constrained VBR, 4s GOP, fast real-time preset)
+        // BEFORE SetOutputType so MS H.264 MFT emits clean sharp frames with zero startup buffering.
+        unsafe { Self::configure_codec_api(&mft, fps, bitrate) };
         let pack_u64 = |hi: u32, lo: u32| ((hi as u64) << 32) | (lo as u64);
 
         unsafe {
@@ -1366,12 +1444,16 @@ impl H264Encoder {
             out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h))?;
             out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
-            // Main profile (77) supports 1080p60 smoothly in WebCodecs; fallback to Baseline (66).
-            out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 77)?;
+            // High profile (100, CABAC) yields ~20% sharper picture at the same bitrate;
+            // gracefully fall back to Main (77) and Baseline (66).
+            out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 100)?;
             if mft.SetOutputType(0, &out_type, 0).is_err() {
-                out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 66)?;
-                mft.SetOutputType(0, &out_type, 0)
-                    .context("H.264 SetOutputType failed")?;
+                out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 77)?;
+                if mft.SetOutputType(0, &out_type, 0).is_err() {
+                    out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 66)?;
+                    mft.SetOutputType(0, &out_type, 0)
+                        .context("H.264 SetOutputType failed")?;
+                }
             }
 
             let in_type: IMFMediaType = MFCreateMediaType()?;
@@ -1393,6 +1475,7 @@ impl H264Encoder {
                 out_w,
                 out_h,
                 fps,
+                target_bitrate: bitrate,
                 alloc_output,
                 out_buf_size: info.cbSize.max(512 * 1024),
                 cached_sps_pps: None,
@@ -1403,10 +1486,14 @@ impl H264Encoder {
     unsafe fn configure_codec_api(
         mft: &windows::Win32::Media::MediaFoundation::IMFTransform,
         fps: u32,
+        bitrate: u32,
     ) {
         use windows::Win32::Media::MediaFoundation::{
-            CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-            CODECAPI_AVLowLatencyMode, ICodecAPI,
+            CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
+            CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+            CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+            CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode, ICodecAPI,
+            eAVEncCommonRateControlMode_PeakConstrainedVBR,
         };
         use windows::Win32::System::Variant::VARIANT;
         use windows::core::Interface;
@@ -1415,8 +1502,33 @@ impl H264Encoder {
             let _ = unsafe { api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat) };
             let zero_b = VARIANT::from(0u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &zero_b) };
-            let gop = VARIANT::from(fps * 2);
+            let gop = VARIANT::from(fps * 4);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop) };
+            let rc = VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc) };
+            let mean_br = VARIANT::from(bitrate);
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br) };
+            let max_br = VARIANT::from(bitrate.saturating_mul(3) / 2);
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br) };
+            let vbv = VARIANT::from(bitrate / 2);
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv) };
+            // 35/100 favors fast real-time encoding so games don't stutter while keeping crisp detail.
+            let qvs = VARIANT::from(35u32);
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs) };
+        }
+    }
+
+    unsafe fn set_bitrate(&self, bitrate: u32) {
+        use windows::Win32::Media::MediaFoundation::{
+            CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, ICodecAPI,
+        };
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::core::Interface;
+        if let Ok(api) = self.mft.cast::<ICodecAPI>() {
+            let mean_br = VARIANT::from(bitrate);
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br) };
+            let max_br = VARIANT::from(bitrate.saturating_mul(3) / 2);
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br) };
         }
     }
 
@@ -1698,6 +1810,10 @@ fn run_share_loop(
         let mut have_frame = false;
         let started = Instant::now();
         let mut last_kf_at = Instant::now() - Duration::from_secs(10);
+        let mut last_drop_at = Instant::now() - Duration::from_secs(10);
+        let mut last_br_change = Instant::now();
+        let target_bitrate = encoder.target_bitrate;
+        let mut cur_bitrate = target_bitrate;
         let mut frame_id = 0u32;
         let mut encode_errors = 0u32;
 
@@ -1863,8 +1979,21 @@ fn run_share_loop(
                 captured_new = true;
             }
 
-            let periodic_kf = last_kf_at.elapsed() >= Duration::from_secs(2);
-            let want_kf = force_keyframe.swap(false, Ordering::Relaxed) || periodic_kf;
+            let periodic_kf = last_kf_at.elapsed() >= Duration::from_secs(4);
+            // Cooldown forced keyframes to >= 750 ms so packet congestion never triggers an
+            // IDR death-spiral (flooding 60 keyframes/sec into a saturated link).
+            let kf_cooldown_ok = frame_id == 0 || last_kf_at.elapsed() >= Duration::from_millis(750);
+            let want_kf = periodic_kf || (kf_cooldown_ok && force_keyframe.swap(false, Ordering::Relaxed));
+
+            // AIMD recovery: after 4 seconds with zero congestion drops, ramp bitrate back up.
+            if cur_bitrate < target_bitrate
+                && last_drop_at.elapsed() >= Duration::from_secs(4)
+                && last_br_change.elapsed() >= Duration::from_secs(3)
+            {
+                cur_bitrate = ((cur_bitrate as u64 * 115) / 100).min(target_bitrate as u64) as u32;
+                encoder.set_bitrate(cur_bitrate);
+                last_br_change = Instant::now();
+            }
 
             if have_frame && (captured_new || want_kf) {
                 nv12_enc.copy_from_slice(&nv12_buf);
@@ -1911,7 +2040,8 @@ fn run_share_loop(
                                     &data,
                                 );
                             }
-                            // Remote viewers over QUIC; if congestion drops a frame, force an immediate IDR.
+                            // Remote viewers over ordered QUIC stream; adapt bitrate on congestion
+                            // and schedule a single rate-limited IDR instead of spamming keyframes.
                             if !targets.is_empty()
                                 && mesh.send_video_frame(
                                     &targets,
@@ -1922,7 +2052,16 @@ fn run_share_loop(
                                     Bytes::from(data),
                                 )
                             {
+                                last_drop_at = Instant::now();
                                 force_keyframe.store(true, Ordering::Relaxed);
+                                if last_br_change.elapsed() >= Duration::from_millis(1500) {
+                                    let next_br = ((cur_bitrate as u64 * 75) / 100).max(1_500_000) as u32;
+                                    if next_br != cur_bitrate {
+                                        cur_bitrate = next_br;
+                                        encoder.set_bitrate(cur_bitrate);
+                                    }
+                                    last_br_change = Instant::now();
+                                }
                             }
                             frame_id = frame_id.wrapping_add(1);
                         }

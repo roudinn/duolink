@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.40";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.40";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.41";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.41";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -300,6 +300,7 @@ enum Action {
     CallStartScreen { source_id: String, max_height: u32, fps: u32, audio: bool },
     CallStopScreen,
     CallWatchScreen { id: Option<String> },
+    CallRequestKeyframe { stream_id: String },
     CallSetPreview { on: bool },
     /// Enter or leave native borderless fullscreen for the screen-share stage.
     SetFullscreen { on: bool },
@@ -2743,6 +2744,29 @@ impl App {
                 });
                 self.set_watching_screen(target);
                 self.sync_call_view();
+            }
+            Action::CallRequestKeyframe { stream_id } => {
+                if let Some(call) = self.active_call.as_ref() {
+                    let self_sid = format!("{:016x}", stream_id_for(&self.identity.public));
+                    if stream_id == self_sid {
+                        if let Some(s) = &call.sharer {
+                            s.request_keyframe();
+                        }
+                    } else if let Some(mesh) = &self.mesh {
+                        for peer in call.streams.keys() {
+                            if format!("{:016x}", stream_id_for(peer)) == stream_id {
+                                mesh.send_packet(
+                                    *peer,
+                                    MeshPacket::ScreenKeyframeReq {
+                                        call_id: call.call_id.clone(),
+                                    },
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                return Ok(());
             }
             Action::CallSetPreview { on } => {
                 if let Some(call) = self.active_call.as_mut() {
