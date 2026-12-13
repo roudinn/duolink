@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.48">
-  <script src="/i18n.js?v=1.16.48" defer></script>
-  <script src="/sounds.js?v=1.16.48" defer></script>
-  <script src="/app.js?v=1.16.48" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.49">
+  <script src="/i18n.js?v=1.16.49" defer></script>
+  <script src="/sounds.js?v=1.16.49" defer></script>
+  <script src="/app.js?v=1.16.49" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -180,7 +180,7 @@
 
         <div class="chat-messages-wrap">
           <div id="chat-messages" class="chat-messages"></div>
-          <button type="button" id="chat-scroll-bottom" class="scroll-bottom-btn" data-action="scroll_chat_bottom" title="К последним сообщениям" aria-label="Вниз" hidden>
+          <button type="button" id="chat-scroll-bottom" class="scroll-bottom-btn" data-action="scroll_chat_bottom" title="К последним сообщениям" aria-label="Вниз" aria-hidden="true" tabindex="-1">
             <svg aria-hidden="true"><use href="#i-arrow-down"/></svg>
           </button>
         </div>

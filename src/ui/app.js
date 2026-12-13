@@ -813,9 +813,13 @@ function formatDateLabel(ts) {
 
 function updateScrollBottomBtn() {
   const box = $("chat-messages");
-  if (!box) return;
+  const btn = $("chat-scroll-bottom");
+  if (!box || !btn) return;
   const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
-  show("chat-scroll-bottom", dist > 180);
+  const visible = dist > 180;
+  btn.classList.toggle("is-visible", visible);
+  btn.setAttribute("aria-hidden", String(!visible));
+  btn.tabIndex = visible ? 0 : -1;
 }
 
 function setToggleIcon(btnId, active, iconOn, iconOff, labelOn, labelOff) {
@@ -1391,6 +1395,8 @@ function renderChat(next) {
   }
   const msgById = new Map(list.map((x) => [x.id, x]));
   const prevSeen = seenMsgIdsByChat.get(cid);
+  const prevReacts = seenReactionsByChat.get(cid);
+  const nextReacts = new Set();
   const rows = [];
   let prevSender = null;
   let prevTs = 0;
@@ -1488,9 +1494,12 @@ function renderChat(next) {
       const rbar = document.createElement("div");
       rbar.className = "msg-reactions";
       for (const r of m.reactions) {
+        const rk = `${m.id}:${r.emoji}`;
+        nextReacts.add(rk);
+        const isNewReact = Boolean(!chatChanged && prevReacts && !prevReacts.has(rk));
         const pill = document.createElement("button");
         pill.type = "button";
-        pill.className = `react-pill${r.me ? " is-me" : ""}`;
+        pill.className = `react-pill${r.me ? " is-me" : ""}${isNewReact ? " is-new" : ""}`;
         pill.dataset.action = "toggle_reaction";
         pill.dataset.id = m.id;
         pill.dataset.emoji = r.emoji;
@@ -1542,6 +1551,7 @@ function renderChat(next) {
     rows.push(row);
   }
   seenMsgIdsByChat.set(cid, new Set(list.map((x) => x.id)));
+  seenReactionsByChat.set(cid, nextReacts);
   box.replaceChildren(...rows);
   if (atBottom || rows.length <= 20) box.scrollTop = box.scrollHeight;
   updateScrollBottomBtn();
@@ -1665,17 +1675,25 @@ function closeFriendMenu() {
   show("friend-menu", false);
 }
 
+function positionContextMenu(menu, x, y, fallbackH = 190) {
+  show(menu.id, false);
+  void menu.offsetWidth;
+  show(menu.id, true);
+  const mw = menu.offsetWidth || 224;
+  const mh = menu.offsetHeight || fallbackH;
+  const openLeft = x + mw + 8 > window.innerWidth;
+  const openUp = y + mh + 8 > window.innerHeight;
+  menu.style.transformOrigin = `${openUp ? "bottom" : "top"} ${openLeft ? "right" : "left"}`;
+  menu.style.left = `${Math.max(8, Math.min(window.innerWidth - mw - 8, x))}px`;
+  menu.style.top = `${Math.max(8, Math.min(window.innerHeight - mh - 8, y))}px`;
+}
+
 function openFriendMenu(friend, x, y) {
   closePeerMenu();
   friendMenuId = friend.id;
   text("friend-menu-name", `${friend.name}#${friend.tag}`);
   text("friend-menu-sub", friend.online ? tr("В сети") : tr("Офлайн"));
-  const menu = $("friend-menu");
-  show("friend-menu", true);
-  const mw = menu.offsetWidth || 224;
-  const mh = menu.offsetHeight || 190;
-  menu.style.left = `${Math.max(8, Math.min(window.innerWidth - mw - 8, x))}px`;
-  menu.style.top = `${Math.max(8, Math.min(window.innerHeight - mh - 8, y))}px`;
+  positionContextMenu($("friend-menu"), x, y, 190);
 }
 
 function copyTextFallback(str) {
@@ -1808,6 +1826,8 @@ let editingMsg = null;
 let lastActiveChatForComposer = null;
 let lastRenderedChatId = null;
 const seenMsgIdsByChat = new Map();
+const seenReactionsByChat = new Map();
+let toastLeaveTimer = null;
 
 function renderComposerBanner() {
   const cid = state?.activeChat;
@@ -1891,12 +1911,7 @@ function openPeerMenu(peer, x, y) {
   muteBtn.textContent = peer.localMuted ? tr("Размутить для себя") : tr("Замутить для себя");
   muteBtn.classList.toggle("is-danger", !peer.localMuted);
   show("peer-menu-watch", Boolean(peer.sharing));
-  const menu = $("peer-menu");
-  show("peer-menu", true);
-  const mw = menu.offsetWidth || 224;
-  const mh = menu.offsetHeight || 180;
-  menu.style.left = `${Math.max(8, Math.min(window.innerWidth - mw - 8, x))}px`;
-  menu.style.top = `${Math.max(8, Math.min(window.innerHeight - mh - 8, y))}px`;
+  positionContextMenu($("peer-menu"), x, y, 180);
 }
 
 function renderIncomingCall(next) {
@@ -2125,12 +2140,21 @@ function toast(message) {
     line("settings-feedback", message);
     return;
   }
+  const toastEl = $("toast");
   text("toast", message);
-  $("toast").hidden = true;
-  void $("toast").offsetWidth;
-  $("toast").hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => show("toast", false), 4000);
+  clearTimeout(toastLeaveTimer);
+  toastEl.classList.remove("is-leaving");
+  toastEl.hidden = true;
+  void toastEl.offsetWidth;
+  toastEl.hidden = false;
+  toastTimer = setTimeout(() => {
+    toastEl.classList.add("is-leaving");
+    toastLeaveTimer = setTimeout(() => {
+      toastEl.hidden = true;
+      toastEl.classList.remove("is-leaving");
+    }, 150);
+  }, 3850);
 }
 
 function cancelRemove(id) {
@@ -2378,11 +2402,21 @@ document.addEventListener("click", (e) => {
       case "close_screen_picker":
         $("screen-picker").close();
         break;
-      case "picker_tab":
-        pickerTab = id === "screen" ? "screen" : "window";
-        pickerSourceId = null;
-        if (state) renderScreenPicker(state);
+      case "picker_tab": {
+        const nextTab = id === "screen" ? "screen" : "window";
+        if (nextTab !== pickerTab) {
+          pickerTab = nextTab;
+          pickerSourceId = null;
+          const list = $("picker-list");
+          if (list) {
+            list.classList.remove("is-tab-swap");
+            void list.offsetWidth;
+            list.classList.add("is-tab-swap");
+          }
+          if (state) renderScreenPicker(state);
+        }
         break;
+      }
       case "picker_select":
         pickerSourceId = id;
         if (state) renderScreenPicker(state);
