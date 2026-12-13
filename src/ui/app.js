@@ -1047,6 +1047,7 @@ function renderCall(next) {
   show("call-stage", stageHere);
   const chatView = $("chat");
   if (!stageHere) {
+    if (stageFullscreenId !== null) setStageFullscreen(null);
     chatView?.classList.remove("is-chat-hidden");
     chatUnreadWhileHidden = false;
     stopScreenPlayer();

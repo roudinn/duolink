@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.45";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.45";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.46";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.46";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -90,6 +90,22 @@ fn memory_level(view: &WebView, low: bool) {
         {
             let _ = core.SetMemoryUsageTargetLevel(level);
         }
+    }
+}
+
+/// Hides the DuoLink window from DXGI/GDI screen capture while the user is
+/// sharing their screen so self-preview (and fullscreen self-preview) never
+/// creates an infinite Hall-of-Mirrors tunnel.
+// platform: windows
+fn set_exclude_from_capture(window: &tao::window::Window, exclude: bool) {
+    use tao::platform::windows::WindowExtWindows;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+    let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
+    let affinity = if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, affinity);
     }
 }
 
@@ -4332,6 +4348,7 @@ pub fn run(hidden: bool) -> Result<()> {
     spawn_global_hotkey_thread(hotkey_shared.clone(), event_loop.create_proxy());
     let bounds_data = data.clone();
     let mut in_stream_fs = false;
+    let mut excluded_from_capture = false;
     let mut last_normal_bounds = load_window_bounds(&data);
     let mut app = App::new(
         data,
@@ -4380,6 +4397,11 @@ pub fn run(hidden: bool) -> Result<()> {
                 if let Err(error) = app.action(action, &view, &mut tray_handle) {
                     let _ = toast(&view, &error.to_string());
                 }
+                let sharing_now = app.active_call.as_ref().is_some_and(|c| c.sharer.is_some());
+                if sharing_now != excluded_from_capture {
+                    excluded_from_capture = sharing_now;
+                    set_exclude_from_capture(&window, sharing_now);
+                }
                 if app.quit {
                     if let Some(b) = last_normal_bounds {
                         save_window_bounds(&bounds_data, b);
@@ -4394,6 +4416,11 @@ pub fn run(hidden: bool) -> Result<()> {
             }
             WindowEvent::MainEventsCleared => {
                 app.poll(&view, &mut tray_handle);
+                let sharing_now = app.active_call.as_ref().is_some_and(|c| c.sharer.is_some());
+                if sharing_now != excluded_from_capture {
+                    excluded_from_capture = sharing_now;
+                    set_exclude_from_capture(&window, sharing_now);
+                }
                 if app.quit {
                     if let Some(b) = last_normal_bounds {
                         save_window_bounds(&bounds_data, b);
