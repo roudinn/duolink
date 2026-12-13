@@ -413,6 +413,8 @@ const EN = Object.freeze({
   "Загрузить": "Upload",
   "Не беспокоить": "Do Not Disturb",
   "Отключает звуки, звонки и уведомления": "Mutes sounds, ringtones, and notifications",
+  "Максимальный": "Maximum",
+  "Мягкий": "Soft",
 });
 
 const language = document.getElementById("language");

@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.43";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.43";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.44";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.44";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -2637,6 +2637,15 @@ impl App {
                         call.started_at = Instant::now();
                     }
                     if let Some(mesh) = &self.mesh {
+                        for k in &current_peers {
+                            mesh.send_packet(
+                                *k,
+                                MeshPacket::CallJoin {
+                                    call_id: call_id.clone(),
+                                    chat_id: target_chat_id.clone(),
+                                },
+                            );
+                        }
                         mesh.send_packet(
                             new_key,
                             MeshPacket::CallJoin {
@@ -2937,8 +2946,8 @@ impl App {
         let (host_struct, host_latency, host_done) = self.host.poll(true);
         // Someone new knocked: get the host's attention.
         if self.host.waiting() > waiting {
-            self.attention = true;
-            if self.sounds {
+            self.attention = !self.dnd;
+            if self.sounds && !self.dnd {
                 crate::audio::play_chime();
             }
         }

@@ -830,8 +830,7 @@ function setToggleIcon(btnId, active, iconOn, iconOff, labelOn, labelOff) {
   if (use) use.setAttribute("href", active ? iconOff : iconOn);
 }
 
-/** One screen-share tile: canvas + hover bar with name, volume, pin, fullscreen
- *  and (for your own stream) a hide-preview eye. */
+/** One screen-share tile: canvas + cinema fullscreen top bar + clean bottom hover bar. */
 function buildStreamTile(s, isFocused, canFocus = true) {
   const tile = document.createElement("div");
   tile.className = "screen-tile";
@@ -846,16 +845,27 @@ function buildStreamTile(s, isFocused, canFocus = true) {
   canvas.width = s.width || 1920;
   canvas.height = s.height || 1080;
 
+  // Fullscreen top bar: avatar + streamer name + LIVE pill + resolution + zoom reset chip
+  const topBar = document.createElement("div");
+  topBar.className = "fs-top-bar";
+  const topWho = document.createElement("div");
+  topWho.className = "fs-top-who";
+  const topAv = document.createElement("span");
+  topAv.className = "avatar";
+  avatar(topAv, s.name, s.id);
+  const topName = document.createElement("b");
+  topName.textContent = s.isSelf ? `${s.name} (${tr("Вы")})` : s.name;
+  const topLive = document.createElement("span");
+  topLive.className = "stream-live-pill";
+  topLive.textContent = "LIVE";
+  const topMeta = document.createElement("span");
+  topMeta.className = "fs-top-meta";
+  topMeta.textContent = `${s.height || 1080}p · ${s.fps || 60} FPS`;
+  topWho.append(topAv, topName, topLive, topMeta);
+  topBar.append(topWho);
+
   const bar = document.createElement("div");
   bar.className = "screen-bar";
-  const lbl = document.createElement("span");
-  lbl.className = "screen-label";
-  const who = document.createElement("b");
-  who.textContent = s.isSelf ? `${s.name} (${tr("Вы")})` : s.name;
-  const meta = document.createElement("small");
-  meta.textContent = `${s.width}×${s.height} · ${s.fps} FPS`;
-  lbl.append(who, meta);
-  bar.append(lbl);
 
   const btn = (action, icon, title, extraClass = "") => {
     const b = document.createElement("button");
@@ -868,6 +878,18 @@ function buildStreamTile(s, isFocused, canFocus = true) {
     b.innerHTML = `<svg aria-hidden="true"><use href="#${icon}"/></svg>`;
     return b;
   };
+
+  // Left slot: inline label (windowed mode) + volume controls (both modes)
+  const leftGroup = document.createElement("div");
+  leftGroup.className = "fs-bar-left";
+  const lbl = document.createElement("span");
+  lbl.className = "screen-label fs-hide";
+  const who = document.createElement("b");
+  who.textContent = s.isSelf ? `${s.name} (${tr("Вы")})` : s.name;
+  const meta = document.createElement("small");
+  meta.textContent = `${s.width}×${s.height} · ${s.fps} FPS`;
+  lbl.append(who, meta);
+  bar.append(lbl);
 
   if (!s.isSelf) {
     const volPct = Math.round((s.volume ?? 1) * 100);
@@ -883,13 +905,40 @@ function buildStreamTile(s, isFocused, canFocus = true) {
     vol.max = "200";
     vol.value = String(volPct);
     vol.className = "tile-vol";
+    vol.style.setProperty("--pct", `${Math.round(volPct / 2)}%`);
     vol.dataset.peerId = s.id;
     vol.title = tr("Громкость демки");
     volWrap.append(muteBtn, vol);
-    bar.append(volWrap);
+    leftGroup.append(volWrap);
   }
+  bar.append(leftGroup);
 
-  // Fullscreen-only zoom controls (-, 100%, +); mouse wheel also zooms smoothly 1x..4x.
+  // Center slot (fullscreen only): clean 3-button call pill (mute, deafen, hangup)
+  const centerGroup = document.createElement("div");
+  centerGroup.className = "fs-bar-center";
+  const fsMute = document.createElement("button");
+  fsMute.type = "button";
+  fsMute.className = "round fs-call-mute";
+  fsMute.dataset.action = "call_toggle_mute";
+  fsMute.innerHTML = '<svg aria-hidden="true"><use href="#i-mic"/></svg>';
+  const fsDeaf = document.createElement("button");
+  fsDeaf.type = "button";
+  fsDeaf.className = "round fs-call-deafen";
+  fsDeaf.dataset.action = "call_toggle_deafen";
+  fsDeaf.innerHTML = '<svg aria-hidden="true"><use href="#i-headset"/></svg>';
+  const fsHang = document.createElement("button");
+  fsHang.type = "button";
+  fsHang.className = "round danger";
+  fsHang.dataset.action = "call_leave";
+  fsHang.title = tr("Завершить звонок");
+  fsHang.setAttribute("aria-label", tr("Завершить звонок"));
+  fsHang.innerHTML = '<svg aria-hidden="true"><use href="#i-hangup"/></svg>';
+  centerGroup.append(fsMute, fsDeaf, fsHang);
+  bar.append(centerGroup);
+
+  // Right slot: zoom controls (fullscreen) + unfocus/fullscreen/exit-fs/hide-preview
+  const rightGroup = document.createElement("div");
+  rightGroup.className = "fs-bar-right";
   const zoomGroup = document.createElement("div");
   zoomGroup.className = "tile-zoom-group fs-only";
   const zOut = btn("tile_zoom_out", "i-minus", pick("Отдалить", "Zoom out"));
@@ -901,20 +950,21 @@ function buildStreamTile(s, isFocused, canFocus = true) {
   zVal.textContent = "100%";
   const zIn = btn("tile_zoom_in", "i-plus", pick("Приблизить", "Zoom in"));
   zoomGroup.append(zOut, zVal, zIn);
-  bar.append(zoomGroup);
+  rightGroup.append(zoomGroup);
 
   if (canFocus) {
     if (isFocused) {
-      bar.append(btn("tile_unfocus", "i-collapse", tr("Вернуть сетку"), "fs-hide"));
+      rightGroup.append(btn("tile_unfocus", "i-collapse", tr("Вернуть сетку"), "fs-hide"));
     } else {
-      bar.append(btn("tile_focus", "i-expand", tr("Увеличить"), "fs-hide"));
+      rightGroup.append(btn("tile_focus", "i-expand", tr("Увеличить"), "fs-hide"));
     }
   }
-  bar.append(btn("tile_fullscreen", "i-fullscreen", tr("На весь экран"), "fs-hide"));
-  bar.append(btn("tile_fullscreen", "i-exit-fs", pick("Выйти из полноэкранного режима (Esc)", "Exit fullscreen (Esc)"), "fs-only"));
-  if (s.isSelf) bar.append(btn("tile_hide_preview", "i-eye-off", tr("Скрыть свой превью"), "fs-hide"));
+  rightGroup.append(btn("tile_fullscreen", "i-fullscreen", tr("На весь экран"), "fs-hide"));
+  rightGroup.append(btn("tile_fullscreen", "i-exit-fs", pick("Выйти из полноэкранного режима (Esc)", "Exit fullscreen (Esc)"), "fs-only"));
+  if (s.isSelf) rightGroup.append(btn("tile_hide_preview", "i-eye-off", tr("Скрыть свой превью"), "fs-hide"));
+  bar.append(rightGroup);
 
-  tile.append(canvas, bar);
+  tile.append(canvas, topBar, bar);
   return tile;
 }
 
@@ -1105,9 +1155,25 @@ function renderCall(next) {
       // Keep the focused tile's volume slider & mute icon synced to this peer's persisted volume.
       const pct = Math.round((focused.volume ?? 1) * 100);
       const inp = screenGrid.querySelector(`.tile-vol[data-peer-id="${focused.id}"]`);
-      if (inp && document.activeElement !== inp && Number(inp.value) !== pct) inp.value = String(pct);
+      if (inp && document.activeElement !== inp && Number(inp.value) !== pct) {
+        inp.value = String(pct);
+        inp.style.setProperty("--pct", `${Math.round(pct / 2)}%`);
+      }
       const use = screenGrid.querySelector(`.tile-vol-btn[data-peer-id="${focused.id}"] use`);
       if (use) use.setAttribute("href", pct === 0 ? "#i-volume-off" : "#i-volume");
+    }
+    // Keep fullscreen call controls synced with mute/deafen state.
+    for (const mb of screenGrid.querySelectorAll(".fs-call-mute")) {
+      mb.classList.toggle("danger", Boolean(c.muted));
+      mb.setAttribute("aria-pressed", String(Boolean(c.muted)));
+      const u = mb.querySelector("use");
+      if (u) u.setAttribute("href", c.muted ? "#i-mic-off" : "#i-mic");
+    }
+    for (const db of screenGrid.querySelectorAll(".fs-call-deafen")) {
+      db.classList.toggle("danger", Boolean(c.deafened));
+      db.setAttribute("aria-pressed", String(Boolean(c.deafened)));
+      const u = db.querySelector("use");
+      if (u) u.setAttribute("href", c.deafened ? "#i-headset-off" : "#i-headset");
     }
     if (stageFullscreenId !== null) {
       const alive = streams.some((s) => s.streamId === stageFullscreenId);
@@ -1299,7 +1365,9 @@ function renderChat(next) {
   // so existing messages & images never flash when starting/ending a call.
   const key = JSON.stringify([language.value, cid, list, list.length === 0 ? inThisCall : 0, avatarsKey(next.avatars)]);
   if (box.dataset.key === key) return;
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  const chatChanged = lastRenderedChatId !== cid;
+  lastRenderedChatId = cid;
+  const atBottom = chatChanged || box.scrollHeight - box.scrollTop - box.clientHeight < 60;
   box.dataset.key = key;
   if (list.length === 0) {
     const welcome = document.createElement("div");
@@ -1629,6 +1697,7 @@ function copyTextFallback(str) {
 
 function openQuickSwitcher() {
   if (!state?.me?.chosen) return;
+  if (settings.open || $("screen-picker")?.open || $("group-modal")?.open || $("add-to-call-modal")?.open) return;
   const dlg = $("quick-switcher");
   if (!dlg) return;
   const inp = $("qs-input");
@@ -1705,6 +1774,7 @@ function renderQuickSwitcher() {
     }
     return btn;
   }));
+  list.querySelector(".qs-item.is-active")?.scrollIntoView({ block: "nearest" });
 }
 
 function pickQuickSwitcher(idx) {
@@ -1738,6 +1808,7 @@ const QUICK_REACTIONS = ["👍", "❤️", "😂", "🔥"];
 let replyToMsg = null;
 let editingMsg = null;
 let lastActiveChatForComposer = null;
+let lastRenderedChatId = null;
 
 function renderComposerBanner() {
   const cid = state?.activeChat;
@@ -2072,7 +2143,7 @@ function cancelRemove(id) {
 /* ---------------- events ---------------- */
 
 document.addEventListener("click", (e) => {
-  const b = e.target.closest("button[data-action], img[data-action]");
+  const b = e.target.closest("button[data-action], img[data-action], [data-action='watch_stream_tile']");
   if (b && !b.disabled) {
     const { action, id, file } = b.dataset;
     switch (action) {
@@ -2588,7 +2659,10 @@ function syncStreamVolUI(peerId, pct) {
   const icon = val === 0 ? "#i-volume-off" : "#i-volume";
   const selInp = peerId ? `.tile-vol[data-peer-id="${peerId}"]` : ".tile-vol";
   const selBtn = peerId ? `.tile-vol-btn[data-peer-id="${peerId}"] use` : ".tile-vol-btn use";
-  for (const inp of document.querySelectorAll(selInp)) inp.value = String(val);
+  for (const inp of document.querySelectorAll(selInp)) {
+    inp.value = String(val);
+    inp.style.setProperty("--pct", `${Math.round(val / 2)}%`);
+  }
   for (const use of document.querySelectorAll(selBtn)) use.setAttribute("href", icon);
 }
 
@@ -2598,7 +2672,7 @@ function showFsHud() {
   clearTimeout(fsHudTimer);
   fsHudTimer = setTimeout(() => {
     if (stageFullscreenId === null) return;
-    if (document.querySelector(".screen-tile.is-fs .screen-bar:hover")) return;
+    if (document.querySelector(".screen-tile.is-fs .screen-bar:hover, .screen-tile.is-fs .fs-top-bar:hover")) return;
     document.body.classList.remove("is-fs-hud");
   }, 2400);
 }
