@@ -526,7 +526,7 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
 .danger-btn:hover { background: rgb(248 113 113 / .14); }
 
 /* screen & window picker modal */
-#screen-picker { width: min(500px, calc(100vw - 28px)); }
+#screen-picker { width: min(620px, calc(100vw - 28px)); }
 .picker-tabs {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -550,32 +550,75 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
 .picker-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  max-height: 230px;
+  gap: 10px;
+  max-height: 336px;
   overflow-y: auto;
   padding: 2px;
 }
 .picker-card {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  padding: 12px 13px;
-  border: 1px solid var(--sep);
-  border-radius: var(--card);
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  border: 1.5px solid var(--sep);
+  border-radius: 16px;
   background: var(--surface);
   text-align: left;
-  transition: background-color 140ms, border-color 140ms;
+  overflow: hidden;
+  transition: background-color 140ms, border-color 140ms, box-shadow 140ms;
 }
-.picker-card:hover { background: var(--raised); }
+.picker-card:hover { background: var(--raised); border-color: var(--rim); }
 .picker-card.is-selected {
   background: var(--raised);
   border-color: var(--text);
-  box-shadow: inset 0 0 0 1px rgb(244 244 245 / .35);
+  box-shadow: 0 0 0 1px rgb(244 244 245 / .35);
+}
+.picker-thumb {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #09090b;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-bottom: 1px solid var(--sep);
+}
+.picker-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.picker-thumb svg {
+  width: 26px;
+  height: 26px;
+  color: var(--faint);
+  opacity: .5;
+}
+.picker-res-tag {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgb(11 11 12 / .78);
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  backdrop-filter: blur(6px);
+}
+.picker-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 11px 10px;
+  min-width: 0;
 }
 .picker-card b {
   width: 100%;
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -583,7 +626,7 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
 }
 .picker-card small {
   color: var(--faint);
-  font-size: 12px;
+  font-size: 11.5px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

@@ -47,6 +47,9 @@ pub struct ShareSource {
     pub app: String,
     pub width: u32,
     pub height: u32,
+    /// Cache-busting version string when a live thumbnail is cached at `/thumb/<id>?v=<thumb>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -76,6 +79,7 @@ pub fn list_sources() -> Vec<ShareSource> {
             app: format!("{}×{}", m.width, m.height),
             width: m.width.max(1) as u32,
             height: m.height.max(1) as u32,
+            thumb: None,
         });
     }
     out.extend(enumerate_windows());
@@ -258,6 +262,7 @@ fn enumerate_windows() -> Vec<ShareSource> {
                 app,
                 width: w as u32,
                 height: h as u32,
+                thumb: None,
             });
             BOOL(1)
         }
@@ -272,6 +277,168 @@ fn enumerate_windows() -> Vec<ShareSource> {
         let _ = EnumWindows(Some(callback), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     ctx.out
+}
+
+fn fit_thumb_dims(src_w: i32, src_h: i32, max_w: i32, max_h: i32) -> (i32, i32) {
+    let sw = src_w.max(1) as f64;
+    let sh = src_h.max(1) as f64;
+    let scale = (max_w as f64 / sw).min(max_h as f64 / sh).min(1.0);
+    let w = (((sw * scale).round() as i32) / 4 * 4).clamp(16, max_w);
+    let h = ((sh * scale).round() as i32).clamp(12, max_h);
+    (w, h)
+}
+
+fn bgra_to_bmp24(bgra: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let row_stride = (w as usize * 3).div_ceil(4) * 4;
+    let img_size = row_stride * h as usize;
+    let file_size = 54 + img_size;
+    let mut out = vec![0u8; file_size];
+    // BITMAPFILEHEADER (14 bytes)
+    out[0] = b'B';
+    out[1] = b'M';
+    out[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+    out[10..14].copy_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes), bottom-up 24-bit BGR
+    out[14..18].copy_from_slice(&40u32.to_le_bytes());
+    out[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+    out[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+    out[26..28].copy_from_slice(&1u16.to_le_bytes());
+    out[28..30].copy_from_slice(&24u16.to_le_bytes());
+    out[34..38].copy_from_slice(&(img_size as u32).to_le_bytes());
+
+    let src_stride = w as usize * 4;
+    for y in 0..h as usize {
+        let src_row = &bgra[y * src_stride..(y + 1) * src_stride];
+        let dst_y = (h as usize - 1) - y;
+        let dst_row = &mut out[54 + dst_y * row_stride..54 + (dst_y + 1) * row_stride];
+        for x in 0..w as usize {
+            let si = x * 4;
+            let di = x * 3;
+            dst_row[di] = src_row[si];
+            dst_row[di + 1] = src_row[si + 1];
+            dst_row[di + 2] = src_row[si + 2];
+        }
+    }
+    out
+}
+
+fn buffer_looks_non_black(bgra: &[u8]) -> bool {
+    let step = (bgra.len() / 256).max(4) & !3;
+    let mut i = 0;
+    while i + 2 < bgra.len() {
+        if bgra[i] != 0 || bgra[i + 1] != 0 || bgra[i + 2] != 0 {
+            return true;
+        }
+        i += step;
+    }
+    false
+}
+
+/// Captures compact preview thumbnails (BMP, <= 320×180) for monitors and visible windows
+/// so the screen-share picker can show live visual cards like Discord.
+pub fn capture_source_thumbnails(sources: &[ShareSource]) -> HashMap<String, Vec<u8>> {
+    use windows::Win32::{
+        Foundation::{HWND, RECT},
+        Graphics::Gdi::{
+            CAPTUREBLT, GetDC, HALFTONE, ReleaseDC, SRCCOPY, SetBrushOrgEx, SetStretchBltMode,
+            StretchBlt,
+        },
+        UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindowVisible},
+    };
+
+    const MAX_W: i32 = 320;
+    const MAX_H: i32 = 180;
+    const MAX_WINDOWS: usize = 20;
+
+    let monitors = enumerate_monitors();
+    let mut out = HashMap::new();
+    let mut win_count = 0usize;
+
+    for s in sources {
+        if let Some(idx_str) = s.id.strip_prefix("screen:") {
+            let Ok(idx) = idx_str.parse::<u32>() else { continue };
+            let Some(m) = monitors.iter().find(|m| m.idx == idx) else { continue };
+            let (tw, th) = fit_thumb_dims(m.width, m.height, MAX_W, MAX_H);
+            let Ok(dst) = GdiCapture::new(tw, th) else { continue };
+            let ok = unsafe {
+                let screen_dc = GetDC(None);
+                let _ = SetStretchBltMode(dst.mem_dc, HALFTONE);
+                let _ = SetBrushOrgEx(dst.mem_dc, 0, 0, None);
+                let res = StretchBlt(
+                    dst.mem_dc,
+                    0,
+                    0,
+                    tw,
+                    th,
+                    Some(screen_dc),
+                    m.left,
+                    m.top,
+                    m.width,
+                    m.height,
+                    SRCCOPY | CAPTUREBLT,
+                )
+                .as_bool();
+                let _ = ReleaseDC(None, screen_dc);
+                res
+            };
+            if ok {
+                out.insert(s.id.clone(), bgra_to_bmp24(dst.as_slice(), tw as u32, th as u32));
+            }
+        } else if let Some(hwnd_str) = s.id.strip_prefix("window:") {
+            if win_count >= MAX_WINDOWS {
+                continue;
+            }
+            win_count += 1;
+            let Ok(raw) = hwnd_str.parse::<usize>() else { continue };
+            let hwnd = HWND(raw as *mut _);
+            unsafe {
+                if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                    continue;
+                }
+            }
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut r).is_err() } {
+                continue;
+            }
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w < 160 || h < 90 || w > 8192 || h > 8192 {
+                continue;
+            }
+            let Ok(src) = GdiCapture::new(w, h) else { continue };
+            let mut captured = src.capture_window(hwnd, r.left, r.top);
+            if captured && !buffer_looks_non_black(src.as_slice()) {
+                captured = src.capture_rect(r.left, r.top);
+            }
+            if !captured {
+                continue;
+            }
+            let (tw, th) = fit_thumb_dims(w, h, MAX_W, MAX_H);
+            let Ok(dst) = GdiCapture::new(tw, th) else { continue };
+            let ok = unsafe {
+                let _ = SetStretchBltMode(dst.mem_dc, HALFTONE);
+                let _ = SetBrushOrgEx(dst.mem_dc, 0, 0, None);
+                StretchBlt(
+                    dst.mem_dc,
+                    0,
+                    0,
+                    tw,
+                    th,
+                    Some(src.mem_dc),
+                    0,
+                    0,
+                    w,
+                    h,
+                    SRCCOPY,
+                )
+                .as_bool()
+            };
+            if ok {
+                out.insert(s.id.clone(), bgra_to_bmp24(dst.as_slice(), tw as u32, th as u32));
+            }
+        }
+    }
+    out
 }
 
 /* ------------------------------------------- Local WebSocket for WebCodecs */

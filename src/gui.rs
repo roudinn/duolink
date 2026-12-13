@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.39";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.39";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.40";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.40";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -726,6 +726,7 @@ enum Job {
     FriendAccepted { key: [u8; 32], input: Option<String>, result: Result<()> },
     InviteSent { key: [u8; 32], at: u64, result: Result<()> },
     OutboxDelivered { key: [u8; 32], delivered: bool },
+    ShareSources { seq: u64, sources: Vec<ShareSource>, thumbs: HashMap<String, Vec<u8>> },
 }
 
 #[derive(Serialize)]
@@ -849,10 +850,15 @@ struct App {
     #[serde(skip)]
     session_active: Arc<AtomicBool>,
     #[serde(skip)]
+    thumb_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    #[serde(skip)]
+    thumb_gen: u64,
+    #[serde(skip)]
     data: PathBuf,
 }
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         data: PathBuf,
         wake: Arc<dyn Fn() + Send + Sync>,
@@ -861,6 +867,7 @@ impl App {
         prefetch_cancel: Arc<AtomicBool>,
         session_active: Arc<AtomicBool>,
         hotkey_shared: Arc<GlobalHotkeyShared>,
+        thumb_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     ) -> Result<Self> {
         let identity = match Me::load_or_create(&data) {
             Ok(identity) => identity,
@@ -960,6 +967,8 @@ impl App {
             english: false,
             prefetch_cancel,
             session_active,
+            thumb_cache,
+            thumb_gen: 0,
             data,
         };
         if app.identity.chosen {
@@ -2703,7 +2712,17 @@ impl App {
                 return Ok(());
             }
             Action::ListShareSources => {
-                self.share_sources = crate::screenshare::list_sources();
+                let sources = crate::screenshare::list_sources();
+                self.share_sources = sources.clone();
+                self.thumb_gen = self.thumb_gen.wrapping_add(1);
+                let seq = self.thumb_gen;
+                let tx = self.jobs.0.clone();
+                let wake = self.wake.clone();
+                thread::spawn(move || {
+                    let thumbs = crate::screenshare::capture_source_thumbnails(&sources);
+                    let _ = tx.send(Job::ShareSources { seq, sources, thumbs });
+                    wake();
+                });
             }
             Action::CallStartScreen { source_id, max_height, fps, audio } => {
                 self.start_screen_share(
@@ -3147,6 +3166,21 @@ impl App {
                         // It may have arrived after the user closed the session.
                         self.tell(&key, &Message::InviteCancel { at });
                     }
+                }
+                Job::ShareSources { seq, mut sources, thumbs } => {
+                    if seq != self.thumb_gen {
+                        continue;
+                    }
+                    let ver = seq.to_string();
+                    for s in &mut sources {
+                        if thumbs.contains_key(&s.id) {
+                            s.thumb = Some(ver.clone());
+                        }
+                    }
+                    if let Ok(mut cache) = self.thumb_cache.lock() {
+                        *cache = thumbs;
+                    }
+                    self.share_sources = sources;
                 }
             }
             structural = true;
@@ -3745,7 +3779,26 @@ fn open_or_toast(view: &WebView, target: &OsStr) -> Result<()> {
     Ok(())
 }
 
-fn asset(path: &str, attachments: &Path, avatars: &Path) -> Response<Cow<'static, [u8]>> {
+fn asset(
+    path: &str,
+    attachments: &Path,
+    avatars: &Path,
+    thumbs: &Mutex<HashMap<String, Vec<u8>>>,
+) -> Response<Cow<'static, [u8]>> {
+    if let Some(raw_id) = path.strip_prefix("/thumb/") {
+        let id = raw_id.replace("%3A", ":").replace("%3a", ":");
+        if let Ok(map) = thumbs.lock()
+            && let Some(bytes) = map.get(&id)
+        {
+            return Response::builder()
+                .header("Content-Type", "image/bmp")
+                .header("Cache-Control", "no-store")
+                .header("X-Content-Type-Options", "nosniff")
+                .body(Cow::Owned(bytes.clone()))
+                .unwrap();
+        }
+        return Response::builder().status(404).body(Cow::Borrowed(&[][..])).unwrap();
+    }
     if let Some(id) = path.strip_prefix("/av/") {
         if !id.is_empty()
             && id.len() <= 32
@@ -4198,6 +4251,8 @@ pub fn run(hidden: bool) -> Result<()> {
     let avatars_dir = data.join("avatars");
     let _ = fs::create_dir_all(&attachments_dir);
     let _ = fs::create_dir_all(&avatars_dir);
+    let thumb_cache: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let thumb_cache_proto = thumb_cache.clone();
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_additional_browser_args(BROWSER_ARGS)
         .with_background_color((11, 11, 12, 255))
@@ -4209,7 +4264,7 @@ pub fn run(hidden: bool) -> Result<()> {
         .with_drag_drop_handler(|_| true)
         .with_navigation_handler(|url| url == VIEW || url == WINDOWS_VIEW)
         .with_custom_protocol("duolink".into(), move |_, request| {
-            asset(request.uri().path(), &attachments_dir, &avatars_dir)
+            asset(request.uri().path(), &attachments_dir, &avatars_dir, &thumb_cache_proto)
         })
         .with_ipc_handler(move |request| {
             if matches!(request.uri().to_string().as_str(), VIEW | WINDOWS_VIEW)
@@ -4250,6 +4305,7 @@ pub fn run(hidden: bool) -> Result<()> {
         prefetch_cancel,
         session_active,
         hotkey_shared.clone(),
+        thumb_cache,
     )?;
     if hidden {
         set_webview_visible(&view, false);

@@ -1608,11 +1608,30 @@ function renderScreenPicker(next) {
         btn.className = "picker-card";
         btn.dataset.action = "picker_select";
         btn.dataset.id = s.id;
+        const thumb = document.createElement("div");
+        thumb.className = "picker-thumb";
+        if (s.thumb) {
+          const img = document.createElement("img");
+          img.src = `/thumb/${encodeURIComponent(s.id)}?v=${encodeURIComponent(s.thumb)}`;
+          img.alt = "";
+          thumb.append(img);
+        } else {
+          thumb.innerHTML = '<svg aria-hidden="true"><use href="#i-screen"/></svg>';
+        }
+        if (s.width && s.height) {
+          const tag = document.createElement("span");
+          tag.className = "picker-res-tag";
+          tag.textContent = `${s.width}×${s.height}`;
+          thumb.append(tag);
+        }
+        const meta = document.createElement("div");
+        meta.className = "picker-meta";
         const b = document.createElement("b");
         b.textContent = s.title;
         const sm = document.createElement("small");
-        sm.textContent = s.kind === "window" ? `${s.app} · ${s.width}×${s.height}` : s.app;
-        btn.append(b, sm);
+        sm.textContent = s.kind === "window" ? s.app : pick("Весь экран", "Full screen");
+        meta.append(b, sm);
+        btn.append(thumb, meta);
         return btn;
       }));
     }
