@@ -399,6 +399,20 @@ const EN = Object.freeze({
   "Войти": "Join",
   "Без микр.": "Muted",
   "Файл больше 16 МБ.": "File exceeds 16 MB.",
+  "Клавиши": "Hotkeys",
+  "Приложение": "App",
+  "Устройства и проверка": "Devices & mic test",
+  "Обработка голоса": "Voice processing",
+  "Видео (кооп-стрим)": "Video (co-op stream)",
+  "Система и сеть": "System & network",
+  "Настройки голоса": "Voice settings",
+  "К последним сообщениям": "Jump to latest",
+  "Перейти к другу или группе…": "Jump to friend or group…",
+  "Скопировать ник": "Copy handle",
+  "Аватар": "Avatar",
+  "Загрузить": "Upload",
+  "Не беспокоить": "Do Not Disturb",
+  "Отключает звуки, звонки и уведомления": "Mutes sounds, ringtones, and notifications",
 });
 
 const language = document.getElementById("language");

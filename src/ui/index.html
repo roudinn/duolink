@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.42">
-  <script src="/i18n.js?v=1.16.42" defer></script>
-  <script src="/sounds.js?v=1.16.42" defer></script>
-  <script src="/app.js?v=1.16.42" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.43">
+  <script src="/i18n.js?v=1.16.43" defer></script>
+  <script src="/sounds.js?v=1.16.43" defer></script>
+  <script src="/app.js?v=1.16.43" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -46,6 +46,8 @@
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m-9 0 1 14a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1l1-14"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></symbol>
     <symbol id="i-user-plus" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 19.5c.8-3.3 3.4-5 6.5-5s5.7 1.7 6.5 5M19 8v6m-3-3h6"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14m-6-6 6 6 6-6"/></symbol>
   </svg>
 
   <header class="bar">
@@ -95,8 +97,10 @@
             <span id="call-dock-title" class="call-dock-title"></span>
           </button>
           <div class="call-dock-actions">
+            <button type="button" id="dock-stop-screen" class="round small is-on" data-action="stop_screen_share" title="Остановить демку" aria-label="Остановить демку" hidden><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
             <button type="button" id="dock-mute" class="round small" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
             <button type="button" id="dock-deafen" class="round small" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
+            <button type="button" id="dock-voice-settings" class="round small" data-action="open_voice_settings" title="Настройки голоса" aria-label="Настройки голоса"><svg aria-hidden="true"><use href="#i-settings"/></svg></button>
             <button type="button" class="round small danger" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
           </div>
         </div>
@@ -174,7 +178,12 @@
           <div id="call-resizer" class="call-resizer" title="Потяните, чтобы изменить размер области звонка"><span></span></div>
         </div>
 
-        <div id="chat-messages" class="chat-messages"></div>
+        <div class="chat-messages-wrap">
+          <div id="chat-messages" class="chat-messages"></div>
+          <button type="button" id="chat-scroll-bottom" class="scroll-bottom-btn" data-action="scroll_chat_bottom" title="К последним сообщениям" aria-label="Вниз" hidden>
+            <svg aria-hidden="true"><use href="#i-arrow-down"/></svg>
+          </button>
+        </div>
         <div id="chat-typing" class="chat-typing" hidden></div>
 
         <div id="composer-banner" class="composer-banner" hidden>
@@ -332,17 +341,12 @@
         <button type="button" class="round" data-action="close_settings" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
       </header>
       <div class="settings-tabs" role="tablist">
-        <button type="button" id="settings-tab-general" class="picker-tab is-active" data-action="settings_tab" data-id="general">Основные</button>
-        <button type="button" id="settings-tab-hotkeys" class="picker-tab" data-action="settings_tab" data-id="hotkeys">Горячие клавиши</button>
+        <button type="button" id="settings-tab-general" class="picker-tab is-active" data-action="settings_tab" data-id="general">Профиль</button>
+        <button type="button" id="settings-tab-voice" class="picker-tab" data-action="settings_tab" data-id="voice">Голос</button>
+        <button type="button" id="settings-tab-video" class="picker-tab" data-action="settings_tab" data-id="video">Играть</button>
+        <button type="button" id="settings-tab-hotkeys" class="picker-tab" data-action="settings_tab" data-id="hotkeys">Клавиши</button>
       </div>
       <div id="settings-pane-general" class="sheet">
-        <div class="group">
-          <div class="row">
-            <label for="language" class="label">Язык</label>
-            <span class="select-wrap"><select id="language" class="inline"><option value="ru">Русский</option><option value="en">English</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
-          </div>
-          <div class="row"><span class="row-text"><span class="label">Обновления</span><small id="update-note"></small></span><button type="button" id="update-check" class="btn small" data-action="check_update">Проверить</button></div>
-        </div>
         <p class="section">Профиль</p>
         <div class="group">
           <form id="nick-settings" class="row">
@@ -364,28 +368,23 @@
           <div id="copy-friend-code" class="row" hidden><span class="label">Код друга</span><button type="button" class="btn small" data-action="copy_code">Скопировать</button></div>
         </div>
 
-        <p id="video-title" class="section" tabindex="-1">Видео</p>
-        <p id="video-feedback" class="line" role="status" hidden></p>
+        <p class="section">Приложение</p>
         <div class="group">
-          <div class="row"><span id="resolution-label" class="label">Разрешение</span>
-            <div class="dimensions" role="group" aria-labelledby="resolution-label">
-              <input id="width" class="inline num" inputmode="numeric" placeholder="авто" maxlength="16" aria-label="Ширина"><span class="muted" aria-hidden="true">×</span>
-              <input id="height" class="inline num" inputmode="numeric" placeholder="авто" maxlength="16" aria-label="Высота">
-            </div>
+          <div class="row">
+            <label for="language" class="label">Язык</label>
+            <span class="select-wrap"><select id="language" class="inline"><option value="ru">Русский</option><option value="en">English</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
           </div>
-          <div class="row"><label for="fps" class="label">FPS</label><input id="fps" class="inline num" inputmode="numeric" placeholder="авто" maxlength="16"></div>
-          <div class="row"><label for="bitrate" class="label">Битрейт, Мбит/с</label><input id="bitrate" class="inline num" inputmode="numeric" placeholder="авто" maxlength="16"></div>
-          <div class="row"><label for="codec" class="label">Кодек</label>
-            <span class="select-wrap"><select id="codec" class="inline"><option value="auto">Авто</option><option value="hevc">HEVC</option><option value="av1">AV1</option><option value="h264">H.264</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span></div>
-          <label class="row"><span class="row-text"><span class="label">YUV 4:4:4</span><small>Цвет мелких деталей</small></span><input id="yuv444" type="checkbox" role="switch"></label>
-          <label class="row"><span class="label">HDR</span><input id="hdr" type="checkbox" role="switch"></label>
-          <label class="row"><span class="label">Окно без рамки</span><input id="windowed" type="checkbox" role="switch"></label>
-          <label class="row"><span class="label">Плавный вывод</span><input id="smooth" type="checkbox" role="switch"></label>
-          <label class="row"><span class="label">Разрешить декодирование на CPU</span><input id="software_decode" type="checkbox" role="switch"></label>
-          <label class="row"><span class="label">Статистика трансляции</span><input id="stats" type="checkbox" role="switch"></label>
+          <label class="row"><span class="row-text"><span class="label">Звуки интерфейса</span><small>Звонки, мут, демка и сообщения</small></span><input id="ui-sounds" type="checkbox" role="switch" checked></label>
+          <label class="row"><span class="row-text"><span class="label">Не беспокоить</span><small>Отключает звуки, звонки и уведомления</small></span><input id="pref-dnd" type="checkbox" role="switch"></label>
+          <label id="discord-row" class="row" hidden><span class="row-text"><span class="label">Статус в Discord</span><small>Только число игроков, без имён</small></span><input id="discord" type="checkbox" role="switch"></label>
+          <label class="row"><span class="label">Запускать с Windows</span><input id="autostart" type="checkbox" role="switch"></label>
+          <div class="row"><span class="row-text"><span class="label">Обновления</span><small id="update-note"></small></span><button type="button" id="update-check" class="btn small" data-action="check_update">Проверить</button></div>
+          <div class="row"><span class="label">Журналы</span><button type="button" class="btn small" data-action="logs" aria-label="Открыть журналы">Открыть</button></div>
         </div>
+      </div>
 
-        <p class="section">Голос</p>
+      <div id="settings-pane-voice" class="sheet" hidden>
+        <p class="section">Устройства и проверка</p>
         <div class="group">
           <div class="row">
             <label for="voice-input" class="label">Микрофон</label>
@@ -409,29 +408,51 @@
               <div class="meter"><div id="voice-meter-fill" class="meter-fill"></div><div id="voice-thresh-mark" class="meter-thresh" hidden></div></div>
             </div>
           </div>
+        </div>
+
+        <p class="section">Обработка голоса</p>
+        <div class="group">
+          <div class="row">
+            <label for="voice-noise" class="label">Шумодав</label>
+            <span class="select-wrap wide-select"><select id="voice-noise" class="inline"><option value="strong">Усиленный + Студийный голос</option><option value="standard">Мягкий (естественный)</option><option value="off">Выкл</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
+          </div>
           <label class="row"><span class="row-text"><span class="label">Авточувствительность</span><small>Сама подстраивает порог тишины</small></span><input id="voice-auto-sens" type="checkbox" role="switch" checked></label>
           <div id="voice-sens-row" class="row" hidden>
             <span class="row-text"><span class="label">Чувствительность ввода</span><small id="voice-sens-val">-45 дБ</small></span>
             <input id="voice-sens" class="slider" type="range" min="-60" max="-10" value="-45" aria-label="Порог чувствительности">
           </div>
-          <div class="row">
-            <label for="voice-noise" class="label">Шумодав</label>
-            <span class="select-wrap wide-select"><select id="voice-noise" class="inline"><option value="strong">Усиленный + Студийный голос</option><option value="standard">Мягкий (естественный)</option><option value="off">Выкл</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
-          </div>
           <label class="row"><span class="row-text"><span class="label">Авторегулировка громкости</span><small>Выравнивает тихую и громкую речь (AGC)</small></span><input id="voice-agc" type="checkbox" role="switch" checked></label>
           <label class="row"><span class="row-text"><span class="label">Эхоподавление (AEC)</span><small>Убирает звук колонок из микрофона</small></span><input id="voice-aec" type="checkbox" role="switch"></label>
           <label class="row"><span class="row-text"><span class="label">Push-to-Talk</span><small>Говорить при зажатой клавише V</small></span><input id="voice-ptt" type="checkbox" role="switch"></label>
         </div>
+      </div>
 
-        <p class="section">Система</p>
+      <div id="settings-pane-video" class="sheet" hidden>
+        <p id="video-title" class="section" tabindex="-1">Видео (кооп-стрим)</p>
+        <p id="video-feedback" class="line" role="status" hidden></p>
+        <div class="group">
+          <div class="row"><span id="resolution-label" class="label">Разрешение</span>
+            <div class="dimensions" role="group" aria-labelledby="resolution-label">
+              <input id="width" class="inline num" inputmode="numeric" placeholder="авто" maxlength="16" aria-label="Ширина"><span class="muted" aria-hidden="true">×</span>
+              <input id="height" class="inline num" inputmode="numeric" placeholder="авто" maxlength="16" aria-label="Высота">
+            </div>
+          </div>
+          <div class="row"><label for="fps" class="label">FPS</label><input id="fps" class="inline num" inputmode="numeric" placeholder="авто" maxlength="16"></div>
+          <div class="row"><label for="bitrate" class="label">Битрейт, Мбит/с</label><input id="bitrate" class="inline num" inputmode="numeric" placeholder="авто" maxlength="16"></div>
+          <div class="row"><label for="codec" class="label">Кодек</label>
+            <span class="select-wrap"><select id="codec" class="inline"><option value="auto">Авто</option><option value="hevc">HEVC</option><option value="av1">AV1</option><option value="h264">H.264</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span></div>
+          <label class="row"><span class="row-text"><span class="label">YUV 4:4:4</span><small>Цвет мелких деталей</small></span><input id="yuv444" type="checkbox" role="switch"></label>
+          <label class="row"><span class="label">HDR</span><input id="hdr" type="checkbox" role="switch"></label>
+          <label class="row"><span class="label">Окно без рамки</span><input id="windowed" type="checkbox" role="switch"></label>
+          <label class="row"><span class="label">Плавный вывод</span><input id="smooth" type="checkbox" role="switch"></label>
+          <label class="row"><span class="label">Разрешить декодирование на CPU</span><input id="software_decode" type="checkbox" role="switch"></label>
+          <label class="row"><span class="label">Статистика трансляции</span><input id="stats" type="checkbox" role="switch"></label>
+        </div>
+
+        <p class="section">Система и сеть</p>
         <div class="group">
           <div class="row"><span class="label">Планирование GPU</span><button type="button" class="btn small" data-action="graphics" aria-label="Открыть настройки графики Windows">Открыть</button></div>
           <div id="network-row" class="row"><span class="row-text"><span class="label">UDP</span><small id="network-note"></small></span><button type="button" id="network-check" class="btn small" data-action="check_network">Проверить ещё раз</button></div>
-          <label class="row"><span class="row-text"><span class="label">Звуки интерфейса</span><small>Звонки, мут, демка и сообщения</small></span><input id="ui-sounds" type="checkbox" role="switch" checked></label>
-          <label class="row"><span class="row-text"><span class="label">Не беспокоить</span><small>Отключает звуки, звонки и уведомления</small></span><input id="pref-dnd" type="checkbox" role="switch"></label>
-          <label id="discord-row" class="row" hidden><span class="row-text"><span class="label">Статус в Discord</span><small>Только число игроков, без имён</small></span><input id="discord" type="checkbox" role="switch"></label>
-          <label class="row"><span class="label">Запускать с Windows</span><input id="autostart" type="checkbox" role="switch"></label>
-          <div class="row"><span class="label">Журналы</span><button type="button" class="btn small" data-action="logs" aria-label="Открыть журналы">Открыть</button></div>
         </div>
       </div>
       <div id="settings-pane-hotkeys" class="sheet" hidden>
@@ -485,6 +506,28 @@
     <button type="button" id="peer-menu-mute" class="peer-menu-btn" data-action="peer_menu_mute">Замутить для себя</button>
     <button type="button" id="peer-menu-watch" class="peer-menu-btn" data-action="peer_menu_watch" hidden>Смотреть демку</button>
   </div>
+
+  <div id="friend-menu" class="peer-menu" hidden>
+    <div class="peer-menu-head">
+      <b id="friend-menu-name"></b>
+      <small id="friend-menu-sub"></small>
+    </div>
+    <button type="button" class="peer-menu-btn" data-action="friend_menu_call">Позвонить</button>
+    <button type="button" class="peer-menu-btn" data-action="friend_menu_game">Позвать в игру</button>
+    <button type="button" class="peer-menu-btn" data-action="friend_menu_copy">Скопировать ник</button>
+    <button type="button" class="peer-menu-btn is-danger" data-action="friend_menu_remove">Удалить из друзей</button>
+  </div>
+
+  <dialog id="quick-switcher" class="quick-switcher" aria-label="Быстрый переход">
+    <div class="qs-panel">
+      <div class="qs-input-row">
+        <svg aria-hidden="true"><use href="#i-search"/></svg>
+        <input id="qs-input" class="qs-input" placeholder="Перейти к другу или группе…" autocomplete="off" spellcheck="false">
+        <kbd>Esc</kbd>
+      </div>
+      <div id="qs-list" class="qs-list"></div>
+    </div>
+  </dialog>
 
   <div id="img-lightbox" class="lightbox" hidden>
     <div class="lightbox-bar">

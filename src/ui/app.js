@@ -335,6 +335,7 @@ function friendRow(friend, busy, invited, activeChat) {
   row.className = "friend";
   if (friend.status === "friend") {
     row.dataset.openChat = friend.chatId;
+    row.dataset.friendId = friend.id;
     if (activeChat === friend.chatId) row.classList.add("is-active");
   }
   const wrap = document.createElement("span");
@@ -789,6 +790,34 @@ function formatTime(ts) {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+function dayKey(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function formatDateLabel(ts) {
+  const d = new Date(ts * 1000);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const target = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((today - target) / 86400000);
+  if (diffDays === 0) return pick("Сегодня", "Today");
+  if (diffDays === 1) return pick("Вчера", "Yesterday");
+  const locale = language?.value === "en" ? "en-US" : "ru-RU";
+  const opts = d.getFullYear() === now.getFullYear()
+    ? { day: "numeric", month: "long" }
+    : { day: "numeric", month: "long", year: "numeric" };
+  return d.toLocaleDateString(locale, opts);
+}
+
+function updateScrollBottomBtn() {
+  const box = $("chat-messages");
+  if (!box) return;
+  const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+  show("chat-scroll-bottom", dist > 180);
+}
+
 function setToggleIcon(btnId, active, iconOn, iconOff, labelOn, labelOff) {
   const btn = $(btnId);
   if (!btn) return;
@@ -943,6 +972,7 @@ function renderCall(next) {
   show("call-dock", Boolean(c));
   if (c) {
     text("call-dock-title", c.title);
+    show("dock-stop-screen", Boolean(c.sharing));
     const sig = $("call-signal");
     if (sig) {
       const rtt = c.avgRttMs;
@@ -1142,7 +1172,19 @@ function renderCall(next) {
       const name = document.createElement("b");
       name.textContent = p.name;
       const note = document.createElement("small");
-      card.append(wrap, name, note);
+      const badges = document.createElement("span");
+      badges.className = "card-status-badges";
+      const bm = document.createElement("span");
+      bm.className = "status-badge badge-muted";
+      bm.hidden = true;
+      bm.innerHTML = '<svg aria-hidden="true"><use href="#i-mic-off"/></svg>';
+      const bd = document.createElement("span");
+      bd.className = "status-badge badge-deafened";
+      bd.hidden = true;
+      bd.title = pick("Звук выключен", "Deafened");
+      bd.innerHTML = '<svg aria-hidden="true"><use href="#i-headset-off"/></svg>';
+      badges.append(bm, bd);
+      card.append(badges, wrap, name, note);
       return card;
     });
     for (const s of previewStreams) {
@@ -1193,6 +1235,18 @@ function renderCall(next) {
     card.dataset.sharing = p.sharing ? "1" : "0";
     const badge = card.querySelector(".share-flag");
     if (badge) badge.hidden = !p.sharing;
+    const bm = card.querySelector(".badge-muted");
+    if (bm) {
+      const showMuted = !p.ringing && Boolean(p.muted || p.localMuted);
+      bm.hidden = !showMuted;
+      if (showMuted) {
+        bm.title = p.localMuted
+          ? tr("Замучен вами")
+          : pick("Микрофон выключен", "Mic muted");
+      }
+    }
+    const bd = card.querySelector(".badge-deafened");
+    if (bd) bd.hidden = p.ringing || !p.deafened;
     const note = card.querySelector("small");
     if (note) {
       const parts = [];
@@ -1269,13 +1323,24 @@ function renderChat(next) {
       welcome.append(actions);
     }
     box.replaceChildren(welcome);
+    updateScrollBottomBtn();
     return;
   }
   const msgById = new Map(list.map((x) => [x.id, x]));
   const rows = [];
   let prevSender = null;
   let prevTs = 0;
+  let prevDay = "";
   for (const m of list) {
+    const dk = dayKey(m.ts);
+    if (dk && dk !== prevDay) {
+      prevDay = dk;
+      prevSender = null;
+      const sep = document.createElement("div");
+      sep.className = "msg-date-sep";
+      sep.textContent = formatDateLabel(m.ts);
+      rows.push(sep);
+    }
     const grouped = m.sender === prevSender && Math.abs(m.ts - prevTs) < 300 && m.kind === "text" && !m.replyTo;
     prevSender = m.sender;
     prevTs = m.ts;
@@ -1413,6 +1478,7 @@ function renderChat(next) {
   }
   box.replaceChildren(...rows);
   if (atBottom || rows.length <= 20) box.scrollTop = box.scrollHeight;
+  updateScrollBottomBtn();
 }
 
 /* ---------------- settings ---------------- */
@@ -1513,6 +1579,147 @@ let pickerSourceId = null;
 let pickerRes = 1080;
 let pickerFps = 60;
 let peerMenuId = null;
+let friendMenuId = null;
+let qsItems = [];
+let qsIdx = 0;
+const SETTINGS_TABS = ["general", "voice", "video", "hotkeys"];
+
+function switchSettingsTab(tab) {
+  const active = SETTINGS_TABS.includes(tab) ? tab : "general";
+  for (const t of SETTINGS_TABS) {
+    $(`settings-tab-${t}`)?.classList.toggle("is-active", t === active);
+    show(`settings-pane-${t}`, t === active);
+  }
+  bindingHotkeyId = null;
+  renderHotkeys();
+}
+
+function closeFriendMenu() {
+  friendMenuId = null;
+  show("friend-menu", false);
+}
+
+function openFriendMenu(friend, x, y) {
+  closePeerMenu();
+  friendMenuId = friend.id;
+  text("friend-menu-name", `${friend.name}#${friend.tag}`);
+  text("friend-menu-sub", friend.online ? tr("В сети") : tr("Офлайн"));
+  const menu = $("friend-menu");
+  show("friend-menu", true);
+  const mw = menu.offsetWidth || 224;
+  const mh = menu.offsetHeight || 190;
+  menu.style.left = `${Math.max(8, Math.min(window.innerWidth - mw - 8, x))}px`;
+  menu.style.top = `${Math.max(8, Math.min(window.innerHeight - mh - 8, y))}px`;
+}
+
+function copyTextFallback(str) {
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(str).catch(() => {});
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = str;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.append(ta);
+  ta.select();
+  try { document.execCommand("copy"); } catch {}
+  ta.remove();
+}
+
+function openQuickSwitcher() {
+  if (!state?.me?.chosen) return;
+  const dlg = $("quick-switcher");
+  if (!dlg) return;
+  const inp = $("qs-input");
+  inp.value = "";
+  qsIdx = 0;
+  renderQuickSwitcher();
+  if (!dlg.open) dlg.showModal();
+  inp.focus();
+}
+
+function renderQuickSwitcher() {
+  const q = ($("qs-input")?.value || "").trim().toLowerCase();
+  const items = [];
+  for (const g of state?.groups || []) {
+    if (!q || g.name.toLowerCase().includes(q)) {
+      items.push({ kind: "group", chatId: g.chatId, name: g.name, sub: pick(`${g.memberCount} участн.`, `${g.memberCount} members`), unread: g.unread || 0, online: g.inCall || g.remoteCall });
+    }
+  }
+  for (const f of (state?.friends || []).filter((x) => x.status === "friend")) {
+    const handle = `${f.name}#${f.tag}`;
+    if (!q || handle.toLowerCase().includes(q)) {
+      items.push({ kind: "friend", id: f.id, chatId: f.chatId, name: f.name, sub: `#${f.tag} · ${f.online ? tr("В сети") : tr("Офлайн")}`, unread: f.unread || 0, online: f.online || f.inCall });
+    }
+  }
+  const playLabel = tr("Играть");
+  if (!q || playLabel.toLowerCase().includes(q) || "play".includes(q)) {
+    items.push({ kind: "play", name: playLabel, sub: pick("Создать сессию или подключиться", "Host or join a co-op session") });
+  }
+  items.sort((a, b) => Number(Boolean(b.unread)) - Number(Boolean(a.unread)) || Number(Boolean(b.online)) - Number(Boolean(a.online)));
+  qsItems = items;
+  if (qsIdx >= qsItems.length) qsIdx = 0;
+  const list = $("qs-list");
+  if (qsItems.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "qs-empty";
+    empty.textContent = pick("Ничего не найдено", "Nothing found");
+    list.replaceChildren(empty);
+    return;
+  }
+  list.replaceChildren(...qsItems.map((it, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `qs-item${idx === qsIdx ? " is-active" : ""}`;
+    btn.dataset.action = "qs_pick";
+    btn.dataset.id = String(idx);
+    const wrap = document.createElement("span");
+    wrap.className = "avatar-wrap";
+    const av = document.createElement("span");
+    av.className = "avatar small";
+    if (it.kind === "play") {
+      av.innerHTML = '<svg aria-hidden="true"><use href="#i-gamepad"/></svg>';
+    } else {
+      avatar(av, it.name, it.id);
+    }
+    wrap.append(av);
+    if (it.online) {
+      const dot = document.createElement("span");
+      dot.className = "dot live";
+      wrap.append(dot);
+    }
+    const who = document.createElement("div");
+    who.className = "qs-item-who";
+    const nm = document.createElement("b");
+    nm.textContent = it.name;
+    const sub = document.createElement("small");
+    sub.textContent = it.sub;
+    who.append(nm, sub);
+    btn.append(wrap, who);
+    if (it.unread > 0) {
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = String(it.unread > 99 ? "99+" : it.unread);
+      btn.append(badge);
+    }
+    return btn;
+  }));
+}
+
+function pickQuickSwitcher(idx) {
+  const it = qsItems[idx];
+  $("quick-switcher")?.close();
+  if (!it) return;
+  if (it.kind === "play") {
+    send("close_chat");
+    go("play");
+  } else if (it.chatId) {
+    send("open_chat", { chat_id: it.chatId });
+    if (!wide()) go("play");
+    setTimeout(() => $("chat-input")?.focus(), 40);
+  }
+}
 let screenVolPct = 100;
 /// Stream id currently watched in the big view above participants; null = unified 16:9 grid.
 let focusedStreamId = null;
@@ -1871,9 +2078,16 @@ document.addEventListener("click", (e) => {
     switch (action) {
       case "settings":
         send("refresh_devices");
+        switchSettingsTab("general");
+        settings.showModal();
+        break;
+      case "open_voice_settings":
+        send("refresh_devices");
+        switchSettingsTab("voice");
         settings.showModal();
         break;
       case "video_settings":
+        switchSettingsTab("video");
         settings.showModal();
         $("video-title").focus();
         $("video-title").scrollIntoView({ block: "start" });
@@ -1883,14 +2097,53 @@ document.addEventListener("click", (e) => {
         renderHotkeys();
         settings.close();
         break;
-      case "settings_tab": {
-        const isHotkeys = id === "hotkeys";
-        $("settings-tab-general").classList.toggle("is-active", !isHotkeys);
-        $("settings-tab-hotkeys").classList.toggle("is-active", isHotkeys);
-        show("settings-pane-general", !isHotkeys);
-        show("settings-pane-hotkeys", isHotkeys);
-        bindingHotkeyId = null;
-        renderHotkeys();
+      case "settings_tab":
+        switchSettingsTab(id);
+        break;
+      case "scroll_chat_bottom": {
+        const box = $("chat-messages");
+        if (box) box.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
+        break;
+      }
+      case "qs_pick":
+        pickQuickSwitcher(Number(id));
+        break;
+      case "friend_menu_call": {
+        const f = state?.friends?.find((x) => x.id === friendMenuId);
+        closeFriendMenu();
+        if (f) {
+          send("open_chat", { chat_id: f.chatId });
+          send("call_start", { chat_id: f.chatId });
+          if (!wide()) go("play");
+        }
+        break;
+      }
+      case "friend_menu_game": {
+        const f = state?.friends?.find((x) => x.id === friendMenuId);
+        closeFriendMenu();
+        if (f) {
+          send("invite_friend", { id: f.id });
+          send("close_chat");
+          go("play");
+        }
+        break;
+      }
+      case "friend_menu_copy": {
+        const f = state?.friends?.find((x) => x.id === friendMenuId);
+        closeFriendMenu();
+        if (f) {
+          copyTextFallback(`${f.name}#${f.tag}`);
+          toast(pick("Ник скопирован", "Handle copied"));
+        }
+        break;
+      }
+      case "friend_menu_remove": {
+        const fid = friendMenuId;
+        closeFriendMenu();
+        if (fid) {
+          confirmRemove = fid;
+          render(state);
+        }
         break;
       }
       case "bind_hotkey":
@@ -2230,6 +2483,7 @@ document.addEventListener("click", (e) => {
     return;
   }
   if (!e.target.closest("#peer-menu")) closePeerMenu();
+  if (!e.target.closest("#friend-menu")) closeFriendMenu();
   const liveCard = e.target.closest(".call-card[data-sharing='1']");
   if (liveCard && liveCard.dataset.peerId) {
     const s = state?.call?.streams?.find((x) => x.id === liveCard.dataset.peerId);
@@ -2561,13 +2815,22 @@ function getStageBounds(hasStreams) {
 
 document.addEventListener("contextmenu", (e) => {
   const card = e.target.closest(".call-card");
-  if (!card || card.dataset.isSelf === "1") {
-    closePeerMenu();
+  if (card && card.dataset.isSelf !== "1") {
+    e.preventDefault();
+    closeFriendMenu();
+    const p = state?.call?.participants?.find((x) => x.id === card.dataset.peerId);
+    if (p) openPeerMenu(p, e.clientX, e.clientY);
     return;
   }
-  e.preventDefault();
-  const p = state?.call?.participants?.find((x) => x.id === card.dataset.peerId);
-  if (p) openPeerMenu(p, e.clientX, e.clientY);
+  closePeerMenu();
+  const frow = e.target.closest(".panel .friend[data-friend-id]");
+  if (frow) {
+    e.preventDefault();
+    const f = state?.friends?.find((x) => x.id === frow.dataset.friendId);
+    if (f) openFriendMenu(f, e.clientX, e.clientY);
+    return;
+  }
+  closeFriendMenu();
 });
 
 $("peer-menu-vol").addEventListener("input", (e) => {
@@ -2577,10 +2840,52 @@ $("peer-menu-vol").addEventListener("input", (e) => {
   send("call_peer_volume", { id: peerMenuId, volume: pct / 100 });
 });
 
-const settingsSheet = settings.querySelector(".sheet");
-settingsSheet.addEventListener("scroll", () => {
-  settingsSheet.style.setProperty("--sheet-fade", `${Math.min(16, Math.max(0, settingsSheet.scrollTop))}px`);
-}, { passive: true });
+for (const sh of settings.querySelectorAll(".sheet")) {
+  sh.addEventListener("scroll", () => {
+    sh.style.setProperty("--sheet-fade", `${Math.min(16, Math.max(0, sh.scrollTop))}px`);
+  }, { passive: true });
+}
+
+$("chat-messages").addEventListener("scroll", updateScrollBottomBtn, { passive: true });
+
+$("chat-input").addEventListener("keydown", (e) => {
+  if (e.key !== "ArrowUp" || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+  if ($("chat-input").value !== "" || editingMsg || !state?.activeChat) return;
+  const list = state.messages || [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m.sender === state.me?.id && m.kind === "text") {
+      e.preventDefault();
+      replyToMsg = null;
+      editingMsg = { chatId: state.activeChat, id: m.id, body: m.body };
+      renderComposerBanner();
+      const inp = $("chat-input");
+      inp.value = m.body;
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+      break;
+    }
+  }
+});
+
+$("qs-input")?.addEventListener("input", () => {
+  qsIdx = 0;
+  renderQuickSwitcher();
+});
+$("qs-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    if (qsItems.length) { qsIdx = (qsIdx + 1) % qsItems.length; renderQuickSwitcher(); }
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    if (qsItems.length) { qsIdx = (qsIdx - 1 + qsItems.length) % qsItems.length; renderQuickSwitcher(); }
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    pickQuickSwitcher(qsIdx);
+  }
+});
+$("quick-switcher")?.addEventListener("click", (e) => {
+  if (e.target === $("quick-switcher")) $("quick-switcher").close();
+});
 
 settings.addEventListener("click", (e) => { if (e.target === settings) settings.close(); });
 settings.addEventListener("close", () => {
@@ -2588,8 +2893,14 @@ settings.addEventListener("close", () => {
   if (state?.micTesting) send("stop_mic_test");
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && peerMenuId) {
+  if (!bindingHotkeyId && (e.ctrlKey || e.metaKey) && e.code === "KeyK") {
+    e.preventDefault();
+    openQuickSwitcher();
+    return;
+  }
+  if (e.key === "Escape" && (peerMenuId || friendMenuId)) {
     closePeerMenu();
+    closeFriendMenu();
     return;
   }
   if (e.key !== "Escape" || settings.open || (view !== "friends" && !confirmRemove)) return;
