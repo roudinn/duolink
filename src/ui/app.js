@@ -265,6 +265,7 @@ function renderViews(next) {
   show("nick-form", !next.me.chosen);
   show("friends-content", next.me.chosen);
   show("new-group-btn", next.me.chosen);
+  show("rail-settings-btn", !next.me.chosen);
   $("play-nav").classList.toggle("is-active", !inChat);
   $("nav-icon").setAttribute("href", view === "friends" ? "#i-back" : "#i-people");
   const requests = next.friends.filter((f) => f.status === "incoming").length;
@@ -989,7 +990,6 @@ function buildStreamTile(s, isFocused, canFocus = true) {
   if (!canFocus) tile.classList.add("is-single");
   tile.dataset.streamId = s.streamId;
   tile.style.setProperty("--ar", String((s.width || 16) / (s.height || 9)));
-  tile.title = s.isSelf ? tr("Ваша демонстрация") : tr("Нажмите, чтобы увеличить");
 
   const canvas = document.createElement("canvas");
   canvas.dataset.streamId = s.streamId;
@@ -1084,11 +1084,11 @@ function buildStreamTile(s, isFocused, canFocus = true) {
   centerGroup.append(fsMute, fsDeaf, fsHang);
   bar.append(centerGroup);
 
-  // Right slot: zoom controls (fullscreen) + unfocus/fullscreen/exit-fs/hide-preview
+  // Right slot: zoom controls (both windowed & fullscreen) + unfocus/fullscreen/exit-fs/hide-preview
   const rightGroup = document.createElement("div");
   rightGroup.className = "fs-bar-right";
   const zoomGroup = document.createElement("div");
-  zoomGroup.className = "tile-zoom-group fs-only";
+  zoomGroup.className = "tile-zoom-group";
   const zOut = btn("tile_zoom_out", "i-minus", pick("Отдалить", "Zoom out"));
   const zVal = document.createElement("button");
   zVal.type = "button";
@@ -1163,6 +1163,7 @@ function layoutStreams() {
     tile.style.width = `${size.w}px`;
     tile.style.height = `${size.h}px`;
   }
+  if (fsZoom > 1.01) applyFsTransform();
 }
 
 function renderCall(next) {
@@ -1172,16 +1173,25 @@ function renderCall(next) {
     text("call-dock-title", c.title);
     show("dock-stop-screen", Boolean(c.sharing));
     const sig = $("call-signal");
-    if (sig) {
-      const rtt = c.avgRttMs;
-      sig.classList.remove("good", "fair", "poor");
-      if (typeof rtt === "number") {
-        const cls = rtt < 80 ? "good" : rtt < 180 ? "fair" : "poor";
-        sig.classList.add(cls);
-        sig.title = `${Math.round(rtt)} ${pick("мс", "ms")}`;
-      } else {
-        sig.title = pick("Подключение…", "Connecting…");
-      }
+    const tip = $("call-ping-tip");
+    const rtt = c.avgRttMs;
+    if (sig) sig.classList.remove("good", "fair", "poor");
+    if (tip) tip.classList.remove("good", "fair", "poor");
+    if (typeof rtt === "number") {
+      const ms = Math.round(rtt);
+      const cls = rtt < 80 ? "good" : rtt < 180 ? "fair" : "poor";
+      const quality = cls === "good"
+        ? pick("Отличная связь", "Great connection")
+        : cls === "fair"
+          ? pick("Средняя связь", "Fair connection")
+          : pick("Высокий пинг", "High ping");
+      if (sig) sig.classList.add(cls);
+      if (tip) tip.classList.add(cls);
+      text("call-ping-tip-text", `${ms} ${pick("мс", "ms")} · ${quality}`);
+    } else {
+      text("call-ping-tip-text", c.outgoingRinging
+        ? pick("Вызов…", "Calling…")
+        : pick("Подключение…", "Connecting…"));
     }
     setToggleIcon("dock-mute", c.muted, "#i-mic", "#i-mic-off",
       pick("Выключить микрофон (Ctrl+Shift+M)", "Mute mic (Ctrl+Shift+M)"),
@@ -1199,6 +1209,7 @@ function renderCall(next) {
   const chatView = $("chat");
   if (!stageHere) {
     if (stageFullscreenId !== null) setStageFullscreen(null);
+    resetStreamZoom();
     chatView?.classList.remove("is-chat-hidden");
     chatUnreadWhileHidden = false;
     stopScreenPlayer();
@@ -1303,6 +1314,7 @@ function renderCall(next) {
     if (screenGrid.dataset.key !== sKey) {
       screenGrid.dataset.key = sKey;
       screenGrid.classList.remove("is-focus");
+      resetStreamZoom();
       const mainTile = buildStreamTile(focused, true, true);
       screenGrid.replaceChildren(mainTile);
     } else {
@@ -1347,6 +1359,7 @@ function renderCall(next) {
     }
   } else {
     if (stageFullscreenId !== null) setStageFullscreen(null);
+    resetStreamZoom();
     if (screenGrid.dataset.key !== "") {
       screenGrid.dataset.key = "";
       screenGrid.replaceChildren();
@@ -1759,9 +1772,12 @@ function renderSettings(next) {
   show("update-banner", (ready || downloading) && !busy);
   show("update-restart", ready);
   show("update-ready-pill", ready && !busy);
+  show("rail-update-pill", ready && !busy);
   if (ready) {
+    const pillText = pick(`Обновить до ${u.version}`, `Update to ${u.version}`);
     text("update-title", pick(`Обновление ${u.version}`, `Update ${u.version}`));
-    text("update-ready-pill", pick(`Обновить до ${u.version}`, `Update to ${u.version}`));
+    text("update-ready-pill", pillText);
+    text("rail-update-pill", pillText);
   }
   if (downloading) text("update-title", pick(`Обновляем до ${u.version}…`, `Updating to ${u.version}…`));
   line("video-feedback", next.guest.videoError ? notice(next.guest.message) : "", next.guest.videoError);
@@ -1820,9 +1836,15 @@ const SETTINGS_TABS = ["general", "voice", "video", "hotkeys"];
 
 function switchSettingsTab(tab) {
   const active = SETTINGS_TABS.includes(tab) ? tab : "general";
+  const idx = SETTINGS_TABS.indexOf(active);
+  $("settings-tabs")?.style.setProperty("--tab-idx", String(idx));
   for (const t of SETTINGS_TABS) {
     $(`settings-tab-${t}`)?.classList.toggle("is-active", t === active);
+    const pane = $(`settings-pane-${t}`);
     show(`settings-pane-${t}`, t === active);
+    if (t === active && pane) {
+      pane.style.setProperty("--sheet-fade", `${Math.min(16, Math.max(0, pane.scrollTop))}px`);
+    }
   }
   bindingHotkeyId = null;
   renderHotkeys();
@@ -2907,57 +2929,85 @@ function showFsHud() {
   }, 2400);
 }
 
+function getActiveStreamTile() {
+  if (stageFullscreenId !== null) {
+    return document.querySelector(".screen-tile.is-fs");
+  }
+  return document.querySelector("#screen-grid .screen-tile");
+}
+
+function resetStreamZoom() {
+  fsZoom = 1;
+  fsPanX = 0;
+  fsPanY = 0;
+  fsPanning = false;
+  document.body.classList.remove("is-fs-zoomed", "is-fs-panning");
+  for (const tile of document.querySelectorAll("#screen-grid .screen-tile")) {
+    tile.classList.remove("is-zoomed");
+    const cv = tile.querySelector("canvas");
+    if (cv) cv.style.transform = "";
+    const lbl = tile.querySelector(".tile-zoom-val");
+    if (lbl) lbl.textContent = "100%";
+  }
+}
+
 function applyFsTransform() {
-  const tile = document.querySelector(".screen-tile.is-fs");
+  const tile = getActiveStreamTile();
   const canvas = tile?.querySelector("canvas");
-  if (!canvas) return;
-  if (fsZoom <= 1.01) {
+  if (!tile || !canvas) return;
+  const rect = tile.getBoundingClientRect();
+  if (rect.width < 2 || rect.height < 2) return;
+  const zoomed = fsZoom > 1.01;
+  if (!zoomed) {
     fsZoom = 1;
     fsPanX = 0;
     fsPanY = 0;
     canvas.style.transform = "";
   } else {
-    const maxX = (window.innerWidth * (fsZoom - 1)) / 2;
-    const maxY = (window.innerHeight * (fsZoom - 1)) / 2;
+    const maxX = (rect.width * (fsZoom - 1)) / 2;
+    const maxY = (rect.height * (fsZoom - 1)) / 2;
     fsPanX = Math.max(-maxX, Math.min(maxX, fsPanX));
     fsPanY = Math.max(-maxY, Math.min(maxY, fsPanY));
     canvas.style.transform = `translate(${Math.round(fsPanX)}px, ${Math.round(fsPanY)}px) scale(${fsZoom.toFixed(3)})`;
   }
-  document.body.classList.toggle("is-fs-zoomed", fsZoom > 1.01);
+  tile.classList.toggle("is-zoomed", zoomed);
+  document.body.classList.toggle("is-fs-zoomed", stageFullscreenId !== null && zoomed);
   const lbl = tile.querySelector(".tile-zoom-val");
   if (lbl) lbl.textContent = `${Math.round(fsZoom * 100)}%`;
 }
 
-function setFsZoom(nextZoom, pivotX = window.innerWidth / 2, pivotY = window.innerHeight / 2) {
-  if (stageFullscreenId === null) return;
+function setFsZoom(nextZoom, pivotX = null, pivotY = null) {
+  const tile = getActiveStreamTile();
+  if (!tile) return;
+  const rect = tile.getBoundingClientRect();
+  if (rect.width < 2 || rect.height < 2) return;
   const clamped = Math.max(1, Math.min(4, nextZoom));
   if (clamped <= 1.01) {
     fsZoom = 1;
     fsPanX = 0;
     fsPanY = 0;
   } else {
-    const cx = pivotX - window.innerWidth / 2;
-    const cy = pivotY - window.innerHeight / 2;
+    const centerX = rect.left + rect.width / 2;
+    const centerY = rect.top + rect.height / 2;
+    const px = pivotX === null ? centerX : pivotX;
+    const py = pivotY === null ? centerY : pivotY;
+    const cx = px - centerX;
+    const cy = py - centerY;
     const ratio = clamped / fsZoom;
     fsPanX = cx - (cx - fsPanX) * ratio;
     fsPanY = cy - (cy - fsPanY) * ratio;
     fsZoom = clamped;
   }
   applyFsTransform();
-  showFsHud();
+  if (stageFullscreenId !== null) showFsHud();
 }
 
 function setStageFullscreen(streamId) {
   const body = document.body;
   if (!streamId) {
     if (stageFullscreenId === null) return;
-    const prevCanvas = document.querySelector(".screen-tile.is-fs canvas");
-    if (prevCanvas) prevCanvas.style.transform = "";
+    resetStreamZoom();
     stageFullscreenId = null;
-    fsZoom = 1;
-    fsPanX = 0;
-    fsPanY = 0;
-    fsPanning = false;
     clearTimeout(fsHudTimer);
     body.classList.remove("is-stage-fullscreen", "is-fs-hud", "is-fs-zoomed", "is-fs-panning");
     body.removeAttribute("data-fs-tile");
@@ -2965,10 +3015,8 @@ function setStageFullscreen(streamId) {
     if (state) renderCall(state);
     return;
   }
+  resetStreamZoom();
   stageFullscreenId = streamId;
-  fsZoom = 1;
-  fsPanX = 0;
-  fsPanY = 0;
   body.classList.add("is-stage-fullscreen");
   body.dataset.fsTile = streamId;
   send("set_fullscreen", { on: true });
@@ -2980,7 +3028,7 @@ function setStageFullscreen(streamId) {
 // Escape resets zoom first, then exits fullscreen, then unpins stream. '0' resets zoom.
 document.addEventListener("keydown", (e) => {
   if (bindingHotkeyId) return;
-  if (stageFullscreenId !== null && e.key === "0" && !e.target.closest("input, textarea")) {
+  if (e.key === "0" && fsZoom > 1.01 && getActiveStreamTile() && !e.target.closest("input, textarea, select")) {
     setFsZoom(1);
     return;
   }
@@ -2999,23 +3047,30 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (!focusedStreamId) return;
+  if (fsZoom > 1.01) {
+    setFsZoom(1);
+    return;
+  }
   focusedStreamId = null;
   if (state) renderCall(state);
 });
 
-// Mouse wheel zoom (1x..4x) + drag-to-pan + auto-hiding HUD in fullscreen (Discord-like).
+// Mouse wheel zoom (1x..4x) + drag-to-pan in both windowed & fullscreen stream views, plus auto-hiding HUD in fullscreen.
 window.addEventListener("mousemove", () => {
   if (stageFullscreenId !== null) showFsHud();
 });
 $("screen-grid").addEventListener("wheel", (e) => {
-  if (stageFullscreenId === null) return;
+  const tile = e.target.closest(".screen-tile");
+  if (!tile) return;
   e.preventDefault();
   const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
   setFsZoom(fsZoom * factor, e.clientX, e.clientY);
 }, { passive: false });
 $("screen-grid").addEventListener("pointerdown", (e) => {
-  if (stageFullscreenId === null || fsZoom <= 1.01 || e.button !== 0) return;
-  if (e.target.closest(".screen-bar")) return;
+  const tile = e.target.closest(".screen-tile");
+  if (!tile || fsZoom <= 1.01 || e.button !== 0) return;
+  if (e.target.closest(".screen-bar, .fs-top-bar")) return;
+  e.preventDefault();
   fsPanning = true;
   fsPanStartX = e.clientX;
   fsPanStartY = e.clientY;
@@ -3029,11 +3084,14 @@ window.addEventListener("pointermove", (e) => {
   fsPanY = fsPanOrigY + (e.clientY - fsPanStartY);
   applyFsTransform();
 });
-window.addEventListener("pointerup", () => {
+const endStreamPan = () => {
   if (!fsPanning) return;
   fsPanning = false;
   document.body.classList.remove("is-fs-panning");
-});
+};
+window.addEventListener("pointerup", endStreamPan);
+window.addEventListener("pointercancel", endStreamPan);
+window.addEventListener("blur", endStreamPan);
 
 // Keep the watched stream sized edge-to-edge in its exact native aspect ratio
 // whenever the window, stage resizer, participant strip, or chat visibility changes.
@@ -3041,9 +3099,9 @@ if (typeof ResizeObserver !== "undefined") {
   new ResizeObserver(() => layoutStreams()).observe($("screen-grid"));
 }
 
-// Double-click any screen tile to toggle true fullscreen (ignore bottom controls bar).
+// Double-click any screen tile to toggle true fullscreen (ignore bars).
 $("screen-grid").addEventListener("dblclick", (e) => {
-  if (e.target.closest(".screen-bar")) return;
+  if (e.target.closest(".screen-bar, .fs-top-bar")) return;
   const tile = e.target.closest(".screen-tile");
   if (!tile) return;
   if (stageFullscreenId !== null) setStageFullscreen(null);

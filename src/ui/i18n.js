@@ -379,7 +379,7 @@ const EN = Object.freeze({
   "Вывод": "Output",
   "Звук": "Audio",
   "Голос": "Voice",
-  "Шумодав": "Noise suppression",
+  "Шумоподавление": "Noise suppression",
   "Усиленный (Krisp)": "Strong (Krisp-like)",
   "Стандарт (RNNoise)": "Standard (RNNoise)",
   "Выкл": "Off",

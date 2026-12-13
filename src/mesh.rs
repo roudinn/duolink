@@ -726,7 +726,8 @@ impl Drop for PeerMesh {
 fn build_transport() -> TransportConfig {
     let mut transport = TransportConfig::default();
     transport.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
-    transport.keep_alive_interval(Some(Duration::from_secs(4)));
+    // 1 s keepalive keeps NAT pinholes fresh and refreshes Quinn's live RTT even during silence.
+    transport.keep_alive_interval(Some(Duration::from_secs(1)));
     transport.initial_rtt(Duration::from_millis(50));
     // BBR measures real link bandwidth instead of halving cwnd on every stray UDP loss
     // like Cubic does — eliminates bitrate collapse & macroblock soup during 3D motion.

@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.52">
-  <script src="/i18n.js?v=1.16.52" defer></script>
-  <script src="/sounds.js?v=1.16.52" defer></script>
-  <script src="/app.js?v=1.16.52" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.53">
+  <script src="/i18n.js?v=1.16.53" defer></script>
+  <script src="/sounds.js?v=1.16.53" defer></script>
+  <script src="/app.js?v=1.16.53" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -72,7 +72,11 @@
         <button type="button" id="new-group-btn" class="round" data-action="open_group_modal" title="Создать группу" aria-label="Создать группу" hidden>
           <svg aria-hidden="true"><use href="#i-plus"/></svg>
         </button>
+        <button type="button" id="rail-settings-btn" class="round" data-action="settings" title="Настройки" aria-label="Настройки" hidden>
+          <svg aria-hidden="true"><use href="#i-settings"/></svg>
+        </button>
       </div>
+      <button type="button" id="rail-update-pill" class="btn small primary rail-update-pill" data-action="restart" hidden>Обновить</button>
       <h2 id="friends-title" class="panel-title sr-only" tabindex="-1">Друзья</h2>
 
       <form id="nick-form" class="panel-body stack" hidden>
@@ -90,13 +94,17 @@
         </div>
 
         <div id="call-dock" class="call-dock" hidden>
-          <button type="button" class="call-dock-info" data-action="focus_call_chat" title="Перейти в звонок">
+          <button type="button" class="call-dock-info" data-action="focus_call_chat" aria-label="Перейти в звонок">
             <span class="call-dock-status">
-              <span id="call-signal" class="sig-bars" title="Качество связи"><i class="b1"></i><i class="b2"></i><i class="b3"></i></span>
+              <span id="call-signal" class="sig-bars" aria-hidden="true"><i class="b1"></i><i class="b2"></i><i class="b3"></i></span>
               <span>Голосовая связь</span>
             </span>
             <span id="call-dock-title" class="call-dock-title"></span>
           </button>
+          <span id="call-ping-tip" class="call-ping-tip" role="tooltip" aria-live="off">
+            <i class="ping-tip-dot" aria-hidden="true"></i>
+            <span id="call-ping-tip-text"></span>
+          </span>
           <div class="call-dock-actions">
             <button type="button" id="dock-stop-screen" class="round small is-on" data-action="stop_screen_share" title="Остановить демку" aria-label="Остановить демку" hidden><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
             <button type="button" id="dock-mute" class="round small" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
@@ -117,8 +125,11 @@
               <span class="me-name"><b id="me-name"></b><span id="me-tag" class="tag"></span></span>
               <svg aria-hidden="true"><use href="#i-copy"/></svg>
             </button>
-            <button type="button" id="me-dnd-btn" class="round me-dnd-btn" data-action="toggle_dnd" title="Не беспокоить" aria-label="Не беспокоить" aria-pressed="false">
+            <button type="button" id="me-dnd-btn" class="round me-dnd-btn me-action-btn" data-action="toggle_dnd" title="Не беспокоить" aria-label="Не беспокоить" aria-pressed="false">
               <svg aria-hidden="true"><use href="#i-moon"/></svg>
+            </button>
+            <button type="button" id="me-settings-btn" class="round me-settings-btn me-action-btn" data-action="settings" title="Настройки" aria-label="Настройки">
+              <svg aria-hidden="true"><use href="#i-settings"/></svg>
             </button>
           </div>
         </div>
@@ -343,7 +354,8 @@
         <h2 id="settings-title">Настройки</h2>
         <button type="button" class="round" data-action="close_settings" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
       </header>
-      <div class="settings-tabs" role="tablist">
+      <div id="settings-tabs" class="settings-tabs" role="tablist">
+        <span class="settings-tabs-indicator" aria-hidden="true"></span>
         <button type="button" id="settings-tab-general" class="picker-tab is-active" data-action="settings_tab" data-id="general">Профиль</button>
         <button type="button" id="settings-tab-voice" class="picker-tab" data-action="settings_tab" data-id="voice">Голос</button>
         <button type="button" id="settings-tab-video" class="picker-tab" data-action="settings_tab" data-id="video">Играть</button>
@@ -416,7 +428,7 @@
         <p class="section">Обработка голоса</p>
         <div class="group">
           <div class="row">
-            <label for="voice-noise" class="label">Шумодав</label>
+            <label for="voice-noise" class="label">Шумоподавление</label>
             <span class="select-wrap wide-select"><select id="voice-noise" class="inline"><option value="strong">Максимальный</option><option value="standard">Мягкий</option><option value="off">Выкл</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
           </div>
           <label class="row"><span class="row-text"><span class="label">Авточувствительность</span><small>Сама подстраивает порог тишины</small></span><input id="voice-auto-sens" type="checkbox" role="switch" checked></label>
