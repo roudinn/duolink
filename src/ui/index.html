@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.38">
-  <script src="/i18n.js?v=1.16.38" defer></script>
-  <script src="/sounds.js?v=1.16.38" defer></script>
-  <script src="/app.js?v=1.16.38" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.39">
+  <script src="/i18n.js?v=1.16.39" defer></script>
+  <script src="/sounds.js?v=1.16.39" defer></script>
+  <script src="/app.js?v=1.16.39" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -153,6 +153,7 @@
         </header>
 
         <div id="call-stage" class="call-stage" hidden>
+          <button type="button" id="call-add-peer" class="round stage-corner-btn stage-corner-tl" data-action="open_add_to_call" title="Добавить друга в звонок" aria-label="Добавить друга в звонок"><svg aria-hidden="true"><use href="#i-user-plus"/></svg></button>
           <div id="stage-note" class="stage-note" hidden>
             <span class="dot live"></span>
             <span>Вы показываете экран</span>
@@ -167,10 +168,9 @@
             <button type="button" id="call-mute" class="round" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
             <button type="button" id="call-deafen" class="round" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
             <button type="button" id="call-screen" class="round" data-action="open_screen_picker" title="Демка экрана или игры" aria-label="Демка экрана"><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
-            <button type="button" id="call-add-peer" class="round" data-action="open_add_to_call" title="Добавить друга в звонок" aria-label="Добавить друга в звонок"><svg aria-hidden="true"><use href="#i-user-plus"/></svg></button>
-            <button type="button" id="call-toggle-chat" class="round" data-action="call_toggle_chat" title="Скрыть чат" aria-label="Скрыть чат"><svg aria-hidden="true"><use href="#i-chat"/></svg></button>
             <button type="button" class="round danger" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
           </div>
+          <button type="button" id="call-toggle-chat" class="round stage-corner-btn stage-corner-br" data-action="call_toggle_chat" title="Развернуть зону звонка" aria-label="Развернуть зону звонка"><svg aria-hidden="true"><use href="#i-expand"/></svg></button>
           <div id="call-resizer" class="call-resizer" title="Потяните, чтобы изменить размер области звонка"><span></span></div>
         </div>
 

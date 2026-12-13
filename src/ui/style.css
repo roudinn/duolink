@@ -885,27 +885,36 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   background: #fff;
 }
 
-/* Strip collapse toggle button between big watched stream and participant strip */
+/* Strip collapse toggle button between big watched stream and participant strip (hover-only, no pill background) */
 .strip-toggle {
   flex: none;
   align-self: center;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 44px;
+  width: 32px;
   height: 20px;
   padding: 0;
   margin: -4px 0;
-  border: 1px solid var(--sep);
-  border-radius: 999px;
-  background: var(--surface);
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
   color: var(--muted);
-  transition: background-color 140ms, color 140ms, border-color 140ms;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms, color 140ms, transform 140ms var(--ease-out);
 }
 .strip-toggle:hover {
-  background: var(--raised);
-  border-color: var(--rim);
+  background: transparent;
   color: var(--text);
+}
+.call-stage:hover .strip-toggle,
+.call-stage:focus-within .strip-toggle {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (hover: none) {
+  .strip-toggle { opacity: 1; pointer-events: auto; }
 }
 .strip-toggle svg {
   width: 14px;
@@ -976,7 +985,52 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   background: var(--online);
   box-shadow: 0 0 0 2px var(--surface);
 }
-body.is-stage-fullscreen .strip-toggle { display: none !important; }
+body.is-stage-fullscreen .strip-toggle,
+body.is-stage-fullscreen .stage-corner-btn { display: none !important; }
+
+/* Hover-only corner controls on call stage (top-left: add friend, bottom-right: expand/collapse stage) — clean icon-only, no circular backdrop */
+.stage-corner-btn {
+  position: absolute;
+  z-index: 8;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(.94);
+  transition: opacity 150ms, transform 150ms var(--ease-out), color 140ms;
+}
+.stage-corner-btn svg { width: 18px; height: 18px; }
+.stage-corner-tl { top: 10px; left: 12px; }
+.stage-corner-br { right: 12px; bottom: 14px; }
+.call-stage:hover .stage-corner-btn,
+.call-stage:focus-within .stage-corner-btn,
+.stage-corner-btn.has-unread {
+  opacity: 1;
+  pointer-events: auto;
+  transform: none;
+}
+.stage-corner-btn:hover {
+  background: transparent;
+  color: var(--text);
+}
+.stage-corner-btn:active {
+  background: transparent;
+}
+.stage-corner-btn.is-on {
+  background: transparent;
+  color: var(--text);
+}
+.stage-corner-btn.is-on:hover {
+  background: transparent;
+  color: var(--text);
+}
+@media (hover: none) {
+  .stage-corner-btn { opacity: 1; pointer-events: auto; transform: none; }
+}
 
 .call-resizer {
   position: absolute;

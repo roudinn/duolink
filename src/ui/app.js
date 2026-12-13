@@ -966,10 +966,14 @@ function renderCall(next) {
   if (chatBtn) {
     chatBtn.classList.toggle("is-on", chatHiddenInCall);
     chatBtn.classList.toggle("has-unread", chatHiddenInCall && chatUnreadWhileHidden);
-    const ctLbl = chatHiddenInCall ? pick("Показать чат", "Show chat") : pick("Скрыть чат", "Hide chat");
+    const ctLbl = chatHiddenInCall
+      ? pick("Свернуть и показать чат", "Collapse and show chat")
+      : pick("Развернуть зону звонка (скрыть чат)", "Expand call stage (hide chat)");
     chatBtn.title = ctLbl;
     chatBtn.setAttribute("aria-label", ctLbl);
     chatBtn.setAttribute("aria-pressed", String(chatHiddenInCall));
+    const use = chatBtn.querySelector("use");
+    if (use) use.setAttribute("href", chatHiddenInCall ? "#i-collapse" : "#i-expand");
   }
 
   const stageEl = $("call-stage");
