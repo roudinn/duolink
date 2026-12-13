@@ -1061,9 +1061,11 @@ function buildStreamTile(s, isFocused, canFocus = true) {
   }
   bar.append(leftGroup);
 
-  // Center slot (fullscreen only): clean 3-button call pill (mute, deafen, hangup)
+  // Center slot (fullscreen only): 2-button pill (mute, deafen) + detached circular hangup
   const centerGroup = document.createElement("div");
   centerGroup.className = "fs-bar-center";
+  const centerPill = document.createElement("div");
+  centerPill.className = "fs-bar-pill";
   const fsMute = document.createElement("button");
   fsMute.type = "button";
   fsMute.className = "round fs-call-mute";
@@ -1074,14 +1076,15 @@ function buildStreamTile(s, isFocused, canFocus = true) {
   fsDeaf.className = "round fs-call-deafen";
   fsDeaf.dataset.action = "call_toggle_deafen";
   fsDeaf.innerHTML = '<svg aria-hidden="true"><use href="#i-headset"/></svg>';
+  centerPill.append(fsMute, fsDeaf);
   const fsHang = document.createElement("button");
   fsHang.type = "button";
-  fsHang.className = "round danger";
+  fsHang.className = "round call-hangup-btn fs-hangup-btn";
   fsHang.dataset.action = "call_leave";
   fsHang.title = tr("Завершить звонок");
   fsHang.setAttribute("aria-label", tr("Завершить звонок"));
   fsHang.innerHTML = '<svg aria-hidden="true"><use href="#i-hangup"/></svg>';
-  centerGroup.append(fsMute, fsDeaf, fsHang);
+  centerGroup.append(centerPill, fsHang);
   bar.append(centerGroup);
 
   // Right slot: zoom controls (mini-window shows reset chip only when zoomed; fullscreen shows full - 100% +) + unfocus/fullscreen
@@ -1171,7 +1174,6 @@ function renderCall(next) {
   show("call-dock", Boolean(c));
   if (c) {
     text("call-dock-title", c.title);
-    show("dock-stop-screen", Boolean(c.sharing));
     const sig = $("call-signal");
     const tip = $("call-ping-tip");
     const rtt = c.avgRttMs;
@@ -2128,6 +2130,9 @@ function renderIncomingCall(next) {
   const ic = next.incomingCall;
   show("incoming-call", Boolean(ic));
   if (ic) {
+    const fromFriend = (next.friends || []).find((f) => f.chatId === ic.chatId || f.name === ic.fromName);
+    const av = $("incoming-call-avatar");
+    if (av) avatar(av, ic.fromName, fromFriend?.id);
     text("incoming-call-name", ic.fromName);
     text("incoming-call-sub", pick(`Звонит в «${ic.title}»…`, `Calling in "${ic.title}"…`));
   }

@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.55">
-  <script src="/i18n.js?v=1.16.55" defer></script>
-  <script src="/sounds.js?v=1.16.55" defer></script>
-  <script src="/app.js?v=1.16.55" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.56">
+  <script src="/i18n.js?v=1.16.56" defer></script>
+  <script src="/sounds.js?v=1.16.56" defer></script>
+  <script src="/app.js?v=1.16.56" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -106,7 +106,6 @@
             <span id="call-ping-tip-text"></span>
           </span>
           <div class="call-dock-actions">
-            <button type="button" id="dock-stop-screen" class="round small is-on" data-action="stop_screen_share" title="Остановить демку" aria-label="Остановить демку" hidden><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
             <button type="button" id="dock-mute" class="round small" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
             <button type="button" id="dock-deafen" class="round small" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
             <button type="button" id="dock-voice-settings" class="round small" data-action="open_voice_settings" title="Настройки голоса" aria-label="Настройки голоса"><svg aria-hidden="true"><use href="#i-settings"/></svg></button>
@@ -139,15 +138,18 @@
     <main>
       <div id="incoming-call" class="incoming-call" hidden>
         <div class="incoming-call-who">
-          <span class="dot live pulse"></span>
+          <span class="incoming-call-av-wrap">
+            <span id="incoming-call-avatar" class="avatar small" aria-hidden="true"></span>
+            <span class="dot live pulse"></span>
+          </span>
           <div class="incoming-call-text">
             <b id="incoming-call-name"></b>
             <small id="incoming-call-sub">Входящий звонок…</small>
           </div>
         </div>
         <div class="incoming-call-actions">
-          <button type="button" class="btn small primary" data-action="accept_call">Принять</button>
-          <button type="button" class="btn small danger-btn" data-action="decline_call">Отклонить</button>
+          <button type="button" class="round incoming-btn accept" data-action="accept_call" title="Принять" aria-label="Принять"><svg aria-hidden="true"><use href="#i-phone"/></svg></button>
+          <button type="button" class="round incoming-btn decline" data-action="decline_call" title="Отклонить" aria-label="Отклонить"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
         </div>
       </div>
       <div id="invites" class="view notices" aria-label="Приглашения" hidden></div>
@@ -183,10 +185,12 @@
             <div id="call-grid" class="call-grid"></div>
           </div>
           <div class="call-controls">
-            <button type="button" id="call-mute" class="round" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
-            <button type="button" id="call-deafen" class="round" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
-            <button type="button" id="call-screen" class="round" data-action="open_screen_picker" title="Демка экрана или игры" aria-label="Демка экрана"><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
-            <button type="button" class="round danger" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
+            <div class="call-controls-pill">
+              <button type="button" id="call-mute" class="round" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
+              <button type="button" id="call-deafen" class="round" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
+              <button type="button" id="call-screen" class="round" data-action="open_screen_picker" title="Демка экрана или игры" aria-label="Демка экрана"><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
+            </div>
+            <button type="button" class="round call-hangup-btn" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
           </div>
           <button type="button" id="call-toggle-chat" class="round stage-corner-btn stage-corner-br" data-action="call_toggle_chat" title="Развернуть зону звонка" aria-label="Развернуть зону звонка"><svg aria-hidden="true"><use href="#i-expand"/></svg></button>
           <div id="call-resizer" class="call-resizer" title="Потяните, чтобы изменить размер области звонка"><span></span></div>
