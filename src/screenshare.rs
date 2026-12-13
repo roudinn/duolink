@@ -738,6 +738,9 @@ impl ScreenSharer {
             let r_a = running.clone();
             let v_a = viewers.clone();
             let mesh_a = mesh;
+            // When sharing a specific application/game window, capture ONLY that process tree's
+            // audio (Discord-style) so system/other-app audio never doubles or echoes.
+            let target_pid = resolve_window_pid(&cfg.source_id);
             thread::Builder::new()
                 .name("duolink-screen-audio".into())
                 .spawn(move || {
@@ -746,7 +749,13 @@ impl ScreenSharer {
                     let mut delay = Duration::from_millis(500);
                     while r_a.load(Ordering::Relaxed) {
                         let started = Instant::now();
-                        match run_screen_audio_loop(mesh_a.clone(), call_hash, r_a.clone(), v_a.clone()) {
+                        match run_screen_audio_loop(
+                            mesh_a.clone(),
+                            call_hash,
+                            target_pid,
+                            r_a.clone(),
+                            v_a.clone(),
+                        ) {
                             Ok(()) => break,
                             Err(_) if r_a.load(Ordering::Relaxed) => {
                                 if started.elapsed() >= Duration::from_secs(5) {
@@ -811,6 +820,25 @@ impl Drop for ScreenSharer {
         if let Some(h) = self.audio_worker.take() {
             let _ = h.join();
         }
+    }
+}
+
+fn resolve_window_pid(source_id: &str) -> Option<u32> {
+    let raw: usize = source_id.strip_prefix("window:")?.parse().ok()?;
+    use windows::Win32::{
+        Foundation::HWND,
+        System::Threading::GetCurrentProcessId,
+        UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow},
+    };
+    let hwnd = HWND(raw as *mut _);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let my_pid = GetCurrentProcessId();
+        (pid != 0 && pid != my_pid).then_some(pid)
     }
 }
 
@@ -932,38 +960,92 @@ fn bgra_to_nv12(
         return;
     }
 
-    let x_map: Vec<usize> = (0..dst_w).map(|dx| ((dx * src_w) / dst_w) * 4).collect();
+    // Fast 8-bit fixed-point bilinear downscale: eliminates pixelated aliasing on 1080p->720p
+    // and 1440p->1080p game streams while keeping CPU overhead tiny.
+    let max_sx = src_w.saturating_sub(1);
+    let max_sy = src_h.saturating_sub(1);
+    let x_lut: Vec<(usize, usize, i32)> = (0..dst_w)
+        .map(|dx| {
+            let num = ((dx as u64 * 2 + 1) * src_w as u64)
+                .saturating_sub(dst_w as u64)
+                .saturating_mul(128)
+                / dst_w as u64;
+            let x0 = ((num >> 8) as usize).min(max_sx);
+            let x1 = (x0 + 1).min(max_sx);
+            let wx = if x0 == x1 { 0 } else { (num & 0xFF) as i32 };
+            (x0 * 4, x1 * 4, wx)
+        })
+        .collect();
+    let y_lut: Vec<(usize, usize, i32)> = (0..dst_h)
+        .map(|dy| {
+            let num = ((dy as u64 * 2 + 1) * src_h as u64)
+                .saturating_sub(dst_h as u64)
+                .saturating_mul(128)
+                / dst_h as u64;
+            let y0 = ((num >> 8) as usize).min(max_sy);
+            let y1 = (y0 + 1).min(max_sy);
+            let wy = if y0 == y1 { 0 } else { (num & 0xFF) as i32 };
+            (y0 * src_pitch, y1 * src_pitch, wy)
+        })
+        .collect();
+
+    #[inline(always)]
+    fn sample_bilinear(
+        src: &[u8],
+        r0: usize,
+        r1: usize,
+        wy: i32,
+        x0: usize,
+        x1: usize,
+        wx: i32,
+    ) -> (i32, i32, i32) {
+        let iwx = 256 - wx;
+        let iwy = 256 - wy;
+        let w00 = iwx * iwy;
+        let w01 = wx * iwy;
+        let w10 = iwx * wy;
+        let w11 = wx * wy;
+        let p00 = r0 + x0;
+        let p01 = r0 + x1;
+        let p10 = r1 + x0;
+        let p11 = r1 + x1;
+        let b = (src[p00] as i32 * w00
+            + src[p01] as i32 * w01
+            + src[p10] as i32 * w10
+            + src[p11] as i32 * w11
+            + 32768)
+            >> 16;
+        let g = (src[p00 + 1] as i32 * w00
+            + src[p01 + 1] as i32 * w01
+            + src[p10 + 1] as i32 * w10
+            + src[p11 + 1] as i32 * w11
+            + 32768)
+            >> 16;
+        let r = (src[p00 + 2] as i32 * w00
+            + src[p01 + 2] as i32 * w01
+            + src[p10 + 2] as i32 * w10
+            + src[p11 + 2] as i32 * w11
+            + 32768)
+            >> 16;
+        (r, g, b)
+    }
+
     let mut dy = 0usize;
     while dy + 1 < dst_h {
-        let s0 = ((dy * src_h) / dst_h) * src_pitch;
-        let s1 = (((dy + 1) * src_h) / dst_h) * src_pitch;
+        let (r0a, r1a, wya) = y_lut[dy];
+        let (r0b, r1b, wyb) = y_lut[dy + 1];
         let y0 = dy * dst_w;
         let y1 = y0 + dst_w;
         let uv_row = (dy >> 1) * dst_w;
         let mut dx = 0usize;
         while dx + 1 < dst_w {
-            let ox0 = x_map[dx];
-            let ox1 = x_map[dx + 1];
-            let p00 = s0 + ox0;
-            let p01 = s0 + ox1;
-            let p10 = s1 + ox0;
-            let p11 = s1 + ox1;
+            let (xa0, xa1, wxa) = x_lut[dx];
+            let (xb0, xb1, wxb) = x_lut[dx + 1];
 
-            let b00 = src[p00] as i32;
-            let g00 = src[p00 + 1] as i32;
-            let r00 = src[p00 + 2] as i32;
-
-            let b01 = src[p01] as i32;
-            let g01 = src[p01 + 1] as i32;
-            let r01 = src[p01 + 2] as i32;
-
-            let b10 = src[p10] as i32;
-            let g10 = src[p10 + 1] as i32;
-            let r10 = src[p10 + 2] as i32;
-
-            let b11 = src[p11] as i32;
-            let g11 = src[p11 + 1] as i32;
-            let r11 = src[p11 + 2] as i32;
+            let (r00, g00, b00) = sample_bilinear(src, r0a, r1a, wya, xa0, xa1, wxa);
+            let (r01, g01, b01) = sample_bilinear(src, r0a, r1a, wya, xb0, xb1, wxb);
+            let (r10, g10, b10) = sample_bilinear(src, r0b, r1b, wyb, xa0, xa1, wxa);
+            let (r11, g11, b11) = sample_bilinear(src, r0b, r1b, wyb, xb0, xb1, wxb);
 
             y_plane[y0 + dx] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16).clamp(16, 235) as u8;
             y_plane[y0 + dx + 1] = (((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16).clamp(16, 235) as u8;
@@ -1464,15 +1546,13 @@ impl H264Encoder {
             return Err(anyhow!("В Windows не найден H.264 Media Foundation кодек"));
         }
 
-        // High-clarity Discord-grade bitrate with Peak-Constrained VBR + AIMD congestion adaptation.
+        // High-clarity gaming bitrate with Peak-Constrained VBR + AIMD congestion adaptation.
         let bitrate = if out_h >= 1000 && fps >= 50 {
+            12_000_000
+        } else if out_h >= 1000 || fps >= 50 {
             8_000_000
-        } else if out_h >= 1000 {
-            5_500_000
-        } else if fps >= 50 {
-            5_000_000
         } else {
-            3_000_000
+            5_500_000
         };
         let pack_u64 = |hi: u32, lo: u32| ((hi as u64) << 32) | (lo as u64);
 
@@ -1554,7 +1634,7 @@ impl H264Encoder {
             let _ = unsafe { api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat) };
             let zero_b = VARIANT::from(0u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &zero_b) };
-            let gop = VARIANT::from(fps * 4);
+            let gop = VARIANT::from(fps * 3);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop) };
             let rc = VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc) };
@@ -1562,10 +1642,11 @@ impl H264Encoder {
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br) };
             let max_br = VARIANT::from(bitrate.saturating_mul(3) / 2);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br) };
-            let vbv = VARIANT::from(bitrate / 2);
+            // 1-second VBV prevents blocky QP spikes during fast 3D camera pans and IDR frames.
+            let vbv = VARIANT::from(bitrate);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv) };
-            // 35/100 favors fast real-time encoding so games don't stutter while keeping crisp detail.
-            let qvs = VARIANT::from(35u32);
+            // 65/100 preserves crisp game textures & UI text without starving real-time FPS.
+            let qvs = VARIANT::from(65u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs) };
         }
     }
@@ -2064,16 +2145,16 @@ fn run_share_loop(
                 captured_new = true;
             }
 
-            let periodic_kf = last_kf_at.elapsed() >= Duration::from_secs(4);
+            let periodic_kf = last_kf_at.elapsed() >= Duration::from_secs(3);
             // Cooldown forced keyframes to >= 750 ms so packet congestion never triggers an
             // IDR death-spiral (flooding 60 keyframes/sec into a saturated link).
             let kf_cooldown_ok = frame_id == 0 || last_kf_at.elapsed() >= Duration::from_millis(750);
             let want_kf = periodic_kf || (kf_cooldown_ok && force_keyframe.load(Ordering::Relaxed));
 
-            // AIMD recovery: after 4 seconds with zero congestion drops, ramp bitrate back up.
+            // AIMD recovery: after 3 seconds with zero congestion drops, ramp bitrate back up.
             if cur_bitrate < target_bitrate
-                && last_drop_at.elapsed() >= Duration::from_secs(4)
-                && last_br_change.elapsed() >= Duration::from_secs(3)
+                && last_drop_at.elapsed() >= Duration::from_secs(3)
+                && last_br_change.elapsed() >= Duration::from_millis(2500)
             {
                 cur_bitrate = ((cur_bitrate as u64 * 115) / 100).min(target_bitrate as u64) as u32;
                 encoder.set_bitrate(cur_bitrate);
@@ -2141,7 +2222,8 @@ fn run_share_loop(
                                 last_drop_at = Instant::now();
                                 force_keyframe.store(true, Ordering::Relaxed);
                                 if last_br_change.elapsed() >= Duration::from_millis(1500) {
-                                    let next_br = ((cur_bitrate as u64 * 75) / 100).max(1_500_000) as u32;
+                                    let min_br = (target_bitrate / 3).max(2_500_000);
+                                    let next_br = ((cur_bitrate as u64 * 85) / 100).max(min_br as u64) as u32;
                                     if next_br != cur_bitrate {
                                         cur_bitrate = next_br;
                                         encoder.set_bitrate(cur_bitrate);
@@ -2179,6 +2261,7 @@ fn run_share_loop(
 fn run_screen_audio_loop(
     mesh: Arc<PeerMesh>,
     call_hash: u32,
+    target_pid: Option<u32>,
     running: Arc<AtomicBool>,
     viewers: Arc<Mutex<Vec<[u8; 32]>>>,
 ) -> Result<()> {
@@ -2194,6 +2277,7 @@ fn run_screen_audio_loop(
             IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
             IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
             PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
         },
         System::{
@@ -2238,39 +2322,52 @@ fn run_screen_audio_loop(
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let res = (|| -> Result<()> {
-            let my_pid = GetCurrentProcessId();
-            let params = AUDIOCLIENT_ACTIVATION_PARAMS {
-                ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-                Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
-                    ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                        TargetProcessId: my_pid,
-                        ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            let activate_loopback = |pid: u32, include: bool| -> Result<IAudioClient> {
+                let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+                    ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                    Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                        ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                            TargetProcessId: pid,
+                            ProcessLoopbackMode: if include {
+                                PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                            } else {
+                                PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                            },
+                        },
                     },
-                },
+                };
+                let variant = BlobVariant {
+                    vt: 65, // VT_BLOB
+                    reserved: [0; 3],
+                    size: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                    data: &params,
+                };
+                let ev = CreateEventW(None, true, false, None)?;
+                let handler: IActivateAudioInterfaceCompletionHandler = Done(ev).into();
+                let op = ActivateAudioInterfaceAsync(
+                    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+                    &IAudioClient::IID,
+                    Some(&variant as *const BlobVariant as *const PROPVARIANT),
+                    &handler,
+                )?;
+                let waited = WaitForSingleObject(ev, 3_000) == WAIT_OBJECT_0;
+                if !waited {
+                    return Err(anyhow!("loopback activation timeout"));
+                }
+                let mut hr = windows::core::HRESULT(0);
+                let mut iface = None;
+                op.GetActivateResult(&mut hr, &mut iface)?;
+                hr.ok()?;
+                let client: IAudioClient = iface.context("no IAudioClient")?.cast()?;
+                Ok(client)
             };
-            let variant = BlobVariant {
-                vt: 65, // VT_BLOB
-                reserved: [0; 3],
-                size: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                data: &params,
+
+            let my_pid = GetCurrentProcessId();
+            let client = if let Some(pid) = target_pid {
+                activate_loopback(pid, true).or_else(|_| activate_loopback(my_pid, false))?
+            } else {
+                activate_loopback(my_pid, false)?
             };
-            let ev = CreateEventW(None, true, false, None)?;
-            let handler: IActivateAudioInterfaceCompletionHandler = Done(ev).into();
-            let op = ActivateAudioInterfaceAsync(
-                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-                &IAudioClient::IID,
-                Some(&variant as *const BlobVariant as *const PROPVARIANT),
-                &handler,
-            )?;
-            let waited = WaitForSingleObject(ev, 3_000) == WAIT_OBJECT_0;
-            if !waited {
-                return Err(anyhow!("loopback activation timeout"));
-            }
-            let mut hr = windows::core::HRESULT(0);
-            let mut iface = None;
-            op.GetActivateResult(&mut hr, &mut iface)?;
-            hr.ok()?;
-            let client: IAudioClient = iface.context("no IAudioClient")?.cast()?;
 
             // 48 kHz mono 16-bit PCM (matches voice.rs Opus decoder).
             let fmt = WAVEFORMATEX {

@@ -675,12 +675,14 @@ impl PeerAudio {
     fn push(&mut self, seq: u32, data: Vec<u8>) {
         if let Some(expected) = self.next_seq {
             let diff = seq.wrapping_sub(expected) as i32;
-            if diff < 0 {
-                return;
-            }
-            if diff > 20 {
+            // Detect stream restart (e.g. peer restarted screen share with seq=0) or long idle gap
+            // instead of dropping all packets until seq catches up to the old stream's counter.
+            if !(-50..=20).contains(&diff) || self.last_active.elapsed() > Duration::from_secs(2) {
                 self.queue.clear();
                 self.next_seq = Some(seq);
+                self.primed = false;
+            } else if diff < 0 {
+                return;
             }
         }
         self.queue.insert(seq, data);
@@ -784,6 +786,9 @@ struct VoiceState {
     screen_audio: HashMap<[u8; 32], PeerAudio>,
     peer_screen_volumes: HashMap<[u8; 32], f32>,
     screen_volume: f32,
+    /// Only play screen-share audio for the stream the user is actively watching
+    /// (Discord behavior: prevents double audio & unwanted background stream noise).
+    watched_screen: Option<[u8; 32]>,
     far_ref: VecDeque<[f32; FRAME_10MS]>,
 }
 
@@ -811,6 +816,7 @@ impl VoiceEngine {
             screen_audio: HashMap::new(),
             peer_screen_volumes: HashMap::new(),
             screen_volume: 1.0,
+            watched_screen: None,
             far_ref: VecDeque::with_capacity(8),
         }));
         let running = Arc::new(AtomicBool::new(true));
@@ -824,6 +830,9 @@ impl VoiceEngine {
                 return;
             }
             if is_screen {
+                if guard.watched_screen != Some(from) {
+                    return;
+                }
                 let screen_vol = guard
                     .peer_screen_volumes
                     .get(&from)
@@ -989,6 +998,25 @@ impl VoiceEngine {
             .get(peer)
             .copied()
             .unwrap_or(s.screen_volume)
+    }
+
+    pub fn set_watched_screen(&self, peer: Option<[u8; 32]>) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.watched_screen != peer {
+            s.watched_screen = peer;
+            for (&k, sa) in s.screen_audio.iter_mut() {
+                if Some(k) != peer {
+                    sa.queue.clear();
+                    sa.primed = false;
+                    sa.next_seq = None;
+                }
+            }
+        }
+    }
+
+    pub fn reset_peer_screen_audio(&self, peer: &[u8; 32]) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.screen_audio.remove(peer);
     }
 
     pub fn set_screen_volume(&self, vol: f32) {
@@ -1794,14 +1822,14 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                             }
                             s.far_ref.push_back(*chunk);
                         }
-                        if !s.deafened {
-                            for sa in s.screen_audio.values_mut() {
-                                if sa.pop_20ms(&mut peer_buf) {
-                                    any = true;
-                                    for (m, &p) in mix.iter_mut().zip(peer_buf.iter()) {
-                                        *m += p;
-                                    }
-                                }
+                        if !s.deafened
+                            && let Some(watched) = s.watched_screen
+                            && let Some(sa) = s.screen_audio.get_mut(&watched)
+                            && sa.pop_20ms(&mut peer_buf)
+                        {
+                            any = true;
+                            for (m, &p) in mix.iter_mut().zip(peer_buf.iter()) {
+                                *m += p;
                             }
                         }
                     }

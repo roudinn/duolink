@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.50";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.50";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.51";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.51";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -1594,6 +1594,8 @@ impl App {
         };
         let valid = target.filter(|k| call.streams.contains_key(k));
         *call.watching_screen.lock().unwrap_or_else(|e| e.into_inner()) = valid;
+        call.voice
+            .set_watched_screen(valid.filter(|k| *k != self.identity.public));
         // Watching is only about requesting a fresh keyframe from a remote
         // stream; never clear `ScreenBridge` here or other streams lose their
         // cached keyframes on multi-stream calls.
@@ -4101,6 +4103,7 @@ impl App {
                                     && call.call_id == call_id
                                 {
                                     call.streams.insert(from, StreamInfo { width, height, fps });
+                                    call.voice.reset_peer_screen_audio(&from);
                                     if let Some(p) = call.peers.get_mut(&from) {
                                         p.sharing = true;
                                     }
@@ -4113,6 +4116,16 @@ impl App {
                                     && call.call_id == call_id
                                 {
                                     call.streams.remove(&from);
+                                    call.voice.reset_peer_screen_audio(&from);
+                                    let mut watching = call
+                                        .watching_screen
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if *watching == Some(from) {
+                                        *watching = None;
+                                        call.voice.set_watched_screen(None);
+                                    }
+                                    drop(watching);
                                     if let Some(bridge) = &self.screen_bridge {
                                         bridge.remove_stream(stream_id_for(&from));
                                     }

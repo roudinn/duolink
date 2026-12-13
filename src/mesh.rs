@@ -28,8 +28,8 @@ use crate::protocol::Pin;
 
 const MAX_CONTROL_FRAME: usize = 24 * 1024 * 1024;
 const MAX_VIDEO_FRAME: usize = 4 * 1024 * 1024;
-/// Tight per-peer video queue: prevents multi-second buffering on congested links.
-const VIDEO_QUEUE_CAP: usize = 4;
+/// Tight per-peer video queue: absorbs 1-frame I-frame bursts cleanly without multi-second buffering.
+const VIDEO_QUEUE_CAP: usize = 6;
 
 const TAG_VOICE: u8 = 0x01;
 const TAG_SCREEN_AUDIO: u8 = 0x02;

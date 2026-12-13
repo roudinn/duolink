@@ -63,6 +63,137 @@ function avatarsKey(map) {
   return Object.keys(map).sort().map((k) => `${k}:${map[k]}`).join(",");
 }
 
+/* ---------------- pinned friends & groups ---------------- */
+
+const PINNED_KEY = "duolink.pinned.v1";
+const pinnedChats = new Set((() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PINNED_KEY) || "[]");
+    return Array.isArray(raw) ? raw.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+})());
+
+function savePinnedChats() {
+  try { localStorage.setItem(PINNED_KEY, JSON.stringify([...pinnedChats])); } catch {}
+}
+
+function pinnedKey() {
+  return [...pinnedChats].sort().join(",");
+}
+
+function makePinBadge() {
+  const s = document.createElement("span");
+  s.className = "pin-badge";
+  s.title = pick("Закреплено", "Pinned");
+  s.innerHTML = '<svg aria-hidden="true"><use href="#i-pin"/></svg>';
+  return s;
+}
+
+/* ---------------- Discord-style avatar-tinted call cards ---------------- */
+
+const tileTintCache = new Map();
+const tileTintPending = new Set();
+
+function fallbackTintForId(peerId) {
+  let h = 2166136261;
+  const s = String(peerId || "duolink");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const hue = (h >>> 0) % 360;
+  return `hsl(${hue} 16% 24%)`;
+}
+
+function rgbToDiscordTileColor(r, g, b) {
+  const rf = r / 255;
+  const gf = g / 255;
+  const bf = b / 255;
+  const max = Math.max(rf, gf, bf);
+  const min = Math.min(rf, gf, bf);
+  const d = max - min;
+  let h = 0;
+  if (d > 1e-4) {
+    if (max === rf) h = ((gf - bf) / d + (gf < bf ? 6 : 0)) * 60;
+    else if (max === gf) h = ((bf - rf) / d + 2) * 60;
+    else h = ((rf - gf) / d + 4) * 60;
+  }
+  const l = (max + min) / 2;
+  const s = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
+  // Soft matte Discord-like tint: preserves the avatar's hue while keeping white text crisp.
+  const outS = Math.round(Math.max(8, Math.min(36, s * 68)) );
+  const outL = Math.round(Math.max(24, Math.min(42, l * 46 + 16)));
+  return `hsl(${Math.round(h)} ${outS}% ${outL}%)`;
+}
+
+function extractImageTint(img) {
+  const size = 16;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(img, 0, 0, size, size);
+  const data = ctx.getImageData(0, 0, size, size).data;
+  let rSum = 0, gSum = 0, bSum = 0, wSum = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const a = data[i + 3];
+    if (a < 120) continue;
+    const r = data[i], g = data[i + 1], b = data[i + 2];
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    // Weight colourful pixels higher than pure black/white backgrounds so the tile matches
+    // the avatar's real colour mood like Discord.
+    const chroma = (max - min) / 255;
+    const lum = (max + min) / 510;
+    const edgeWeight = (lum > 0.08 && lum < 0.94) ? 1.0 : 0.25;
+    const w = (0.35 + chroma * 2.2) * edgeWeight;
+    rSum += r * w;
+    gSum += g * w;
+    bSum += b * w;
+    wSum += w;
+  }
+  if (wSum <= 0) return null;
+  return rgbToDiscordTileColor(rSum / wSum, gSum / wSum, bSum / wSum);
+}
+
+function applyCardTint(card, peerId, ver) {
+  const key = `${peerId}:${ver || "none"}`;
+  if (card.dataset.tintKey === key) return;
+  card.dataset.tintKey = key;
+  if (!ver) {
+    card.style.setProperty("--card-bg", fallbackTintForId(peerId));
+    return;
+  }
+  const cached = tileTintCache.get(key);
+  if (cached) {
+    card.style.setProperty("--card-bg", cached);
+    return;
+  }
+  card.style.setProperty("--card-bg", fallbackTintForId(peerId));
+  if (tileTintPending.has(key)) return;
+  tileTintPending.add(key);
+  const img = new Image();
+  img.onload = () => {
+    tileTintPending.delete(key);
+    let color = null;
+    try { color = extractImageTint(img); } catch {}
+    const resolved = color || fallbackTintForId(peerId);
+    tileTintCache.set(key, resolved);
+    for (const el of document.querySelectorAll(`.call-card[data-peer-id="${peerId}"]`)) {
+      if (el.dataset.tintKey === key) {
+        el.style.setProperty("--card-bg", resolved);
+      }
+    }
+  };
+  img.onerror = () => {
+    tileTintPending.delete(key);
+  };
+  img.src = `/av/${encodeURIComponent(peerId)}?v=${encodeURIComponent(ver)}`;
+}
+
 function line(id, message, error = false) {
   const el = $(id);
   text(id, message);
@@ -362,6 +493,10 @@ function friendRow(friend, busy, invited, activeChat) {
   tag.className = "tag";
   tag.textContent = `#${friend.tag}`;
   name.append(nick, tag);
+  if (friend.status === "friend" && pinnedChats.has(friend.chatId)) {
+    row.classList.add("is-pinned");
+    name.append(makePinBadge());
+  }
   who.append(name);
   if (friend.status === "friend") {
     const sub = document.createElement("small");
@@ -421,7 +556,10 @@ function groupRow(group, activeChat) {
   const row = document.createElement("div");
   row.className = "friend";
   row.dataset.openChat = group.chatId;
+  row.dataset.groupId = group.id;
   if (activeChat === group.chatId) row.classList.add("is-active");
+  const isPinned = pinnedChats.has(group.chatId);
+  if (isPinned) row.classList.add("is-pinned");
   const wrap = document.createElement("span");
   wrap.className = "avatar-wrap";
   const face = document.createElement("span");
@@ -437,7 +575,12 @@ function groupRow(group, activeChat) {
   const who = document.createElement("div");
   who.className = "who";
   const name = document.createElement("b");
-  name.textContent = group.name;
+  name.className = "friend-name-row";
+  const nm = document.createElement("span");
+  nm.className = "friend-name";
+  nm.textContent = group.name;
+  name.append(nm);
+  if (isPinned) name.append(makePinBadge());
   const sub = document.createElement("small");
   sub.textContent = group.remoteCall
     ? pick("Идёт звонок…", "Call active…")
@@ -533,15 +676,18 @@ function renderFriends(next) {
   const busy = next.guest.phase !== "idle" || (sessionBusy(next) && !lobbyOpen);
   const invited = new Set(lobbyOpen ? next.hostFor.map((f) => f.name) : []);
   const byName = (a, b) => a.name.localeCompare(b.name);
+  const byPinnedThenName = (a, b) =>
+    Number(pinnedChats.has(b.chatId)) - Number(pinnedChats.has(a.chatId)) || byName(a, b);
   const sections = [
     ["Запросы в друзья", next.friends.filter((f) => f.status === "incoming")],
     ["Друзья", next.friends.filter((f) => f.status === "friend")],
     ["Исходящие запросы", next.friends.filter((f) => f.status === "outgoing")],
   ].filter(([, list]) => list.length);
 
-  const groups = next.groups || [];
+  const pKey = pinnedKey();
+  const groups = [...(next.groups || [])].sort(byPinnedThenName);
   const gRoot = $("group-sections");
-  const gKey = JSON.stringify([language.value, groups, next.activeChat]);
+  const gKey = JSON.stringify([language.value, groups, next.activeChat, pKey]);
   if (gRoot.dataset.key !== gKey) {
     gRoot.dataset.key = gKey;
     if (groups.length) {
@@ -557,7 +703,7 @@ function renderFriends(next) {
     }
   }
 
-  const key = JSON.stringify([language.value, sections, busy, confirmRemove, [...invited], next.activeChat, avatarsKey(next.avatars)]);
+  const key = JSON.stringify([language.value, sections, busy, confirmRemove, [...invited], next.activeChat, avatarsKey(next.avatars), pKey]);
   const root = $("friend-sections");
   if (root.dataset.key !== key) {
     root.dataset.key = key;
@@ -567,7 +713,8 @@ function renderFriends(next) {
       label.textContent = tr(title);
       const group = document.createElement("div");
       group.className = "group";
-      group.append(...list.sort(byName).map((f) => friendRow(f, busy, invited.has(`${f.name}#${f.tag}`), next.activeChat)));
+      const sorter = title === "Друзья" ? byPinnedThenName : byName;
+      group.append(...list.sort(sorter).map((f) => friendRow(f, busy, invited.has(`${f.name}#${f.tag}`), next.activeChat)));
       return [label, group];
     }));
   }
@@ -1082,9 +1229,11 @@ function renderCall(next) {
 
   show("screen-grid", isWatching);
   show("toggle-strip-btn", isWatching);
-  show("call-grid", !isWatching || !stripCollapsed);
   show("call-resizer", !chatHiddenInCall);
   show("stage-note", Boolean(c.sharing && c.previewSelf === false));
+  const isStripCollapsed = isWatching && stripCollapsed;
+  $("call-strip-wrap")?.classList.toggle("is-collapsed", isStripCollapsed);
+  $("call-stage")?.classList.toggle("is-strip-collapsed", isStripCollapsed);
 
   const stripBtn = $("toggle-strip-btn");
   if (stripBtn) {
@@ -1257,6 +1406,7 @@ function renderCall(next) {
       bd.innerHTML = '<svg aria-hidden="true"><use href="#i-headset-off"/></svg>';
       badges.append(bm, bd);
       card.append(badges, wrap, name, note);
+      applyCardTint(card, p.id, next.avatars?.[p.id]);
       return card;
     });
     for (const s of previewStreams) {
@@ -1299,6 +1449,7 @@ function renderCall(next) {
     if (!card) continue;
     const av = card.querySelector(".avatar");
     if (av) avatar(av, p.name, p.id);
+    applyCardTint(card, p.id, next.avatars?.[p.id]);
     card.classList.toggle("speaking", Boolean(p.speaking));
     card.classList.toggle("is-ringing", Boolean(p.ringing));
     card.dataset.sharing = p.sharing ? "1" : "0";
@@ -1659,7 +1810,7 @@ let pickerSourceId = null;
 let pickerRes = 1080;
 let pickerFps = 60;
 let peerMenuId = null;
-let friendMenuId = null;
+let friendMenuTarget = null;
 let qsItems = [];
 let qsIdx = 0;
 const SETTINGS_TABS = ["general", "voice", "video", "hotkeys"];
@@ -1675,7 +1826,7 @@ function switchSettingsTab(tab) {
 }
 
 function closeFriendMenu() {
-  friendMenuId = null;
+  friendMenuTarget = null;
   show("friend-menu", false);
 }
 
@@ -1694,10 +1845,28 @@ function positionContextMenu(menu, x, y, fallbackH = 190) {
 
 function openFriendMenu(friend, x, y) {
   closePeerMenu();
-  friendMenuId = friend.id;
+  friendMenuTarget = { kind: "friend", id: friend.id, chatId: friend.chatId };
   text("friend-menu-name", `${friend.name}#${friend.tag}`);
   text("friend-menu-sub", friend.online ? tr("В сети") : tr("Офлайн"));
-  positionContextMenu($("friend-menu"), x, y, 190);
+  const pinned = pinnedChats.has(friend.chatId);
+  text("friend-menu-pin", pinned ? pick("Открепить", "Unpin") : pick("Закрепить", "Pin"));
+  show("friend-menu-game", true);
+  show("friend-menu-copy", true);
+  text("friend-menu-remove", tr("Удалить из друзей"));
+  positionContextMenu($("friend-menu"), x, y, 224);
+}
+
+function openGroupMenu(group, x, y) {
+  closePeerMenu();
+  friendMenuTarget = { kind: "group", id: group.id, chatId: group.chatId };
+  text("friend-menu-name", group.name);
+  text("friend-menu-sub", pick(`${group.memberCount} участн.`, `${group.memberCount} members`));
+  const pinned = pinnedChats.has(group.chatId);
+  text("friend-menu-pin", pinned ? pick("Открепить", "Unpin") : pick("Закрепить", "Pin"));
+  show("friend-menu-game", false);
+  show("friend-menu-copy", false);
+  text("friend-menu-remove", tr("Выйти из группы"));
+  positionContextMenu($("friend-menu"), x, y, 168);
 }
 
 function copyTextFallback(str) {
@@ -2207,40 +2376,60 @@ document.addEventListener("click", (e) => {
         pickQuickSwitcher(Number(id));
         break;
       case "friend_menu_call": {
-        const f = state?.friends?.find((x) => x.id === friendMenuId);
+        const tgt = friendMenuTarget;
         closeFriendMenu();
-        if (f) {
-          send("open_chat", { chat_id: f.chatId });
-          send("call_start", { chat_id: f.chatId });
+        if (tgt?.chatId) {
+          send("open_chat", { chat_id: tgt.chatId });
+          send("call_start", { chat_id: tgt.chatId });
           if (!wide()) go("play");
         }
         break;
       }
       case "friend_menu_game": {
-        const f = state?.friends?.find((x) => x.id === friendMenuId);
+        const tgt = friendMenuTarget;
         closeFriendMenu();
-        if (f) {
-          send("invite_friend", { id: f.id });
+        if (tgt?.kind === "friend") {
+          send("invite_friend", { id: tgt.id });
           send("close_chat");
           go("play");
         }
         break;
       }
-      case "friend_menu_copy": {
-        const f = state?.friends?.find((x) => x.id === friendMenuId);
+      case "friend_menu_pin": {
+        const tgt = friendMenuTarget;
         closeFriendMenu();
-        if (f) {
-          copyTextFallback(`${f.name}#${f.tag}`);
-          toast(pick("Ник скопирован", "Handle copied"));
+        if (tgt?.chatId) {
+          const nowPinned = !pinnedChats.has(tgt.chatId);
+          if (nowPinned) pinnedChats.add(tgt.chatId);
+          else pinnedChats.delete(tgt.chatId);
+          savePinnedChats();
+          if (state) renderFriends(state);
+          toast(nowPinned ? pick("Закреплено", "Pinned") : pick("Откреплено", "Unpinned"));
+        }
+        break;
+      }
+      case "friend_menu_copy": {
+        const tgt = friendMenuTarget;
+        closeFriendMenu();
+        if (tgt?.kind === "friend") {
+          const f = state?.friends?.find((x) => x.id === tgt.id);
+          if (f) {
+            copyTextFallback(`${f.name}#${f.tag}`);
+            toast(pick("Ник скопирован", "Handle copied"));
+          }
         }
         break;
       }
       case "friend_menu_remove": {
-        const fid = friendMenuId;
+        const tgt = friendMenuTarget;
         closeFriendMenu();
-        if (fid) {
-          confirmRemove = fid;
+        if (tgt?.kind === "friend") {
+          confirmRemove = tgt.id;
           render(state);
+        } else if (tgt?.kind === "group") {
+          pinnedChats.delete(tgt.chatId);
+          savePinnedChats();
+          send("leave_group", { group_id: tgt.id });
         }
         break;
       }
@@ -2463,6 +2652,7 @@ document.addEventListener("click", (e) => {
         stripCollapsed = !stripCollapsed;
         if (state) renderCall(state);
         requestAnimationFrame(layoutStreams);
+        setTimeout(layoutStreams, 230);
         break;
       case "call_toggle_chat":
         chatHiddenInCall = !chatHiddenInCall;
@@ -2941,6 +3131,13 @@ document.addEventListener("contextmenu", (e) => {
     if (f) openFriendMenu(f, e.clientX, e.clientY);
     return;
   }
+  const grow = e.target.closest(".panel .friend[data-group-id]");
+  if (grow) {
+    e.preventDefault();
+    const g = state?.groups?.find((x) => x.id === grow.dataset.groupId);
+    if (g) openGroupMenu(g, e.clientX, e.clientY);
+    return;
+  }
   closeFriendMenu();
 });
 
@@ -3009,7 +3206,7 @@ document.addEventListener("keydown", (e) => {
     openQuickSwitcher();
     return;
   }
-  if (e.key === "Escape" && (peerMenuId || friendMenuId)) {
+  if (e.key === "Escape" && (peerMenuId || friendMenuTarget)) {
     closePeerMenu();
     closeFriendMenu();
     return;

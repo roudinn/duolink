@@ -13,10 +13,12 @@
   let ctx = null;
   let master = null;
   let enabled = true;
+  let ringActive = false;
+  let dialActive = false;
   let ringTimer = null;
   let dialTimer = null;
-  let activeRingSrc = null;
-  let activeDialSrc = null;
+  const ringSources = new Set();
+  const dialSources = new Set();
   const buffers = new Map();
   const loading = new Map();
 
@@ -62,7 +64,16 @@
     for (const name of NAMES) loadBuffer(name);
   }
 
-  function playBuffer(name, gainVal = 1.0, onSrc = null) {
+  function stopSources(set) {
+    for (const src of set) {
+      src.onended = null;
+      try { src.stop(); } catch {}
+      try { src.disconnect(); } catch {}
+    }
+    set.clear();
+  }
+
+  function playBuffer(name, gainVal = 1.0) {
     const ac = ensureCtx();
     if (!ac) return;
     const fire = (buf) => {
@@ -77,7 +88,6 @@
       } else {
         src.connect(master);
       }
-      if (onSrc) onSrc(src);
       src.start();
     };
     const cached = buffers.get(name);
@@ -90,58 +100,69 @@
     playBuffer(name, 1.0);
   }
 
-  function ringPulse() {
-    playBuffer("ring", 0.95, (src) => { activeRingSrc = src; });
+  function startLooping(name, gainVal, isActive, sources, setTimer, gapMs) {
+    const ac = ensureCtx();
+    if (!ac || !isActive()) return;
+    const fire = (buf) => {
+      if (!buf || !enabled || !isActive()) return;
+      stopSources(sources);
+      const src = ac.createBufferSource();
+      src.buffer = buf;
+      const g = ac.createGain();
+      g.gain.value = gainVal;
+      src.connect(g);
+      g.connect(master);
+      sources.add(src);
+      if (buf.duration >= 3.2) {
+        // Long ringtone/dial sample already contains its own cadence; loop cleanly without overlap.
+        src.loop = true;
+      } else {
+        src.onended = () => {
+          sources.delete(src);
+          if (!isActive() || !enabled) return;
+          setTimer(setTimeout(() => {
+            setTimer(null);
+            if (isActive() && enabled) {
+              startLooping(name, gainVal, isActive, sources, setTimer, gapMs);
+            }
+          }, gapMs));
+        };
+      }
+      src.start();
+    };
+    const cached = buffers.get(name);
+    if (cached) fire(cached);
+    else loadBuffer(name).then(fire);
   }
 
   function ringStart() {
-    if (ringTimer !== null) return;
-    ringPulse();
-    ringTimer = setInterval(() => {
-      if (!enabled) {
-        ringStop();
-        return;
-      }
-      ringPulse();
-    }, 4200);
+    if (ringActive) return;
+    ringActive = true;
+    startLooping("ring", 0.95, () => ringActive, ringSources, (t) => { ringTimer = t; }, 750);
   }
 
   function ringStop() {
+    ringActive = false;
     if (ringTimer !== null) {
-      clearInterval(ringTimer);
+      clearTimeout(ringTimer);
       ringTimer = null;
     }
-    if (activeRingSrc) {
-      try { activeRingSrc.stop(); } catch {}
-      activeRingSrc = null;
-    }
-  }
-
-  function dialPulse() {
-    playBuffer("dial", 0.90, (src) => { activeDialSrc = src; });
+    stopSources(ringSources);
   }
 
   function dialStart() {
-    if (dialTimer !== null) return;
-    dialPulse();
-    dialTimer = setInterval(() => {
-      if (!enabled) {
-        dialStop();
-        return;
-      }
-      dialPulse();
-    }, 2400);
+    if (dialActive) return;
+    dialActive = true;
+    startLooping("dial", 0.90, () => dialActive, dialSources, (t) => { dialTimer = t; }, 900);
   }
 
   function dialStop() {
+    dialActive = false;
     if (dialTimer !== null) {
-      clearInterval(dialTimer);
+      clearTimeout(dialTimer);
       dialTimer = null;
     }
-    if (activeDialSrc) {
-      try { activeDialSrc.stop(); } catch {}
-      activeDialSrc = null;
-    }
+    stopSources(dialSources);
   }
 
   function setEnabled(on) {
