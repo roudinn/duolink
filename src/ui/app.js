@@ -1390,6 +1390,7 @@ function renderChat(next) {
     return;
   }
   const msgById = new Map(list.map((x) => [x.id, x]));
+  const prevSeen = seenMsgIdsByChat.get(cid);
   const rows = [];
   let prevSender = null;
   let prevTs = 0;
@@ -1407,8 +1408,9 @@ function renderChat(next) {
     const grouped = m.sender === prevSender && Math.abs(m.ts - prevTs) < 300 && m.kind === "text" && !m.replyTo;
     prevSender = m.sender;
     prevTs = m.ts;
+    const isNew = Boolean(!chatChanged && prevSeen && !prevSeen.has(m.id));
     const row = document.createElement("div");
-    row.className = `msg${grouped ? " grouped" : ""}`;
+    row.className = `msg${grouped ? " grouped" : ""}${isNew ? " is-new" : ""}`;
     row.dataset.msgId = m.id;
     const gutter = document.createElement("div");
     gutter.className = "msg-gutter";
@@ -1539,6 +1541,7 @@ function renderChat(next) {
     row.append(gutter, body);
     rows.push(row);
   }
+  seenMsgIdsByChat.set(cid, new Set(list.map((x) => x.id)));
   box.replaceChildren(...rows);
   if (atBottom || rows.length <= 20) box.scrollTop = box.scrollHeight;
   updateScrollBottomBtn();
@@ -1804,6 +1807,7 @@ let replyToMsg = null;
 let editingMsg = null;
 let lastActiveChatForComposer = null;
 let lastRenderedChatId = null;
+const seenMsgIdsByChat = new Map();
 
 function renderComposerBanner() {
   const cid = state?.activeChat;
