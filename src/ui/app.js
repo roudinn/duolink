@@ -710,6 +710,12 @@ function flipElement(el, fromRect, duration = 235) {
 }
 
 function captureCallStageSnapshot(streamIdHint = null) {
+  const stage = $("call-stage");
+  const prevStageAnim = stage && activeAnims.get(stage);
+  if (prevStageAnim) {
+    try { prevStageAnim.cancel(); } catch {}
+    activeAnims.delete(stage);
+  }
   const snap = {
     streamId: streamIdHint || focusedStreamId || null,
     streamRect: null,
@@ -832,6 +838,9 @@ function openDialogFrom(dlg, triggerEl = null) {
   dlg.classList.remove("is-closing");
   dlg._originEl = triggerEl || dlg._originEl || null;
   if (!dlg.open) dlg.showModal();
+  if (document.activeElement && dlg.contains(document.activeElement) && document.activeElement.matches('[data-action^="close_"]')) {
+    document.activeElement.blur();
+  }
   if (!canAnimate()) {
     dlg.classList.add("is-open");
     return;
@@ -1681,7 +1690,7 @@ function renderCall(next) {
   screenBtn.setAttribute("aria-pressed", String(Boolean(c.sharing)));
   const scrLbl = c.sharing
     ? pick("Остановить демонстрацию экрана", "Stop screen sharing")
-    : tr("Демка экрана или игры");
+    : tr("Демонстрация экрана");
   screenBtn.title = scrLbl;
   screenBtn.setAttribute("aria-label", scrLbl);
 
@@ -1799,7 +1808,7 @@ function renderCall(next) {
         parts.push(pick("Вызов…", "Calling…"));
       } else {
         if (p.localMuted) parts.push(tr("Замучен вами"));
-        else if (p.muted) parts.push(tr("Без микр."));
+        else if (p.muted) parts.push(tr("Микр. выкл"));
         if (!p.isSelf && Math.abs((p.volume ?? 1) - 1) > 0.04) parts.push(`${Math.round(p.volume * 100)}%`);
       }
       const nextText = parts.join(" · ");
@@ -1868,7 +1877,7 @@ function renderChat(next) {
     const p = document.createElement("p");
     p.className = "muted";
     p.textContent = friend
-      ? tr("Напишите сообщение, позвоните напрямую или позовите в кооп-игру.")
+      ? tr("Напишите сообщение, позвоните или позовите в игру.")
       : tr("Сообщений пока нет. Напишите первым или начните групповой звонок.");
     welcome.append(av, h, p);
     if (!inThisCall) {
@@ -3080,9 +3089,6 @@ document.addEventListener("click", (e) => {
       case "tile_zoom_in": setFsZoom(fsZoom + 0.35); break;
       case "tile_zoom_out": setFsZoom(fsZoom - 0.35); break;
       case "tile_zoom_reset": setFsZoom(1); break;
-      case "watch_screen":
-        send("call_watch_screen", { id: id || null });
-        break;
       case "focus_call_chat":
         if (state?.call?.chatId) {
           send("open_chat", { chat_id: state.call.chatId });
@@ -3112,19 +3118,6 @@ document.addEventListener("click", (e) => {
         }
         closePeerMenu();
         break;
-      case "toggle_noise_quick": {
-        if (state?.voicePrefs) {
-          const nextMode = state.voicePrefs.noiseMode === "off" ? "strong" : "off";
-          send("set_voice_prefs", { prefs: { ...state.voicePrefs, noiseMode: nextMode } });
-        }
-        break;
-      }
-      case "screen_fullscreen": {
-        const tile = document.querySelector(".screen-tile");
-        if (stageFullscreenId !== null) setStageFullscreen(null);
-        else if (tile) setStageFullscreen(tile.dataset.streamId);
-        break;
-      }
       case "pick_file": $("chat-file").click(); break;
       case "open_attachment":
         if (file) send("open_attachment", { file });
@@ -3983,6 +3976,11 @@ function renderHotkeys() {
     btn.textContent = listening
       ? pick("Нажмите клавишу…", "Press a key…")
       : formatHotkey(hotkeys[id]);
+  }
+  const pttHint = $("voice-ptt-hint");
+  if (pttHint) {
+    const keyName = formatCode(hotkeys.ptt?.code || state?.voicePrefs?.pttKey || "KeyV");
+    pttHint.textContent = pick(`Клавиша: ${keyName}`, `Key: ${keyName}`);
   }
 }
 renderHotkeys();

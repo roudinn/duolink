@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.57">
-  <script src="/i18n.js?v=1.16.57" defer></script>
-  <script src="/sounds.js?v=1.16.57" defer></script>
-  <script src="/app.js?v=1.16.57" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.58">
+  <script src="/i18n.js?v=1.16.58" defer></script>
+  <script src="/sounds.js?v=1.16.58" defer></script>
+  <script src="/app.js?v=1.16.58" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -174,7 +174,7 @@
           </div>
           <div class="chat-head-tools">
             <button type="button" id="chat-call-btn" class="btn small primary chat-cta" data-action="chat_call" title="Позвонить"><svg aria-hidden="true"><use href="#i-phone"/></svg><span>Позвонить</span></button>
-            <button type="button" id="chat-game-btn" class="btn small chat-cta" data-action="chat_invite_game" title="Позвать в игру (кооп-стрим DuoLink)"><svg aria-hidden="true"><use href="#i-gamepad"/></svg><span>Играть</span></button>
+            <button type="button" id="chat-game-btn" class="btn small chat-cta" data-action="chat_invite_game" title="Позвать в игру"><svg aria-hidden="true"><use href="#i-gamepad"/></svg><span>Играть</span></button>
             <button type="button" id="chat-leave-group" class="round" data-action="chat_leave_group" title="Выйти из группы" aria-label="Выйти из группы" hidden><svg aria-hidden="true"><use href="#i-logout"/></svg></button>
           </div>
         </header>
@@ -197,7 +197,7 @@
             <div class="call-controls-pill">
               <button type="button" id="call-mute" class="round" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
               <button type="button" id="call-deafen" class="round" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
-              <button type="button" id="call-screen" class="round" data-action="open_screen_picker" title="Демка экрана или игры" aria-label="Демка экрана"><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
+              <button type="button" id="call-screen" class="round" data-action="open_screen_picker" title="Демонстрация экрана" aria-label="Демонстрация экрана"><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
             </div>
             <button type="button" class="round call-hangup-btn" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
           </div>
@@ -296,7 +296,7 @@
   <dialog id="screen-picker" aria-labelledby="screen-picker-title">
     <div class="settings-panel">
       <header>
-        <h2 id="screen-picker-title">Демка экрана</h2>
+        <h2 id="screen-picker-title">Демонстрация экрана</h2>
         <button type="button" class="round" data-action="close_screen_picker" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
       </header>
       <div class="sheet">
@@ -326,7 +326,7 @@
           </label>
         </div>
         <div class="picker-actions">
-          <button type="button" id="picker-stop" class="btn danger-btn block" data-action="stop_screen_share" hidden>Остановить демку</button>
+          <button type="button" id="picker-stop" class="btn danger-btn block" data-action="stop_screen_share" hidden>Остановить трансляцию</button>
           <button type="button" id="picker-start" class="btn primary block" data-action="start_screen_share">Начать трансляцию</button>
         </div>
       </div>
@@ -431,7 +431,7 @@
             <input id="voice-gain" class="slider" type="range" min="0" max="200" value="100" aria-label="Громкость микрофона">
           </div>
           <div class="row">
-            <span class="row-text"><span class="label">Проверка микрофона</span><small>Услышьте, как звучите в звонке</small></span>
+            <span class="row-text"><span class="label">Проверка микрофона</span><small>Послушать себя в наушниках</small></span>
             <button type="button" id="mic-test-btn" class="btn small" data-action="toggle_mic_test">Проверить</button>
           </div>
           <div class="row">
@@ -453,14 +453,14 @@
             <span class="row-text"><span class="label">Чувствительность ввода</span><small id="voice-sens-val">-45 дБ</small></span>
             <input id="voice-sens" class="slider" type="range" min="-60" max="-10" value="-45" aria-label="Порог чувствительности">
           </div>
-          <label class="row"><span class="row-text"><span class="label">Авторегулировка громкости</span><small>Выравнивает тихую и громкую речь (AGC)</small></span><input id="voice-agc" type="checkbox" role="switch" checked></label>
-          <label class="row"><span class="row-text"><span class="label">Эхоподавление (AEC)</span><small>Убирает звук колонок из микрофона</small></span><input id="voice-aec" type="checkbox" role="switch"></label>
-          <label class="row"><span class="row-text"><span class="label">Push-to-Talk</span><small>Говорить при зажатой клавише V</small></span><input id="voice-ptt" type="checkbox" role="switch"></label>
+          <label class="row"><span class="row-text"><span class="label">Авторегулировка громкости</span><small>Выравнивает громкость речи</small></span><input id="voice-agc" type="checkbox" role="switch" checked></label>
+          <label class="row"><span class="row-text"><span class="label">Эхоподавление</span><small>Убирает звук колонок из микрофона</small></span><input id="voice-aec" type="checkbox" role="switch"></label>
+          <label class="row"><span class="row-text"><span class="label">Push-to-Talk</span><small id="voice-ptt-hint">Клавиша: V</small></span><input id="voice-ptt" type="checkbox" role="switch"></label>
         </div>
       </div>
 
       <div id="settings-pane-video" class="sheet" hidden>
-        <p id="video-title" class="section" tabindex="-1">Видео (кооп-стрим)</p>
+        <p id="video-title" class="section" tabindex="-1">Видео</p>
         <p id="video-feedback" class="line" role="status" hidden></p>
         <div class="group">
           <div class="row"><span id="resolution-label" class="label">Разрешение</span>
@@ -491,23 +491,23 @@
         <p class="section">Звонок и голос</p>
         <div id="hotkeys-list" class="group">
           <div class="row">
-            <span class="row-text"><span class="label">Вкл/выкл микрофон</span><small>Быстрый мут во время звонка</small></span>
+            <span class="label">Микрофон</span>
             <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="mute">Ctrl+Shift+M</button>
           </div>
           <div class="row">
-            <span class="row-text"><span class="label">Вкл/выкл звук (глушение)</span><small>Отключить микрофон и звук звонка</small></span>
+            <span class="label">Звук звонка</span>
             <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="deafen">Ctrl+Shift+D</button>
           </div>
           <div class="row">
-            <span class="row-text"><span class="label">Push-to-Talk</span><small>Удерживайте, чтобы говорить</small></span>
+            <span class="label">Push-to-Talk</span>
             <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="ptt">V</button>
           </div>
           <div class="row">
-            <span class="row-text"><span class="label">Демонстрация экрана</span><small>Открыть выбор окна или остановить демку</small></span>
+            <span class="label">Демонстрация экрана</span>
             <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="screen">Ctrl+Shift+S</button>
           </div>
           <div class="row">
-            <span class="row-text"><span class="label">Завершить звонок</span><small>Мгновенно выйти из звонка</small></span>
+            <span class="label">Завершить звонок</span>
             <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="leave">Ctrl+Shift+E</button>
           </div>
         </div>
@@ -536,7 +536,7 @@
       <input id="peer-menu-vol" class="slider wide" type="range" min="0" max="200" value="100" aria-label="Громкость пользователя">
     </div>
     <button type="button" id="peer-menu-mute" class="peer-menu-btn" data-action="peer_menu_mute">Замутить для себя</button>
-    <button type="button" id="peer-menu-watch" class="peer-menu-btn" data-action="peer_menu_watch" hidden>Смотреть демку</button>
+    <button type="button" id="peer-menu-watch" class="peer-menu-btn" data-action="peer_menu_watch" hidden>Смотреть экран</button>
   </div>
 
   <div id="friend-menu" class="peer-menu" hidden>
