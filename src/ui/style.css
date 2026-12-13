@@ -172,13 +172,11 @@ main > #play { margin-block: auto; width: 100%; }
 .call-card {
   position: relative;
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
   aspect-ratio: 16 / 9;
   width: 100%;
-  padding: 12px 14px 10px;
+  padding: 0;
   border-radius: 16px;
   background: var(--card-bg, var(--surface));
   border: 1px solid rgb(255 255 255 / .08);
@@ -189,8 +187,24 @@ main > #play { margin-block: auto; width: 100%; }
 .call-card .avatar { width: 72px; height: 72px; font-size: 26px; box-shadow: 0 4px 14px rgb(0 0 0 / .28); transition: box-shadow 130ms ease, transform 150ms var(--ease-out); }
 .call-card.speaking { border-color: var(--online); box-shadow: inset 0 0 0 2px var(--online); }
 .call-card.speaking .avatar { box-shadow: 0 0 0 2.5px var(--online), 0 0 18px rgb(74 222 128 / .32); }
-.call-card b { font-size: 13.5px; font-weight: 650; color: #fff; text-shadow: 0 1px 4px rgb(0 0 0 / .55); max-width: 90%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.call-card small { font-size: 11.5px; color: rgb(255 255 255 / .8); text-shadow: 0 1px 3px rgb(0 0 0 / .45); font-variant-numeric: tabular-nums; min-height: 15px; }
+.call-card-caption {
+  position: absolute;
+  left: 10px;
+  bottom: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: calc(100% - 20px);
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: rgb(0 0 0 / .42);
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+}
+.call-card-caption b { font-size: 12.5px; font-weight: 600; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.call-card-caption small { font-size: 11px; color: rgb(255 255 255 / .78); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
+.call-card-caption small:not([hidden])::before { content: "· "; }
 
 .call-controls { position: relative; z-index: 8; display: flex; align-items: center; justify-content: center; gap: 8px; align-self: center; flex: none; padding: 5px; border-radius: var(--pill); background: var(--surface); border: 1px solid var(--rim); box-shadow: 0 6px 20px rgb(0 0 0 / .35); }
 .call-controls .round { width: 42px; height: 42px; }
@@ -739,12 +753,18 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   flex: 0 1 auto;
   min-height: 0;
   width: 100%;
-  margin-block: auto;
+  margin-block: 0;
   display: flex;
   flex-direction: column;
+  justify-content: center;
+}
+.call-stage.has-height:not(.has-streams) .call-strip-wrap,
+.chat-view.is-chat-hidden .call-stage:not(.has-streams) .call-strip-wrap {
+  flex: 1 1 0;
 }
 .call-stage.has-streams .call-strip-wrap {
   flex: none;
+  justify-content: flex-start;
   margin-block: 0;
 }
 .call-stage.has-streams.is-strip-collapsed {
@@ -764,9 +784,6 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
 }
 .call-stage .call-controls {
   flex: none;
-  margin-top: auto;
-}
-.call-stage.has-streams .call-controls {
   margin-top: 0;
 }
 
@@ -1018,18 +1035,17 @@ body.is-fs-panning .screen-tile canvas {
   scale: .97;
 }
 
-/* Zero-layout-footprint strip toggle: sits flush on the top edge of participants,
-   appears smoothly ONLY on hover over participants (or bottom bar when collapsed). */
+/* Dedicated-space strip toggle: takes 0px when hidden, smoothly expands its own 22px lane
+   between the stream and participants on hover — never overlapping the video. */
 .strip-toggle {
-  position: absolute;
-  left: 50%;
-  top: -19px;
+  position: relative;
+  align-self: center;
   z-index: 9;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 20px;
+  width: 44px;
+  height: 0;
   padding: 0;
   margin: 0;
   border: 0;
@@ -1037,43 +1053,48 @@ body.is-fs-panning .screen-tile canvas {
   background: transparent;
   color: rgb(244 244 245 / .78);
   opacity: 0;
+  overflow: hidden;
   pointer-events: none;
-  transform: translateX(-50%) translateY(4px);
-  transition: opacity 170ms ease, transform 200ms var(--ease-out), color 140ms;
+  transition: height 180ms var(--ease-out), margin-bottom 180ms var(--ease-out), opacity 160ms ease, color 140ms;
 }
 .strip-toggle:hover {
   background: transparent;
   color: #fff;
 }
-.strip-toggle:active {
-  transform: translateX(-50%) scale(.92);
+.strip-toggle:active svg {
+  transform: scale(.9);
+}
+.strip-toggle.is-collapsed:active svg {
+  transform: rotate(180deg) scale(.9);
 }
 .call-strip-wrap:hover .strip-toggle,
 .call-strip-wrap:focus-within .strip-toggle,
 .call-stage.is-strip-collapsed:has(.call-controls:hover) .strip-toggle,
 .call-stage.is-strip-collapsed:has(.call-controls:focus-within) .strip-toggle {
+  height: 22px;
+  margin-bottom: 4px;
   opacity: 1;
   pointer-events: auto;
-  transform: translateX(-50%) translateY(0);
 }
 .call-strip-wrap.is-collapsed {
-  height: 0;
+  min-height: 0;
   overflow: visible;
 }
-/* Invisible hover strip strictly above call controls so collapsed participants can be recalled without blocking buttons */
-.call-strip-wrap.is-collapsed::before {
+.call-strip-wrap.is-collapsed .strip-toggle {
+  margin-bottom: 0;
+}
+/* Invisible bridge across the 6px gap between collapsed strip-toggle and call-controls so hover never drops */
+.call-stage.is-strip-collapsed:has(.call-controls:hover) .call-strip-wrap.is-collapsed::after,
+.call-strip-wrap.is-collapsed:hover::after {
   content: "";
   position: absolute;
-  left: 25%;
-  right: 25%;
-  top: -22px;
-  height: 18px;
-}
-.call-strip-wrap.is-collapsed .strip-toggle {
-  top: -18px;
+  left: 30%;
+  right: 30%;
+  bottom: -10px;
+  height: 12px;
 }
 @media (hover: none) {
-  .strip-toggle { opacity: 1; pointer-events: auto; transform: translateX(-50%) translateY(0); }
+  .strip-toggle { height: 22px; margin-bottom: 4px; opacity: 1; pointer-events: auto; }
 }
 .strip-toggle svg {
   width: 15px;
@@ -1087,11 +1108,11 @@ body.is-fs-panning .screen-tile canvas {
 
 /* Watched stream focused mode: big native-aspect stream on top, smooth collapsible 16:9 strip below */
 .call-stage.has-streams:not(.has-height) {
-  height: clamp(320px, 58vh, 720px);
-  max-height: calc(100% - 220px);
-  min-height: 280px;
+  height: clamp(364px, 58vh, 720px);
+  max-height: calc(100% - 210px);
+  min-height: 364px;
 }
-.call-stage.has-streams .screen-grid { flex: 1 1 0; min-height: 180px; }
+.call-stage.has-streams .screen-grid { flex: 1 1 0; min-height: 96px; }
 .call-stage.has-streams .call-grid {
   display: flex;
   flex-wrap: nowrap;
@@ -1121,14 +1142,14 @@ body.is-fs-panning .screen-tile canvas {
   flex: 0 0 auto;
   width: 156px;
   aspect-ratio: 16 / 9;
-  padding: 8px 10px 6px;
+  padding: 0;
   border-radius: 12px;
-  gap: 4px;
 }
 .call-stage.has-streams .call-card.stream-preview-card { padding: 0; }
-.call-stage.has-streams .call-card .avatar { width: 48px; height: 48px; font-size: 18px; }
-.call-stage.has-streams .call-card b { font-size: 12px; max-width: 132px; }
-.call-stage.has-streams .call-card small { display: none; }
+.call-stage.has-streams .call-card .avatar { width: 46px; height: 46px; font-size: 18px; }
+.call-stage.has-streams .call-card-caption { left: 6px; bottom: 6px; max-width: calc(100% - 12px); padding: 2px 7px; border-radius: 6px; }
+.call-stage.has-streams .call-card-caption b { font-size: 11px; }
+.call-stage.has-streams .call-card-caption small { display: none; }
 .call-stage.has-streams .stream-watch-btn { height: 24px; padding: 0 10px; font-size: 11.5px; }
 .call-stage.has-streams .call-controls { padding: 5px; }
 .call-stage.has-streams .call-controls .round { width: 40px; height: 40px; }
@@ -1358,10 +1379,10 @@ body.is-stage-fullscreen .stage-corner-btn { display: none !important; }
   .composer input { font-size: 15.5px; }
   .call-grid { grid-template-columns: repeat(auto-fit, minmax(210px, 286px)); gap: 12px; }
   .call-card .avatar { width: 84px; height: 84px; font-size: 30px; }
-  .call-card b { font-size: 14.5px; }
-  .call-card small { font-size: 12.5px; }
+  .call-card-caption b { font-size: 13px; }
+  .call-card-caption small { font-size: 11.5px; }
   .call-stage.has-streams .call-card { width: 172px; }
-  .call-stage.has-streams .call-card .avatar { width: 54px; height: 54px; font-size: 20px; }
+  .call-stage.has-streams .call-card .avatar { width: 50px; height: 50px; font-size: 19px; }
   .call-controls { padding: 5px; gap: 10px; }
   .call-controls .round { width: 46px; height: 46px; }
   .call-controls .round svg { width: 21px; height: 21px; }
@@ -1400,10 +1421,10 @@ body.is-stage-fullscreen .stage-corner-btn { display: none !important; }
   .call-grid { grid-template-columns: repeat(auto-fit, minmax(236px, 326px)); gap: 14px; }
   .call-card { border-radius: 20px; }
   .call-card .avatar { width: 92px; height: 92px; font-size: 32px; }
-  .call-card b { font-size: 15.5px; }
-  .call-card small { font-size: 13px; }
+  .call-card-caption b { font-size: 13.5px; }
+  .call-card-caption small { font-size: 12px; }
   .call-stage.has-streams .call-card { width: 188px; }
-  .call-stage.has-streams .call-card .avatar { width: 58px; height: 58px; font-size: 22px; }
+  .call-stage.has-streams .call-card .avatar { width: 54px; height: 54px; font-size: 20px; }
   .call-controls { padding: 5px; gap: 12px; }
   .call-controls .round { width: 52px; height: 52px; }
   .call-controls .round svg { width: 23px; height: 23px; }

@@ -1377,8 +1377,14 @@ function renderCall(next) {
   setToggleIcon("call-deafen", c.deafened, "#i-headset", "#i-headset-off",
     pick("Выключить звук (Ctrl+Shift+D)", "Deafen (Ctrl+Shift+D)"),
     pick("Включить звук (Ctrl+Shift+D)", "Undeafen (Ctrl+Shift+D)"));
-  $("call-screen").classList.toggle("is-on", c.sharing);
-  $("call-screen").setAttribute("aria-pressed", String(Boolean(c.sharing)));
+  const screenBtn = $("call-screen");
+  screenBtn.classList.toggle("is-on", c.sharing);
+  screenBtn.setAttribute("aria-pressed", String(Boolean(c.sharing)));
+  const scrLbl = c.sharing
+    ? pick("Остановить демонстрацию экрана", "Stop screen sharing")
+    : tr("Демка экрана или игры");
+  screenBtn.title = scrLbl;
+  screenBtn.setAttribute("aria-label", scrLbl);
 
   // Flicker-free unified 16:9 grid: participants + non-focused active stream preview tiles!
   const previewStreams = hasStreams
@@ -1406,9 +1412,13 @@ function renderCall(next) {
       flag.title = tr("Показывает экран");
       flag.innerHTML = '<svg aria-hidden="true"><use href="#i-screen"/></svg>';
       wrap.append(av, flag);
+      const caption = document.createElement("div");
+      caption.className = "call-card-caption";
       const name = document.createElement("b");
       name.textContent = p.name;
       const note = document.createElement("small");
+      note.hidden = true;
+      caption.append(name, note);
       const badges = document.createElement("span");
       badges.className = "card-status-badges";
       const bm = document.createElement("span");
@@ -1421,7 +1431,7 @@ function renderCall(next) {
       bd.title = pick("Звук выключен", "Deafened");
       bd.innerHTML = '<svg aria-hidden="true"><use href="#i-headset-off"/></svg>';
       badges.append(bm, bd);
-      card.append(badges, wrap, name, note);
+      card.append(badges, wrap, caption);
       applyCardTint(card, p.id, next.avatars?.[p.id]);
       return card;
     });
@@ -1495,8 +1505,10 @@ function renderCall(next) {
       }
       const nextText = parts.join(" · ");
       if (note.textContent !== nextText) note.textContent = nextText;
+      note.hidden = !nextText;
     }
   }
+  clampStageHeight();
 }
 
 function renderChat(next) {
@@ -2613,6 +2625,10 @@ document.addEventListener("click", (e) => {
         }
         break;
       case "open_screen_picker":
+        if (state?.call?.sharing) {
+          send("call_stop_screen");
+          break;
+        }
         send("list_share_sources");
         if (!$("screen-picker").open) $("screen-picker").showModal();
         if (state) renderScreenPicker(state);
@@ -3126,18 +3142,26 @@ function getStageBounds(hasStreams) {
   const stage = $("call-stage");
   const grid = $("call-grid");
   const ctrls = stage?.querySelector(".call-controls");
+  const note = $("stage-note");
   const main = stage?.parentElement;
   const collapsed = stage?.classList.contains("is-strip-collapsed");
+  const cs = stage ? getComputedStyle(stage) : null;
+  const padT = cs ? (parseFloat(cs.paddingTop) || 12) : 12;
+  const padB = cs ? (parseFloat(cs.paddingBottom) || 26) : 26;
+  const gap = cs ? (parseFloat(cs.rowGap) || 10) : 10;
   const firstCard = grid?.querySelector(".call-card");
-  const cardH = firstCard ? Math.ceil(firstCard.getBoundingClientRect().height) : 112;
-  const gridMin = collapsed ? 0 : Math.min(Math.max(96, cardH + 6), 240);
-  const ctrlH = ctrls ? Math.ceil(ctrls.getBoundingClientRect().height) : 56;
-  // Minimum height always keeps at least one full row of avatars + bottom controls completely clear of the resizer.
-  const baseMin = Math.max(226, gridMin + ctrlH + 56);
-  const minH = hasStreams ? Math.max(336, (collapsed ? ctrlH + 54 : baseMin) + 140) : baseMin;
+  const cardH = firstCard ? Math.ceil(firstCard.getBoundingClientRect().height) : (hasStreams ? 102 : 120);
+  const noteH = note && !note.hidden ? Math.ceil(note.getBoundingClientRect().height) + gap : 0;
+  const ctrlH = ctrls ? Math.ceil(ctrls.getBoundingClientRect().height) : 60;
+  // Minimum height always keeps participants + hover arrow lane + bottom controls completely clear of the resizer.
+  const gridMin = collapsed ? 0 : (hasStreams ? Math.max(96, cardH + 6) : Math.min(Math.max(112, cardH + 6), 220));
+  const arrowLane = hasStreams ? 26 : 0;
+  const videoMin = hasStreams ? 120 : 0;
+  const gaps = hasStreams ? (collapsed ? gap : gap * 2) : gap;
+  const minH = Math.ceil(padT + padB + noteH + videoMin + gridMin + arrowLane + ctrlH + gaps + 6);
   // Maximum height always leaves header + composer + readable chat history (~140px).
   const mainH = main ? main.getBoundingClientRect().height : window.innerHeight - 56;
-  const maxH = Math.max(minH, Math.round(mainH - 220));
+  const maxH = Math.max(minH, Math.round(mainH - 210));
   return { minH, maxH };
 }
 
