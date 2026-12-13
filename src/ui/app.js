@@ -345,7 +345,7 @@ function friendRow(friend, busy, invited, activeChat) {
   face.setAttribute("aria-hidden", "true");
   avatar(face, friend.name, friend.id);
   wrap.append(face);
-  if (friend.online || friend.inCall) {
+  if (friend.online) {
     const dot = document.createElement("span");
     dot.className = "dot live";
     wrap.append(dot);
@@ -845,7 +845,7 @@ function buildStreamTile(s, isFocused, canFocus = true) {
   canvas.width = s.width || 1920;
   canvas.height = s.height || 1080;
 
-  // Fullscreen top bar: avatar + streamer name + LIVE pill + resolution + zoom reset chip
+  // Fullscreen top bar: avatar + streamer name + resolution
   const topBar = document.createElement("div");
   topBar.className = "fs-top-bar";
   const topWho = document.createElement("div");
@@ -855,13 +855,10 @@ function buildStreamTile(s, isFocused, canFocus = true) {
   avatar(topAv, s.name, s.id);
   const topName = document.createElement("b");
   topName.textContent = s.isSelf ? `${s.name} (${tr("Вы")})` : s.name;
-  const topLive = document.createElement("span");
-  topLive.className = "stream-live-pill";
-  topLive.textContent = "LIVE";
   const topMeta = document.createElement("span");
   topMeta.className = "fs-top-meta";
   topMeta.textContent = `${s.height || 1080}p · ${s.fps || 60} FPS`;
-  topWho.append(topAv, topName, topLive, topMeta);
+  topWho.append(topAv, topName, topMeta);
   topBar.append(topWho);
 
   const bar = document.createElement("div");
@@ -1270,13 +1267,10 @@ function renderCall(next) {
       scrim.className = "stream-preview-scrim";
       const meta = document.createElement("div");
       meta.className = "stream-preview-meta";
-      const live = document.createElement("span");
-      live.className = "stream-live-pill";
-      live.textContent = "LIVE";
       const nm = document.createElement("span");
       nm.className = "stream-preview-name";
       nm.textContent = s.isSelf ? `${s.name} (${tr("Вы")})` : s.name;
-      meta.append(live, nm);
+      meta.append(nm);
 
       const watchBtn = document.createElement("button");
       watchBtn.type = "button";
@@ -1719,7 +1713,7 @@ function renderQuickSwitcher() {
   for (const f of (state?.friends || []).filter((x) => x.status === "friend")) {
     const handle = `${f.name}#${f.tag}`;
     if (!q || handle.toLowerCase().includes(q)) {
-      items.push({ kind: "friend", id: f.id, chatId: f.chatId, name: f.name, sub: `#${f.tag} · ${f.online ? tr("В сети") : tr("Офлайн")}`, unread: f.unread || 0, online: f.online || f.inCall });
+      items.push({ kind: "friend", id: f.id, chatId: f.chatId, name: f.name, sub: `#${f.tag} · ${f.online ? tr("В сети") : tr("Офлайн")}`, unread: f.unread || 0, online: f.online });
     }
   }
   const playLabel = tr("Играть");

@@ -49,8 +49,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.44";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.44";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.45";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.45";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -1074,7 +1074,10 @@ impl App {
                 let key = f.public()?;
                 let cid = dm_chat_id(&key);
                 let summary = summaries.get(&cid);
-                let in_call = active_call_chat == Some(cid.as_str());
+                let in_call = self
+                    .active_call
+                    .as_ref()
+                    .is_some_and(|c| c.chat_id == cid && c.peers.contains_key(&key));
                 let remote_call = !in_call && self.remote_active_calls.contains_key(&cid);
                 Some(FriendView {
                     id: f.id(),
