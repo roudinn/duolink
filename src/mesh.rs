@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -50,6 +50,9 @@ pub struct SyncMessage {
     pub reply_to: Option<String>,
     #[serde(default)]
     pub edited: bool,
+    /// `(sender_short_id, emoji)` pairs attached to this message.
+    #[serde(default)]
+    pub reactions: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -153,8 +156,17 @@ struct VideoOutFrame {
 struct PeerEntry {
     conn: Connection,
     is_client: bool,
+    connected_at: Instant,
+    peer_fp: Option<[u8; 32]>,
     video_tx: tokio::sync::mpsc::Sender<VideoOutFrame>,
     video_need_kf: Arc<AtomicBool>,
+}
+
+struct DialSlot {
+    seq: u64,
+    peer_fp: [u8; 32],
+    addrs: Vec<SocketAddr>,
+    abort: tokio::task::AbortHandle,
 }
 
 struct Shared {
@@ -163,7 +175,8 @@ struct Shared {
     cert_fp: [u8; 32],
     peers: Mutex<HashMap<[u8; 32], PeerEntry>>,
     allowed_peers: RwLock<HashSet<[u8; 32]>>,
-    dialing: Mutex<HashSet<[u8; 32]>>,
+    dialing: Mutex<HashMap<[u8; 32], DialSlot>>,
+    dial_gen: AtomicU64,
     candidates: Mutex<Vec<String>>,
     upnp_mapping: Mutex<Option<crate::tunnel::PortMapping>>,
     punch_sock: Option<StdUdpSocket>,
@@ -257,7 +270,8 @@ impl PeerMesh {
             cert_fp,
             peers: Mutex::new(HashMap::new()),
             allowed_peers: RwLock::new(HashSet::new()),
-            dialing: Mutex::new(HashSet::new()),
+            dialing: Mutex::new(HashMap::new()),
+            dial_gen: AtomicU64::new(0),
             candidates: Mutex::new(initial_candidates),
             upnp_mapping: Mutex::new(None),
             punch_sock,
@@ -427,7 +441,7 @@ impl PeerMesh {
 
     /// Initiates NAT hole punching + QUIC connection to a friend.
     pub fn connect(&self, peer: [u8; 32], addrs: Vec<String>, cert_fp_b64: String) {
-        if peer == self.shared.my_public || self.is_online(&peer) {
+        if peer == self.shared.my_public {
             return;
         }
         let Ok(fp_vec) = URL_SAFE_NO_PAD.decode(cert_fp_b64.trim()) else {
@@ -436,6 +450,27 @@ impl PeerMesh {
         let Ok(peer_fp) = <[u8; 32]>::try_from(fp_vec.as_slice()) else {
             return;
         };
+        // If we already hold a connection to `peer`, check whether the peer restarted
+        // (fresh cert fingerprint). A different cert_fp proves the old link is dead/zombie,
+        // so drop it immediately instead of skipping reconnect for 15 seconds.
+        {
+            let mut peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = peers.get(&peer)
+                && entry.conn.close_reason().is_none()
+            {
+                if entry.peer_fp == Some(peer_fp) {
+                    return;
+                }
+                if entry.peer_fp.is_some()
+                    && let Some(old) = peers.remove(&peer)
+                {
+                    old.conn.close(VarInt::from_u32(0), b"peer-restarted");
+                } else {
+                    // Server-accepted connection (peer_fp unknown): already live with this peer.
+                    return;
+                }
+            }
+        }
         let parsed: Vec<SocketAddr> = addrs
             .iter()
             .filter_map(|s| s.parse::<SocketAddrV4>().ok().map(SocketAddr::V4))
@@ -458,72 +493,93 @@ impl PeerMesh {
                 .unwrap_or_else(|e| e.into_inner());
             allowed.insert(peer);
         }
+        let my_gen = self.shared.dial_gen.fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut dialing = self
                 .shared
                 .dialing
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !dialing.insert(peer) {
-                return;
-            }
-        }
-        let ep = self.endpoint.clone();
-        let shared = self.shared.clone();
-        rt.spawn(async move {
-            struct DialGuard {
-                shared: Arc<Shared>,
-                peer: [u8; 32],
-            }
-            impl Drop for DialGuard {
-                fn drop(&mut self) {
-                    self.shared
-                        .dialing
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&self.peer);
+            if let Some(existing) = dialing.get(&peer) {
+                if existing.peer_fp == peer_fp && existing.addrs == parsed {
+                    return;
                 }
+                existing.abort.abort();
             }
-            let _guard = DialGuard {
-                shared: shared.clone(),
-                peer,
-            };
-            let mut tasks = Vec::with_capacity(parsed.len());
-            for addr in parsed {
-                let ep = ep.clone();
-                let shared = shared.clone();
-                let cfg = client_cfg.clone();
-                tasks.push(tokio::spawn(async move {
-                    for attempt in 0..3 {
-                        if shared
-                            .peers
+            let ep = self.endpoint.clone();
+            let shared = self.shared.clone();
+            let parsed_for_task = parsed.clone();
+            let handle = rt.spawn(async move {
+                struct DialGuard {
+                    shared: Arc<Shared>,
+                    peer: [u8; 32],
+                    seq: u64,
+                }
+                impl Drop for DialGuard {
+                    fn drop(&mut self) {
+                        let mut map = self
+                            .shared
+                            .dialing
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&peer)
-                            .is_some_and(|e| e.conn.close_reason().is_none())
-                        {
-                            return;
-                        }
-                        if let Some(ref punch) = shared.punch_sock {
-                            let _ = punch.send_to(b"DLP!", addr);
-                        }
-                        if let Ok(connecting) = ep.connect_with(cfg.clone(), addr, "duolink")
-                            && let Ok(Ok(conn)) =
-                                tokio::time::timeout(Duration::from_secs(3), connecting).await
-                            && handle_client_connection(shared.clone(), conn, peer, peer_fp).await
-                        {
-                            return;
-                        }
-                        if attempt < 2 {
-                            tokio::time::sleep(Duration::from_millis(600)).await;
+                            .unwrap_or_else(|e| e.into_inner());
+                        if map.get(&self.peer).is_some_and(|s| s.seq == self.seq) {
+                            map.remove(&self.peer);
                         }
                     }
-                }));
-            }
-            for task in tasks {
-                let _ = task.await;
-            }
-        });
+                }
+                let _guard = DialGuard {
+                    shared: shared.clone(),
+                    peer,
+                    seq: my_gen,
+                };
+                let mut tasks = Vec::with_capacity(parsed_for_task.len());
+                for addr in parsed_for_task {
+                    let ep = ep.clone();
+                    let shared = shared.clone();
+                    let cfg = client_cfg.clone();
+                    tasks.push(tokio::spawn(async move {
+                        for attempt in 0..3 {
+                            if shared
+                                .peers
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&peer)
+                                .is_some_and(|e| e.conn.close_reason().is_none())
+                            {
+                                return;
+                            }
+                            if let Some(ref punch) = shared.punch_sock {
+                                let _ = punch.send_to(b"DLP!", addr);
+                                tokio::time::sleep(Duration::from_millis(60)).await;
+                                let _ = punch.send_to(b"DLP!", addr);
+                            }
+                            if let Ok(connecting) = ep.connect_with(cfg.clone(), addr, "duolink")
+                                && let Ok(Ok(conn)) =
+                                    tokio::time::timeout(Duration::from_secs(3), connecting).await
+                                && handle_client_connection(shared.clone(), conn, peer, peer_fp).await
+                            {
+                                return;
+                            }
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                        }
+                    }));
+                }
+                for task in tasks {
+                    let _ = task.await;
+                }
+            });
+            dialing.insert(
+                peer,
+                DialSlot {
+                    seq: my_gen,
+                    peer_fp,
+                    addrs: parsed,
+                    abort: handle.abort_handle(),
+                },
+            );
+        }
     }
 
     /// Sends a control/chat/file/call packet over an active P2P QUIC link.
@@ -545,11 +601,17 @@ impl PeerMesh {
             return false;
         }
         rt.spawn(async move {
-            if let Ok((mut send, _)) = conn.open_bi().await {
+            let res: Result<(), ()> = async {
+                let (mut send, _) = conn.open_bi().await.map_err(|_| ())?;
                 let len = (payload.len() as u32).to_be_bytes();
-                let _ = send.write_all(&len).await;
-                let _ = send.write_all(&payload).await;
+                send.write_all(&len).await.map_err(|_| ())?;
+                send.write_all(&payload).await.map_err(|_| ())?;
                 let _ = send.finish();
+                Ok(())
+            }
+            .await;
+            if res.is_err() {
+                conn.close(VarInt::from_u32(2), b"write-err");
             }
         });
         true
@@ -662,8 +724,8 @@ impl Drop for PeerMesh {
 
 fn build_transport() -> TransportConfig {
     let mut transport = TransportConfig::default();
-    transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
-    transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    transport.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
+    transport.keep_alive_interval(Some(Duration::from_secs(4)));
     transport.initial_rtt(Duration::from_millis(60));
     transport.receive_window(VarInt::from_u32(8 * 1024 * 1024));
     transport.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
@@ -765,7 +827,7 @@ async fn handle_server_connection(
     let _ = send.write_all(&shared.my_public).await;
     let _ = send.finish();
     drop(permit);
-    register_and_pump(shared, peer_pub, conn, false).await;
+    register_and_pump(shared, peer_pub, conn, false, None).await;
 }
 
 async fn handle_client_connection(
@@ -801,7 +863,7 @@ async fn handle_client_connection(
         conn.close(VarInt::from_u32(1), b"ack");
         return false;
     }
-    tokio::spawn(register_and_pump(shared, peer_pub, conn, true));
+    tokio::spawn(register_and_pump(shared, peer_pub, conn, true, Some(peer_fp)));
     true
 }
 
@@ -810,28 +872,36 @@ async fn register_and_pump(
     peer: [u8; 32],
     conn: Connection,
     is_client: bool,
+    peer_fp: Option<[u8; 32]>,
 ) {
     let (video_tx, mut video_rx) = tokio::sync::mpsc::channel::<VideoOutFrame>(VIDEO_QUEUE_CAP);
     let video_need_kf = Arc::new(AtomicBool::new(false));
-    let (accepted, was_already_connected) = {
+    let accepted = {
         let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = peers.get(&peer)
-            && prev.conn.close_reason().is_none()
-            && prev.conn.stable_id() != conn.stable_id()
-        {
-            // Deterministic tie-breaker for simultaneous bidirectional P2P connects:
+        let simultaneous_race = peers.get(&peer).is_some_and(|prev| {
+            prev.conn.close_reason().is_none()
+                && prev.conn.stable_id() != conn.stable_id()
+                && prev.connected_at.elapsed() < Duration::from_secs(4)
+                && prev.is_client != is_client
+                && (prev.peer_fp.is_none() || peer_fp.is_none() || prev.peer_fp == peer_fp)
+        });
+        if simultaneous_race {
+            // Deterministic tie-breaker ONLY for genuine simultaneous bidirectional connects:
             // the lexicographically larger public key's client connection wins.
+            let prev = peers.get(&peer).unwrap();
             let new_wins = (shared.my_public > peer) == is_client;
             let prev_wins = (shared.my_public > peer) == prev.is_client;
             if prev_wins || !new_wins {
                 conn.close(VarInt::from_u32(0), b"duplicate");
-                (false, true)
+                false
             } else {
                 let old = peers.insert(
                     peer,
                     PeerEntry {
                         conn: conn.clone(),
                         is_client,
+                        connected_at: Instant::now(),
+                        peer_fp,
                         video_tx,
                         video_need_kf: video_need_kf.clone(),
                     },
@@ -839,30 +909,36 @@ async fn register_and_pump(
                 if let Some(prev) = old {
                     prev.conn.close(VarInt::from_u32(0), b"replaced");
                 }
-                (true, true)
+                true
             }
         } else {
+            // Always accept a fresh reconnect (peer restarted or NAT port changed).
             let old = peers.insert(
                 peer,
                 PeerEntry {
                     conn: conn.clone(),
                     is_client,
+                    connected_at: Instant::now(),
+                    peer_fp,
                     video_tx,
                     video_need_kf: video_need_kf.clone(),
                 },
             );
-            let alive = old
-                .as_ref()
-                .is_some_and(|prev| prev.conn.close_reason().is_none());
-            (true, alive)
+            if let Some(prev) = old
+                && prev.conn.close_reason().is_none()
+                && prev.conn.stable_id() != conn.stable_id()
+            {
+                prev.conn.close(VarInt::from_u32(0), b"replaced");
+            }
+            true
         }
     };
     if !accepted {
         return;
     }
-    if !was_already_connected {
-        shared.emit(MeshEvent::PeerConnected(peer));
-    }
+    // Always notify upper layers when a new authenticated link becomes active so
+    // an ongoing call immediately re-sends CallJoin on the fresh QUIC connection.
+    shared.emit(MeshEvent::PeerConnected(peer));
 
     let s_bi = shared.clone();
     let c_bi = conn.clone();

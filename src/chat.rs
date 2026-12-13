@@ -467,6 +467,42 @@ impl ChatStore {
         map
     }
 
+    pub fn raw_reactions_for_messages(
+        &self,
+        msg_ids: &[&str],
+    ) -> HashMap<String, Vec<(String, String)>> {
+        let mut map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        if msg_ids.is_empty() {
+            return map;
+        }
+        for chunk in msg_ids.chunks(250) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT msg_id, sender, emoji FROM reactions
+                 WHERE msg_id IN ({placeholders}) ORDER BY rowid ASC"
+            );
+            let Ok(mut stmt) = self.db.prepare(&sql) else {
+                continue;
+            };
+            let bound: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+            if let Ok(rows) = stmt.query_map(bound.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            }) {
+                for (msg_id, sender, emoji) in rows.flatten() {
+                    map.entry(msg_id).or_default().push((sender, emoji));
+                }
+            }
+        }
+        map
+    }
+
     pub fn messages(&self, chat_id: &str, limit: usize) -> Vec<ChatMessage> {
         self.messages_for_user(chat_id, limit, "")
     }

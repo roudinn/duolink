@@ -402,6 +402,12 @@ pub enum Message {
     InviteCancel { at: u64 },
     /// Offline / fallback DM text message.
     Chat { id: String, body: String, at: u64 },
+    /// Offline / fallback message edit, delete, and reaction.
+    ChatEdit { chat_id: String, id: String, body: String },
+    ChatDelete { chat_id: String, id: String },
+    ChatReact { chat_id: String, id: String, emoji: String, on: bool },
+    /// Offline / fallback avatar update (compact WebP/JPEG thumbnail or empty to clear).
+    Avatar { data_b64: String },
     /// Create or update a P2P group; `key` is base64url 32-byte symmetric key,
     /// `members` are base64url 32-byte public keys.
     GroupInvite {
@@ -568,6 +574,7 @@ pub fn lookup(name: &str, wanted: u16) -> Result<[u8; 32]> {
 pub struct Incoming {
     pub time: u64,
     pub text: String,
+    pub stale: bool,
 }
 
 /// One long-lived subscription to our inbox.
@@ -581,7 +588,14 @@ impl Inbox {
     pub fn listen(me: &[u8; 32], since: u64, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (sender, messages) = mpsc::channel();
         let subscription = Subscription::start(inbox_topic(me), since, move |event| {
-            if sender.send(Incoming { time: event.time, text: event.message }).is_ok() {
+            if sender
+                .send(Incoming {
+                    time: event.time,
+                    text: event.message,
+                    stale: event.stale,
+                })
+                .is_ok()
+            {
                 wake();
             }
         });

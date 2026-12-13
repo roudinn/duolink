@@ -89,7 +89,7 @@ fn block(origin: &str) {
 /// invites and friend requests still work after a burst.
 const DAILY_POST_LIMIT: u32 = 180;
 /// Never send two signalling messages closer than this.
-const MIN_POST_GAP: Duration = Duration::from_secs(2);
+const MIN_POST_GAP: Duration = Duration::from_millis(300);
 
 struct PostBudget {
     sent_today: u32,
@@ -126,6 +126,8 @@ pub(crate) struct SignalEvent {
     pub time: u64,
     #[serde(default)]
     pub message: String,
+    #[serde(skip)]
+    pub stale: bool,
 }
 
 pub(crate) fn post(topic: &str, body: &str, timeout: &str) -> Result<u16> {
@@ -133,21 +135,23 @@ pub(crate) fn post(topic: &str, body: &str, timeout: &str) -> Result<u16> {
     // DuoLink user behind the same NAT shares it. A local token bucket stops a
     // retry storm from burning it, and a rate-limited instance is skipped in
     // favour of another public one so friends and calls keep working.
-    {
+    let sleep_for = {
         let mut guard = POST_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
         let budget = guard.get_or_insert_with(PostBudget::new);
         budget.prune();
         if budget.sent_today >= DAILY_POST_LIMIT {
             anyhow::bail!("Лимит отправки исчерпан на сегодня. Попробуйте позже.");
         }
-        if let Some(last) = budget.last {
-            let gap = last.elapsed();
-            if gap < MIN_POST_GAP {
-                thread::sleep(MIN_POST_GAP - gap);
-            }
-        }
-        budget.last = Some(Instant::now());
+        let now = Instant::now();
+        let next_slot = budget
+            .last
+            .map_or(now, |last| (last + MIN_POST_GAP).max(now));
+        budget.last = Some(next_slot);
         budget.sent_today = budget.sent_today.saturating_add(1);
+        next_slot.saturating_duration_since(now)
+    };
+    if !sleep_for.is_zero() {
+        thread::sleep(sleep_for);
     }
     let mut blocked_by_limit = false;
     let mut last_error: Option<anyhow::Error> = None;
@@ -297,6 +301,7 @@ fn listen(
                 .ok()
         };
         if let Some(mut process) = spawn() {
+            let pid = process.id();
             let stdout = process.stdout.take();
             {
                 let mut slot = children.lock().unwrap();
@@ -308,28 +313,49 @@ fn listen(
                 slot.push(process);
             }
             let mut connected = false;
+            let mut open_time = 0u64;
             for line in stdout.into_iter().flat_map(|out| BufReader::new(out).lines().map_while(Result::ok)) {
                 connected = true;
                 retry = 1;
-                if let Ok(event) = serde_json::from_str::<SignalEvent>(&line) {
+                if let Ok(mut event) = serde_json::from_str::<SignalEvent>(&line) {
                     if event.time > 0 {
                         cursor = cursor.max(event.time);
                     }
-                    if event.topic == topic && !event.message.is_empty() && event.event != "keepalive" {
+                    if event.event == "open" && event.time > 0 {
+                        open_time = event.time;
+                    }
+                    if event.topic == topic && !event.message.is_empty() && event.event != "keepalive" && event.event != "open" {
+                        // Compare against server's own `open` timestamp so skewed Windows clocks
+                        // never discard live incoming calls while old backlog knocks stay marked stale.
+                        event.stale = open_time > 0
+                            && event.time > 0
+                            && open_time.saturating_sub(event.time) > 45;
                         (receive.lock().unwrap())(event);
                     }
                     since = cursor.saturating_sub(1);
                 }
             }
-            let _ = children.lock().unwrap().pop().and_then(|mut p| p.wait().ok());
+            let own = {
+                let mut slot = children.lock().unwrap();
+                slot.iter()
+                    .position(|p| p.id() == pid)
+                    .map(|idx| slot.swap_remove(idx))
+            };
+            if let Some(mut p) = own {
+                let _ = p.wait();
+            }
             if !connected && !stop.load(Ordering::Relaxed)
                 && let Ok(events) = history_from(origin, topic, "4")
             {
-                for event in events {
+                let latest_t = events.iter().map(|e| e.time).max().unwrap_or(0);
+                for mut event in events {
                     if event.time > 0 {
                         cursor = cursor.max(event.time);
                     }
                     if event.topic == topic && !event.message.is_empty() {
+                        event.stale = latest_t > 0
+                            && event.time > 0
+                            && latest_t.saturating_sub(event.time) > 45;
                         (receive.lock().unwrap())(event);
                     }
                     since = cursor.saturating_sub(1);

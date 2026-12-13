@@ -1153,16 +1153,20 @@ function renderCall(next) {
       screenGrid.classList.remove("is-focus");
       const mainTile = buildStreamTile(focused, true, true);
       screenGrid.replaceChildren(mainTile);
-    } else if (!focused.isSelf) {
-      // Keep the focused tile's volume slider & mute icon synced to this peer's persisted volume.
-      const pct = Math.round((focused.volume ?? 1) * 100);
-      const inp = screenGrid.querySelector(`.tile-vol[data-peer-id="${focused.id}"]`);
-      if (inp && document.activeElement !== inp && Number(inp.value) !== pct) {
-        inp.value = String(pct);
-        inp.style.setProperty("--pct", `${Math.round(pct / 2)}%`);
+    } else {
+      const topAv = screenGrid.querySelector(".fs-top-who .avatar");
+      if (topAv) avatar(topAv, focused.name, focused.id);
+      if (!focused.isSelf) {
+        // Keep the focused tile's volume slider & mute icon synced to this peer's persisted volume.
+        const pct = Math.round((focused.volume ?? 1) * 100);
+        const inp = screenGrid.querySelector(`.tile-vol[data-peer-id="${focused.id}"]`);
+        if (inp && document.activeElement !== inp && Number(inp.value) !== pct) {
+          inp.value = String(pct);
+          inp.style.setProperty("--pct", `${Math.round(pct / 2)}%`);
+        }
+        const use = screenGrid.querySelector(`.tile-vol-btn[data-peer-id="${focused.id}"] use`);
+        if (use) use.setAttribute("href", pct === 0 ? "#i-volume-off" : "#i-volume");
       }
-      const use = screenGrid.querySelector(`.tile-vol-btn[data-peer-id="${focused.id}"] use`);
-      if (use) use.setAttribute("href", pct === 0 ? "#i-volume-off" : "#i-volume");
     }
     // Keep fullscreen call controls synced with mute/deafen state.
     for (const mb of screenGrid.querySelectorAll(".fs-call-mute")) {
@@ -3066,20 +3070,26 @@ $("avatar-file").addEventListener("change", (e) => {
   reader.onload = () => {
     const img = new Image();
     img.onload = () => {
-      const size = 128;
-      const canvas = document.createElement("canvas");
-      canvas.width = size;
-      canvas.height = size;
-      const ctx = canvas.getContext("2d");
-      const side = Math.min(img.naturalWidth, img.naturalHeight);
-      const sx = (img.naturalWidth - side) / 2;
-      const sy = (img.naturalHeight - side) / 2;
-      ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
-      let dataUrl = canvas.toDataURL("image/webp", 0.85);
-      if (!dataUrl.startsWith("data:image/webp")) dataUrl = canvas.toDataURL("image/jpeg", 0.85);
-      const comma = dataUrl.indexOf(",");
-      const data_b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
-      send("set_avatar", { data_b64 });
+      const encodeSquare = (size, quality) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        const side = Math.min(img.naturalWidth, img.naturalHeight);
+        const sx = (img.naturalWidth - side) / 2;
+        const sy = (img.naturalHeight - side) / 2;
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+        let url = canvas.toDataURL("image/webp", quality);
+        if (!url.startsWith("data:image/webp")) url = canvas.toDataURL("image/jpeg", quality);
+        const comma = url.indexOf(",");
+        return comma >= 0 ? url.slice(comma + 1) : url;
+      };
+      const data_b64 = encodeSquare(128, 0.85);
+      // Compact fallback for offline/inbox sync (fits within the 4 KB signalling limit;
+      // automatically upgraded to full 128x128 once direct P2P connects).
+      let thumb_b64 = encodeSquare(64, 0.55);
+      if (thumb_b64.length > 2600) thumb_b64 = encodeSquare(48, 0.45);
+      send("set_avatar", { data_b64, thumb_b64 });
     };
     img.onerror = () => {
       toast(pick("Не удалось прочитать изображение.", "Could not load image."));
