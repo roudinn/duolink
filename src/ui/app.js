@@ -1084,19 +1084,19 @@ function buildStreamTile(s, isFocused, canFocus = true) {
   centerGroup.append(fsMute, fsDeaf, fsHang);
   bar.append(centerGroup);
 
-  // Right slot: zoom controls (both windowed & fullscreen) + unfocus/fullscreen/exit-fs/hide-preview
+  // Right slot: zoom controls (mini-window shows reset chip only when zoomed; fullscreen shows full - 100% +) + unfocus/fullscreen
   const rightGroup = document.createElement("div");
   rightGroup.className = "fs-bar-right";
   const zoomGroup = document.createElement("div");
   zoomGroup.className = "tile-zoom-group";
-  const zOut = btn("tile_zoom_out", "i-minus", pick("Отдалить", "Zoom out"));
+  const zOut = btn("tile_zoom_out", "i-minus", pick("Отдалить", "Zoom out"), "fs-only");
   const zVal = document.createElement("button");
   zVal.type = "button";
   zVal.className = "tile-zoom-val";
   zVal.dataset.action = "tile_zoom_reset";
   zVal.title = pick("Сбросить масштаб (0)", "Reset zoom (0)");
   zVal.textContent = "100%";
-  const zIn = btn("tile_zoom_in", "i-plus", pick("Приблизить", "Zoom in"));
+  const zIn = btn("tile_zoom_in", "i-plus", pick("Приблизить", "Zoom in"), "fs-only");
   zoomGroup.append(zOut, zVal, zIn);
   rightGroup.append(zoomGroup);
 

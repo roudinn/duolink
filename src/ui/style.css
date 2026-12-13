@@ -918,9 +918,7 @@ body.is-fs-panning .screen-tile canvas {
   text-shadow: 0 1px 4px rgb(0 0 0 / .6);
 }
 .screen-tile .screen-label small {
-  font-size: 11px;
-  color: rgb(244 244 245 / .72);
-  font-variant-numeric: tabular-nums;
+  display: none;
 }
 .tile-btn {
   display: grid;
@@ -1847,10 +1845,14 @@ body.is-stage-fullscreen .screen-tile.is-fs .fs-bar-center {
   flex: none;
 }
 .tile-zoom-group {
-  display: inline-flex;
+  display: none;
   align-items: center;
   gap: 0;
-  margin-right: 4px;
+  margin-right: 2px;
+}
+.screen-tile.is-zoomed .tile-zoom-group,
+body.is-stage-fullscreen .screen-tile.is-fs .tile-zoom-group {
+  display: inline-flex;
 }
 .tile-zoom-group .tile-btn {
   width: 26px;
@@ -1862,28 +1864,44 @@ body.is-stage-fullscreen .screen-tile.is-fs .fs-bar-center {
 }
 .tile-zoom-val {
   min-width: 38px;
-  height: 26px;
-  padding: 0 5px;
+  height: 24px;
+  padding: 0 7px;
   border: 0;
   border-radius: 999px;
-  background: transparent;
-  color: rgb(255 255 255 / .86);
-  font-size: 12px;
+  background: rgb(255 255 255 / .12);
+  color: #fff;
+  font-size: 11.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
-.tile-zoom-val:hover { background: rgb(255 255 255 / .12); color: #fff; }
+.tile-zoom-val:hover { background: rgb(255 255 255 / .22); color: #fff; }
 body.is-stage-fullscreen .screen-tile.is-fs .tile-zoom-group { gap: 1px; margin-right: 6px; }
 body.is-stage-fullscreen .screen-tile.is-fs .tile-zoom-group .tile-btn { width: 30px; height: 30px; }
 body.is-stage-fullscreen .screen-tile.is-fs .tile-zoom-group .tile-btn svg { width: 17px; height: 17px; }
-body.is-stage-fullscreen .screen-tile.is-fs .tile-zoom-val { min-width: 42px; height: 28px; font-size: 12.5px; }
+body.is-stage-fullscreen .screen-tile.is-fs .tile-zoom-val { min-width: 42px; height: 28px; padding: 0 6px; background: transparent; font-size: 12.5px; color: rgb(255 255 255 / .86); }
+body.is-stage-fullscreen .screen-tile.is-fs .tile-zoom-val:hover { background: rgb(255 255 255 / .12); color: #fff; }
 .tile-vol-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 0;
 }
-body.is-stage-fullscreen .screen-tile.is-fs .tile-vol { width: 96px; }
+.screen-tile:not(.is-fs) .tile-vol {
+  width: 0;
+  opacity: 0;
+  margin: 0;
+  pointer-events: none;
+  transition: width 160ms var(--ease-out), opacity 140ms ease, margin 160ms var(--ease-out);
+}
+.screen-tile:not(.is-fs) .tile-vol-wrap:hover .tile-vol,
+.screen-tile:not(.is-fs) .tile-vol-wrap:focus-within .tile-vol {
+  width: 68px;
+  opacity: 1;
+  margin: 0 4px 0 4px;
+  pointer-events: auto;
+}
+body.is-stage-fullscreen .screen-tile.is-fs .tile-vol-wrap { gap: 8px; }
+body.is-stage-fullscreen .screen-tile.is-fs .tile-vol { width: 96px; opacity: 1; pointer-events: auto; }
 
 /* Minimalist 3-bar signal quality indicator in call dock */
 .sig-bars {
