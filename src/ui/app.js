@@ -1262,13 +1262,16 @@ function renderCall(next) {
 
   const stageEl = $("call-stage");
   stageEl.classList.toggle("has-streams", isWatching);
-  // Apply saved stage height only when mode changes (never per-tick, and ignored in chat-hidden mode).
+  // Apply saved stage height only when mode changes (never per-tick, and ignored in chat-hidden mode),
+  // always clamped to safe bounds so the bottom resizer never clips .call-controls.
   const modeKey = isWatching ? "s" : "v";
   if (!stageResizing && !chatHiddenInCall && stageEl.dataset.mode !== modeKey) {
     stageEl.dataset.mode = modeKey;
     const saved = Number(localStorage.getItem(`duolink.stageHeight.${modeKey}`) || "0");
     if (saved > 0) {
-      stageEl.style.setProperty("--stage-h", `${saved}px`);
+      const { minH, maxH } = getStageBounds(isWatching);
+      const safeH = Math.max(minH, Math.min(maxH, saved));
+      stageEl.style.setProperty("--stage-h", `${safeH}px`);
       stageEl.classList.add("has-height");
     } else {
       stageEl.classList.remove("has-height");
@@ -3066,16 +3069,31 @@ function getStageBounds(hasStreams) {
   const grid = $("call-grid");
   const ctrls = stage?.querySelector(".call-controls");
   const main = stage?.parentElement;
-  const gridH = grid ? Math.ceil(grid.getBoundingClientRect().height) : 96;
-  const ctrlH = ctrls ? Math.ceil(ctrls.getBoundingClientRect().height) : 52;
-  // Minimum height always keeps avatars + bottom controls completely visible (never clipped).
-  const baseMin = Math.max(204, gridH + ctrlH + 46);
-  const minH = hasStreams ? Math.max(330, baseMin + 130) : baseMin;
+  const collapsed = stage?.classList.contains("is-strip-collapsed");
+  const firstCard = grid?.querySelector(".call-card");
+  const cardH = firstCard ? Math.ceil(firstCard.getBoundingClientRect().height) : 112;
+  const gridMin = collapsed ? 0 : Math.min(Math.max(96, cardH + 6), 240);
+  const ctrlH = ctrls ? Math.ceil(ctrls.getBoundingClientRect().height) : 56;
+  // Minimum height always keeps at least one full row of avatars + bottom controls completely clear of the resizer.
+  const baseMin = Math.max(226, gridMin + ctrlH + 56);
+  const minH = hasStreams ? Math.max(336, (collapsed ? ctrlH + 54 : baseMin) + 140) : baseMin;
   // Maximum height always leaves header + composer + readable chat history (~140px).
   const mainH = main ? main.getBoundingClientRect().height : window.innerHeight - 56;
-  const maxH = Math.max(minH, Math.round(mainH - 240));
+  const maxH = Math.max(minH, Math.round(mainH - 220));
   return { minH, maxH };
 }
+
+function clampStageHeight() {
+  const stage = $("call-stage");
+  if (!stage || stage.hidden || stageResizing || chatHiddenInCall || !stage.classList.contains("has-height")) return;
+  const cur = parseFloat(stage.style.getPropertyValue("--stage-h")) || stage.getBoundingClientRect().height;
+  const { minH, maxH } = getStageBounds(stage.classList.contains("has-streams"));
+  const clamped = Math.max(minH, Math.min(maxH, Math.round(cur)));
+  if (Math.abs(clamped - cur) >= 1) {
+    stage.style.setProperty("--stage-h", `${clamped}px`);
+  }
+}
+window.addEventListener("resize", clampStageHeight);
 
 (() => {
   const stage = $("call-stage");

@@ -112,9 +112,15 @@ impl PostBudget {
 
 static POST_BUDGET: Mutex<Option<PostBudget>> = Mutex::new(None);
 
-fn signal_curl() -> Result<Command> {
+fn signal_curl(direct: bool) -> Result<Command> {
     let mut command = curl()?;
     command.args(["--connect-timeout", "3"]);
+    if direct {
+        command.args(["--noproxy", "*"]);
+        if let Some(phys_ip) = crate::tunnel::direct_bypass_ip() {
+            command.args(["--interface", &phys_ip.to_string()]);
+        }
+    }
     Ok(command)
 }
 
@@ -177,25 +183,28 @@ pub(crate) fn post(topic: &str, body: &str, timeout: &str) -> Result<u16> {
 }
 
 fn post_to(origin: &str, topic: &str, body: &str, timeout: &str) -> Result<u16> {
-    let mut child = signal_curl()?
-        .args(["--max-time", timeout, "--data-binary", "@-",
-            "--output", "NUL", "--write-out", "%{http_code}"])
-        .arg(format!("{origin}/{topic}"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let written = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(body.as_bytes()).is_ok());
-    let output = child.wait_with_output()?;
-    let status = String::from_utf8_lossy(&output.stdout).trim().parse().unwrap_or(0);
-    // curl can receive a success status before the response finishes.
-    if (!written || !output.status.success()) && (200..300).contains(&status) {
-        return Ok(0);
-    }
-    if status == 0 {
-        anyhow::bail!("curl {}", output.status.code().unwrap_or(-1));
-    }
-    Ok(status)
+    let run = |direct: bool| -> Result<u16> {
+        let mut child = signal_curl(direct)?
+            .args(["--max-time", timeout, "--data-binary", "@-",
+                "--output", "NUL", "--write-out", "%{http_code}"])
+            .arg(format!("{origin}/{topic}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let written = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(body.as_bytes()).is_ok());
+        let output = child.wait_with_output()?;
+        let status = String::from_utf8_lossy(&output.stdout).trim().parse().unwrap_or(0);
+        // curl can receive a success status before the response finishes.
+        if (!written || !output.status.success()) && (200..300).contains(&status) {
+            return Ok(0);
+        }
+        if status == 0 {
+            anyhow::bail!("curl {}", output.status.code().unwrap_or(-1));
+        }
+        Ok(status)
+    };
+    run(true).or_else(|_| run(false))
 }
 
 pub(crate) fn history(topic: &str, timeout: &str) -> Result<Vec<SignalEvent>> {
@@ -218,8 +227,8 @@ pub(crate) fn history(topic: &str, timeout: &str) -> Result<Vec<SignalEvent>> {
 }
 
 fn history_from(origin: &str, topic: &str, timeout: &str) -> Result<Vec<SignalEvent>> {
-    let request = || {
-        signal_curl()?
+    let request = |direct: bool| {
+        signal_curl(direct)?
             .args(["--fail", "--max-time", timeout, "--write-out", "\n%{http_code}"])
             .arg(format!("{origin}/{topic}/json?poll=1&since=all"))
             .stdin(Stdio::null())
@@ -227,11 +236,18 @@ fn history_from(origin: &str, topic: &str, timeout: &str) -> Result<Vec<SignalEv
             .output()
             .context("Нет связи.")
     };
-    let mut output = request()?;
+    let mut direct = true;
+    let mut output = match request(true) {
+        Ok(out) if out.status.success() => out,
+        _ => {
+            direct = false;
+            request(false)?
+        }
+    };
     let (_, status) = history_response(&output.stdout);
     if matches!(status, b"429" | b"503") {
         thread::sleep(Duration::from_millis(400 + u64::from(rand::random::<u8>())));
-        output = request()?;
+        output = request(direct)?;
     }
     ensure!(output.status.success(), "Нет связи.");
     let (body, _) = history_response(&output.stdout);
@@ -284,9 +300,10 @@ fn listen(
     let mut cursor = since;
     let mut retry = 1;
     let mut since = since.saturating_sub(1);
+    let mut direct = true;
     while !stop.load(Ordering::Relaxed) {
-        let spawn = || -> Option<Child> {
-            signal_curl()
+        let spawn = |use_direct: bool| -> Option<Child> {
+            signal_curl(use_direct)
                 .ok()?
                 .args([
                     "--fail", "--no-buffer", "--max-time", "1800",
@@ -300,7 +317,7 @@ fn listen(
                 .spawn()
                 .ok()
         };
-        if let Some(mut process) = spawn() {
+        if let Some(mut process) = spawn(direct) {
             let pid = process.id();
             let stdout = process.stdout.take();
             {
@@ -343,6 +360,9 @@ fn listen(
             };
             if let Some(mut p) = own {
                 let _ = p.wait();
+            }
+            if !connected {
+                direct = !direct;
             }
             if !connected && !stop.load(Ordering::Relaxed)
                 && let Ok(events) = history_from(origin, topic, "4")

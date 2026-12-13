@@ -291,7 +291,7 @@ fn discover(socket: &StdUdpSocket) -> Reflexive {
 }
 
 pub(crate) fn diagnose_network() -> Mapping {
-    StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_or(Mapping::Unknown, |socket| discover(&socket).mapping)
+    bind_direct_udp(0).map_or(Mapping::Unknown, |socket| discover(&socket).mapping)
 }
 
 /// Discovers public (STUN) and LAN IPv4 UDP candidates for the given bound socket.
@@ -1210,10 +1210,12 @@ fn local_addresses() -> Vec<Ipv4Addr> {
 /// Traffic sent to their addresses detours through user-space software (or
 /// never leaves the PC), so they must never be offered as a path to a friend.
 fn virtual_adapter(name: &str) -> bool {
-    const MARKERS: [&str; 24] = [
+    const MARKERS: [&str; 39] = [
         "virtual", "vpn", "tap-", "tap ", "wintun", "wireguard", "hyper-v", "vethernet", "vmware",
         "virtualbox", "tunnel", "xray", "v2ray", "sing-box", "singbox", "clash", "hiddify", "amnezia",
-        "outline", "zerotier", "radmin", "hamachi", "tailscale", "npcap",
+        "outline", "zerotier", "radmin", "hamachi", "tailscale", "npcap", "warp", "cloudflare",
+        "nordlynx", "proton", "mullvad", "adguard", "kaspersky", "nekobox", "nekoray", "mihomo",
+        "flclash", "windscribe", "surfshark", "expressvpn", "v2rayn",
     ];
     let name = name.to_lowercase();
     MARKERS.iter().any(|marker| name.contains(marker))
@@ -1236,9 +1238,9 @@ fn wide_string(text: *const u16) -> String {
     }
 }
 
-/// IPv4 addresses of real, connected network cards (Ethernet or Wi-Fi with a
-/// default gateway). These are the only local paths worth offering.
-fn lan_addresses() -> Vec<Ipv4Addr> {
+/// Inspects active IPv4 adapters via Win32 `GetAdaptersAddresses`.
+/// Returns `(physical_interfaces: Vec<(if_index, ipv4)>, vpn_detected: bool)`.
+fn inspect_adapters() -> (Vec<(u32, Ipv4Addr)>, bool) {
     use windows_sys::Win32::{
         Foundation::ERROR_BUFFER_OVERFLOW,
         NetworkManagement::{
@@ -1251,7 +1253,9 @@ fn lan_addresses() -> Vec<Ipv4Addr> {
         Networking::WinSock::{AF_INET, SOCKADDR_IN},
     };
     const ETHERNET: u32 = 6;
+    const PROP_VIRTUAL: u32 = 53;
     const WIFI: u32 = 71;
+    const TUNNEL: u32 = 131;
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size: u32 = 32 * 1024;
     let mut buffer: Vec<u64> = Vec::new();
@@ -1267,41 +1271,111 @@ fn lan_addresses() -> Vec<Ipv4Addr> {
                 break;
             }
             ERROR_BUFFER_OVERFLOW => continue,
-            _ => return Vec::new(),
+            _ => return (Vec::new(), false),
         }
     }
     if !ok || size == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    let mut found = Vec::new();
+    let mut physical = Vec::new();
+    let mut vpn_detected = false;
     let mut adapter = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
     // SAFETY: the buffer holds the linked list GetAdaptersAddresses wrote.
     unsafe {
         while !adapter.is_null() {
             let info = &*adapter;
-            let names = format!("{} {}", wide_string(info.FriendlyName), wide_string(info.Description));
-            if info.OperStatus == IfOperStatusUp
-                && (info.IfType == ETHERNET || info.IfType == WIFI)
-                && !info.FirstGatewayAddress.is_null()
-                && !virtual_adapter(&names)
-            {
-                let mut unicast = info.FirstUnicastAddress;
-                while !unicast.is_null() {
-                    let socket = (*unicast).Address.lpSockaddr;
-                    if !socket.is_null() && (*socket).sa_family == AF_INET {
-                        let v4 = &*socket.cast::<SOCKADDR_IN>();
-                        let ip = Ipv4Addr::from(u32::from_be(v4.sin_addr.S_un.S_addr));
-                        if !ip.is_link_local() && !ip.is_loopback() && !found.contains(&ip) {
-                            found.push(ip);
-                        }
+            if info.OperStatus == IfOperStatusUp {
+                let names = format!("{} {}", wide_string(info.FriendlyName), wide_string(info.Description));
+                let is_virt = virtual_adapter(&names) || info.IfType == TUNNEL || info.IfType == PROP_VIRTUAL;
+                if is_virt {
+                    // Any active virtual/TUN adapter with an IPv4 address or gateway means a VPN is running.
+                    if !info.FirstUnicastAddress.is_null() {
+                        vpn_detected = true;
                     }
-                    unicast = (*unicast).Next;
+                } else if (info.IfType == ETHERNET || info.IfType == WIFI)
+                    && !info.FirstGatewayAddress.is_null()
+                {
+                    let if_index = info.Anonymous1.Anonymous.IfIndex;
+                    let mut unicast = info.FirstUnicastAddress;
+                    while !unicast.is_null() {
+                        let socket = (*unicast).Address.lpSockaddr;
+                        if !socket.is_null() && (*socket).sa_family == AF_INET {
+                            let v4 = &*socket.cast::<SOCKADDR_IN>();
+                            let ip = Ipv4Addr::from(u32::from_be(v4.sin_addr.S_un.S_addr));
+                            if !ip.is_link_local()
+                                && !ip.is_loopback()
+                                && !physical.iter().any(|&(_, existing)| existing == ip)
+                            {
+                                physical.push((if_index, ip));
+                            }
+                        }
+                        unicast = (*unicast).Next;
+                    }
                 }
             }
             adapter = info.Next;
         }
     }
-    found
+    (physical, vpn_detected)
+}
+
+/// Pins a Windows IPv4 UDP socket to a specific physical network interface via
+/// `IP_UNICAST_IF`, bypassing VPN default routes (`0.0.0.0/0`) without needing admin rights.
+fn pin_udp_to_interface(socket: &StdUdpSocket, if_index: u32) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP, setsockopt};
+    // MSDN: IP_UNICAST_IF for IPv4 expects the interface index in network byte order (big-endian).
+    let index_be = if_index.to_be();
+    let rc = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            (&index_be as *const u32).cast(),
+            std::mem::size_of::<u32>() as i32,
+        )
+    };
+    rc == 0
+}
+
+static VERIFIED_DIRECT_IP: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
+
+/// Returns a verified physical LAN IPv4 when a VPN is active and direct bypass is reachable.
+pub(crate) fn direct_bypass_ip() -> Option<Ipv4Addr> {
+    *VERIFIED_DIRECT_IP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Binds a UDP socket that automatically bypasses active VPN tunnels via `IP_UNICAST_IF`
+/// on the real Ethernet/Wi-Fi adapter whenever direct internet is reachable, and falls back
+/// transparently to `0.0.0.0` if no VPN is active or a strict WFP kill-switch blocks bypass.
+pub(crate) fn bind_direct_udp(preferred_port: u16) -> Result<StdUdpSocket> {
+    let (physical, vpn_up) = inspect_adapters();
+    if vpn_up && !physical.is_empty() {
+        let probe_servers: Vec<SocketAddr> = infra::STUN.map(SocketAddr::V4).into();
+        for (if_index, phys_ip) in physical {
+            let bound = StdUdpSocket::bind((phys_ip, preferred_port))
+                .or_else(|_| StdUdpSocket::bind((phys_ip, 0)));
+            let Ok(sock) = bound else { continue };
+            if if_index != 0 && !pin_udp_to_interface(&sock, if_index) {
+                continue;
+            }
+            if !stun_batch(&sock, &probe_servers, Duration::from_millis(550)).is_empty() {
+                let _ = sock.set_read_timeout(None);
+                *VERIFIED_DIRECT_IP.lock().unwrap_or_else(|e| e.into_inner()) = Some(phys_ip);
+                return Ok(sock);
+            }
+        }
+    }
+    *VERIFIED_DIRECT_IP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, preferred_port))
+        .or_else(|_| StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)))
+        .context("Не удалось открыть UDP-сокет.")
+}
+
+/// IPv4 addresses of real, connected network cards (Ethernet or Wi-Fi with a
+/// default gateway). These are the only local paths worth offering.
+fn lan_addresses() -> Vec<Ipv4Addr> {
+    inspect_adapters().0.into_iter().map(|(_, ip)| ip).collect()
 }
 
 /// The remote end is this very computer (loopback or one of our own addresses).
@@ -1372,8 +1446,7 @@ pub struct HostTunnel {
 
 impl HostTunnel {
     pub fn open(identity: &Identity, token: [u8; 16]) -> Result<Self> {
-        let socket = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, TUNNEL_PORT))
-            .or_else(|_| StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)))
+        let socket = bind_direct_udp(TUNNEL_PORT)
             .context("Сетевой порт занят.")?;
         let port = socket.local_addr()?.port();
 
@@ -1884,7 +1957,7 @@ impl GuestTunnel {
         relay_url: &str,
     ) -> Result<Self> {
         ensure!(!candidates.is_empty(), "В коде приглашения нет адресов хоста.");
-        let socket = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let socket = bind_direct_udp(0)?;
         let port = socket.local_addr()?.port();
         let internet = candidates.iter().any(|candidate| candidate.kind != PathKind::Local);
         let (diagnosed, diagnosis) = mpsc::channel();

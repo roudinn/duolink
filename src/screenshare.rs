@@ -1622,30 +1622,38 @@ impl H264Encoder {
     ) {
         use windows::Win32::Media::MediaFoundation::{
             CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
-            CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
-            CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-            CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode, ICodecAPI,
-            eAVEncCommonRateControlMode_PeakConstrainedVBR,
+            CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+            CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+            CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
+            CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoMaxQP, CODECAPI_AVLowLatencyMode,
+            ICodecAPI, eAVEncCommonRateControlMode_UnconstrainedVBR,
         };
         use windows::Win32::System::Variant::VARIANT;
         use windows::core::Interface;
         if let Ok(api) = mft.cast::<ICodecAPI>() {
+            // Keep AVLowLatencyMode=true so MS H.264 MFT emits every frame immediately (0-frame
+            // lookahead), while UnconstrainedVBR + MaxQP=28 + Quality=85 + 2s VBV + CABAC prevent
+            // bitrate collapse and macroblock artefacts during fast 3D motion.
             let low_lat = VARIANT::from(true);
             let _ = unsafe { api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat) };
             let zero_b = VARIANT::from(0u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &zero_b) };
             let gop = VARIANT::from(fps * 3);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop) };
-            let rc = VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
+            let cabac = VARIANT::from(true);
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncH264CABACEnable, &cabac) };
+            let rc = VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc) };
             let mean_br = VARIANT::from(bitrate);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br) };
-            let max_br = VARIANT::from(bitrate.saturating_mul(3) / 2);
+            let max_br = VARIANT::from(bitrate.saturating_mul(2));
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br) };
-            // 1-second VBV prevents blocky QP spikes during fast 3D camera pans and IDR frames.
-            let vbv = VARIANT::from(bitrate);
+            let vbv = VARIANT::from(bitrate.saturating_mul(2));
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv) };
-            // 65/100 preserves crisp game textures & UI text without starving real-time FPS.
+            let qual = VARIANT::from(85u32);
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonQuality, &qual) };
+            let max_qp = VARIANT::from(28u32);
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncVideoMaxQP, &max_qp) };
             let qvs = VARIANT::from(65u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs) };
         }
@@ -1660,7 +1668,7 @@ impl H264Encoder {
         if let Ok(api) = self.mft.cast::<ICodecAPI>() {
             let mean_br = VARIANT::from(bitrate);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br) };
-            let max_br = VARIANT::from(bitrate.saturating_mul(3) / 2);
+            let max_br = VARIANT::from(bitrate.saturating_mul(2));
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br) };
         }
     }
@@ -1970,6 +1978,8 @@ fn run_share_loop(
         let started = Instant::now();
         let mut last_kf_at = Instant::now() - Duration::from_secs(10);
         let mut last_drop_at = Instant::now() - Duration::from_secs(10);
+        let mut drop_window_start = Instant::now();
+        let mut drops_in_window = 0u32;
         let mut last_br_change = Instant::now();
         let target_bitrate = encoder.target_bitrate;
         let mut cur_bitrate = target_bitrate;
@@ -2219,16 +2229,31 @@ fn run_share_loop(
                                     Bytes::from(data),
                                 )
                             {
-                                last_drop_at = Instant::now();
-                                force_keyframe.store(true, Ordering::Relaxed);
-                                if last_br_change.elapsed() >= Duration::from_millis(1500) {
-                                    let min_br = (target_bitrate / 3).max(2_500_000);
-                                    let next_br = ((cur_bitrate as u64 * 85) / 100).max(min_br as u64) as u32;
+                                let now_d = Instant::now();
+                                if now_d.duration_since(drop_window_start) > Duration::from_secs(2) {
+                                    drop_window_start = now_d;
+                                    drops_in_window = 0;
+                                }
+                                drops_in_window = drops_in_window.saturating_add(1);
+                                last_drop_at = now_d;
+                                if last_kf_at.elapsed() >= Duration::from_millis(1500) {
+                                    force_keyframe.store(true, Ordering::Relaxed);
+                                }
+                                // Only reduce bitrate on sustained congestion (>= 4 drops in 2 s),
+                                // never on a single heavy 3D camera-pan burst.
+                                if drops_in_window >= 4
+                                    && last_br_change.elapsed() >= Duration::from_secs(2)
+                                {
+                                    let min_br = (target_bitrate / 2).max(3_000_000);
+                                    let next_br =
+                                        ((cur_bitrate as u64 * 88) / 100).max(min_br as u64) as u32;
                                     if next_br != cur_bitrate {
                                         cur_bitrate = next_br;
                                         encoder.set_bitrate(cur_bitrate);
                                     }
-                                    last_br_change = Instant::now();
+                                    drops_in_window = 0;
+                                    drop_window_start = now_d;
+                                    last_br_change = now_d;
                                 }
                             }
                             frame_id = frame_id.wrapping_add(1);

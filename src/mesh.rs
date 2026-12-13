@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket},
+    net::{SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -28,8 +28,9 @@ use crate::protocol::Pin;
 
 const MAX_CONTROL_FRAME: usize = 24 * 1024 * 1024;
 const MAX_VIDEO_FRAME: usize = 4 * 1024 * 1024;
-/// Tight per-peer video queue: absorbs 1-frame I-frame bursts cleanly without multi-second buffering.
-const VIDEO_QUEUE_CAP: usize = 6;
+/// Per-peer video queue: absorbs large 3D-motion I-frames & camera pans without false drops
+/// while still bounding latency tightly (< 260 ms at 60 FPS).
+const VIDEO_QUEUE_CAP: usize = 16;
 
 const TAG_VOICE: u8 = 0x01;
 const TAG_SCREEN_AUDIO: u8 = 0x02;
@@ -226,7 +227,7 @@ impl PeerMesh {
             rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
         );
         let cert_fp: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
-        let socket = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let socket = crate::tunnel::bind_direct_udp(0)?;
         let local_port = socket.local_addr()?.port();
         // Discover LAN + real external STUN port directly on Quinn's UDP socket BEFORE
         // switching it to non-blocking mode and handing it to Quinn (keeps Windows FIONBIO
@@ -726,10 +727,13 @@ fn build_transport() -> TransportConfig {
     let mut transport = TransportConfig::default();
     transport.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
     transport.keep_alive_interval(Some(Duration::from_secs(4)));
-    transport.initial_rtt(Duration::from_millis(60));
-    transport.receive_window(VarInt::from_u32(8 * 1024 * 1024));
-    transport.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
-    transport.send_window(8 * 1024 * 1024);
+    transport.initial_rtt(Duration::from_millis(50));
+    // BBR measures real link bandwidth instead of halving cwnd on every stray UDP loss
+    // like Cubic does — eliminates bitrate collapse & macroblock soup during 3D motion.
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.receive_window(VarInt::from_u32(16 * 1024 * 1024));
+    transport.stream_receive_window(VarInt::from_u32(8 * 1024 * 1024));
+    transport.send_window(16 * 1024 * 1024);
     transport.datagram_receive_buffer_size(Some(512 * 1024));
     transport.datagram_send_buffer_size(256 * 1024);
     transport
