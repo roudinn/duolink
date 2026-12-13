@@ -642,6 +642,302 @@ function renderInvites(next) {
   }));
 }
 
+/* ---------------- spatial continuity & FLIP motion engine ---------------- */
+
+const EASE_FLUID = "cubic-bezier(.22, 1, .36, 1)";
+const EASE_EXIT = "cubic-bezier(.4, 0, .7, 1)";
+const activeAnims = new WeakMap();
+const collapseTimers = new WeakMap();
+let railPillInitialized = false;
+let callStageLeaveAnim = null;
+let callStageShown = false;
+
+function canAnimate() {
+  return !reduceMotion.matches && document.visibilityState === "visible";
+}
+
+function runAnim(el, keyframes, options) {
+  if (!el || !el.animate) return null;
+  const prev = activeAnims.get(el);
+  if (prev) {
+    try { prev.cancel(); } catch {}
+    activeAnims.delete(el);
+  }
+  const anim = el.animate(keyframes, options);
+  activeAnims.set(el, anim);
+  anim.addEventListener("finish", () => {
+    if (activeAnims.get(el) === anim) activeAnims.delete(el);
+  });
+  anim.addEventListener("cancel", () => {
+    if (activeAnims.get(el) === anim) activeAnims.delete(el);
+  });
+  return anim;
+}
+
+function setCollapseOpen(wrapId, open) {
+  const wrap = $(wrapId);
+  if (!wrap) return;
+  const wasOpen = wrap.classList.contains("is-open");
+  if (wasOpen === Boolean(open)) return;
+  clearTimeout(collapseTimers.get(wrap));
+  if (open) {
+    wrap.inert = false;
+    wrap.classList.remove("is-settled");
+    wrap.classList.add("is-open");
+    collapseTimers.set(wrap, setTimeout(() => {
+      if (wrap.classList.contains("is-open")) wrap.classList.add("is-settled");
+    }, canAnimate() ? 235 : 0));
+  } else {
+    wrap.classList.remove("is-settled");
+    wrap.classList.remove("is-open");
+    wrap.inert = true;
+  }
+}
+
+function flipElement(el, fromRect, duration = 235) {
+  if (!el || !fromRect || !canAnimate()) return;
+  const toRect = el.getBoundingClientRect();
+  if (fromRect.width < 2 || fromRect.height < 2 || toRect.width < 2 || toRect.height < 2) return;
+  const dx = fromRect.left - toRect.left;
+  const dy = fromRect.top - toRect.top;
+  const sx = fromRect.width / toRect.width;
+  const sy = fromRect.height / toRect.height;
+  if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && Math.abs(sx - 1) < 0.01 && Math.abs(sy - 1) < 0.01) return;
+  runAnim(el, [
+    { transformOrigin: "top left", transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})` },
+    { transformOrigin: "top left", transform: "none" },
+  ], { duration, easing: EASE_FLUID });
+}
+
+function captureCallStageSnapshot(streamIdHint = null) {
+  const snap = {
+    streamId: streamIdHint || focusedStreamId || null,
+    streamRect: null,
+    cards: new Map(),
+    controlsRect: null,
+  };
+  if (snap.streamId) {
+    const activeTile = document.querySelector(`#screen-grid .screen-tile[data-stream-id="${snap.streamId}"]`);
+    const previewCard = document.querySelector(`#call-grid .stream-preview-card[data-stream-id="${snap.streamId}"]`);
+    const target = activeTile || previewCard;
+    if (target) snap.streamRect = target.getBoundingClientRect();
+  } else {
+    const activeTile = document.querySelector("#screen-grid .screen-tile");
+    if (activeTile) {
+      snap.streamId = activeTile.dataset.streamId || null;
+      snap.streamRect = activeTile.getBoundingClientRect();
+    }
+  }
+  for (const card of document.querySelectorAll("#call-grid .call-card[data-peer-id]")) {
+    snap.cards.set(card.dataset.peerId, card.getBoundingClientRect());
+  }
+  const ctrls = $("call-stage")?.querySelector(".call-controls");
+  if (ctrls) snap.controlsRect = ctrls.getBoundingClientRect();
+  return snap;
+}
+
+function animateCallStageFromSnapshot(snap, duration = 240) {
+  if (!snap || !canAnimate() || stageResizing) return;
+  if (snap.streamRect && snap.streamId) {
+    const nextTile = document.querySelector(`#screen-grid .screen-tile[data-stream-id="${snap.streamId}"]`);
+    const nextPreview = document.querySelector(`#call-grid .stream-preview-card[data-stream-id="${snap.streamId}"]`);
+    const dest = nextTile || nextPreview;
+    if (dest) flipElement(dest, snap.streamRect, duration);
+  }
+  for (const card of document.querySelectorAll("#call-grid .call-card[data-peer-id]")) {
+    const prev = snap.cards.get(card.dataset.peerId);
+    if (prev) flipElement(card, prev, duration);
+  }
+  const ctrls = $("call-stage")?.querySelector(".call-controls");
+  if (ctrls && snap.controlsRect) {
+    const toRect = ctrls.getBoundingClientRect();
+    const dy = snap.controlsRect.top - toRect.top;
+    if (Math.abs(dy) >= 1) {
+      runAnim(ctrls, [
+        { transform: `translateY(${dy}px)` },
+        { transform: "none" },
+      ], { duration, easing: EASE_FLUID });
+    }
+  }
+}
+
+function setCallStageVisible(visible) {
+  const stage = $("call-stage");
+  if (!stage) return false;
+  if (visible) {
+    if (callStageLeaveAnim) {
+      try { callStageLeaveAnim.cancel(); } catch {}
+      callStageLeaveAnim = null;
+    }
+    const wasHidden = stage.hidden || !callStageShown;
+    stage.hidden = false;
+    callStageShown = true;
+    return wasHidden;
+  }
+  if (!callStageShown && stage.hidden) return false;
+  callStageShown = false;
+  if (stage.hidden) return false;
+  if (!canAnimate()) {
+    stage.hidden = true;
+    return false;
+  }
+  if (callStageLeaveAnim) return false;
+  const fromH = stage.getBoundingClientRect().height;
+  if (fromH < 2) {
+    stage.hidden = true;
+    return false;
+  }
+  const anim = runAnim(stage, [
+    { height: `${Math.round(fromH)}px`, minHeight: "0px", opacity: 1, transform: "none" },
+    { height: "0px", minHeight: "0px", paddingTop: "0px", paddingBottom: "0px", opacity: 0, transform: "translateY(-8px)" },
+  ], { duration: 185, easing: EASE_FLUID });
+  callStageLeaveAnim = anim;
+  anim?.addEventListener("finish", () => {
+    if (callStageLeaveAnim === anim) callStageLeaveAnim = null;
+    if (!callStageShown) stage.hidden = true;
+  });
+  return false;
+}
+
+function animateCallStageOpen() {
+  const stage = $("call-stage");
+  if (!stage || stage.hidden || !canAnimate()) return;
+  const targetH = stage.getBoundingClientRect().height;
+  if (targetH < 2) return;
+  runAnim(stage, [
+    { height: "0px", minHeight: "0px", paddingTop: "0px", paddingBottom: "0px", opacity: 0, transform: "translateY(-8px)" },
+    { height: `${Math.round(targetH)}px`, minHeight: "0px", opacity: 1, transform: "none" },
+  ], { duration: 225, easing: EASE_FLUID });
+}
+
+function dialogOriginDelta(dlg, triggerEl) {
+  if (!triggerEl || !triggerEl.isConnected) return { dx: 0, dy: 14 };
+  const t = triggerEl.getBoundingClientRect();
+  if (t.width < 1 && t.height < 1) return { dx: 0, dy: 14 };
+  const d = dlg.getBoundingClientRect();
+  const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v));
+  return {
+    dx: Math.round(clamp((t.left + t.width / 2) - (d.left + d.width / 2), 180)),
+    dy: Math.round(clamp((t.top + t.height / 2) - (d.top + d.height / 2), 160)),
+  };
+}
+
+function openDialogFrom(dlg, triggerEl = null) {
+  if (!dlg) return;
+  if (dlg._closeTimer) {
+    clearTimeout(dlg._closeTimer);
+    dlg._closeTimer = null;
+  }
+  dlg.dataset.closing = "";
+  dlg.classList.remove("is-closing");
+  dlg._originEl = triggerEl || dlg._originEl || null;
+  if (!dlg.open) dlg.showModal();
+  if (!canAnimate()) {
+    dlg.classList.add("is-open");
+    return;
+  }
+  requestAnimationFrame(() => dlg.classList.add("is-open"));
+  const { dx, dy } = dialogOriginDelta(dlg, dlg._originEl);
+  runAnim(dlg, [
+    { opacity: 0, transform: `translate(${dx * 0.38}px, ${dy * 0.38}px) scale(.93)` },
+    { opacity: 1, transform: "none" },
+  ], { duration: 220, easing: EASE_FLUID });
+}
+
+function closeDialogAnimated(dlg) {
+  if (!dlg || !dlg.open || dlg.dataset.closing === "1") return;
+  if (!canAnimate()) {
+    dlg.classList.remove("is-open", "is-closing");
+    dlg.close();
+    return;
+  }
+  dlg.dataset.closing = "1";
+  dlg.classList.remove("is-open");
+  dlg.classList.add("is-closing");
+  const { dx, dy } = dialogOriginDelta(dlg, dlg._originEl);
+  const finish = () => {
+    if (dlg._closeTimer) {
+      clearTimeout(dlg._closeTimer);
+      dlg._closeTimer = null;
+    }
+    if (dlg.dataset.closing !== "1") return;
+    dlg.dataset.closing = "";
+    dlg.classList.remove("is-closing", "is-open");
+    const prev = activeAnims.get(dlg);
+    if (prev) { try { prev.cancel(); } catch {} }
+    if (dlg.open) dlg.close();
+  };
+  const anim = runAnim(dlg, [
+    { opacity: 1, transform: "none" },
+    { opacity: 0, transform: `translate(${dx * 0.32}px, ${dy * 0.32}px) scale(.94)` },
+  ], { duration: 155, easing: EASE_EXIT, fill: "forwards" });
+  anim?.addEventListener("finish", finish);
+  dlg._closeTimer = setTimeout(finish, 195);
+}
+
+for (const dlg of document.querySelectorAll("dialog")) {
+  dlg.addEventListener("cancel", (e) => {
+    e.preventDefault();
+    closeDialogAnimated(dlg);
+  });
+}
+
+function closeMenuAnimated(menu) {
+  if (!menu || menu.hidden || menu.dataset.closing === "1") return;
+  if (!canAnimate()) {
+    menu.hidden = true;
+    menu.style.pointerEvents = "";
+    return;
+  }
+  menu.dataset.closing = "1";
+  menu.style.pointerEvents = "none";
+  const anim = runAnim(menu, [
+    { opacity: 1, transform: "scale(1)" },
+    { opacity: 0, transform: "scale(.88)" },
+  ], { duration: 115, easing: EASE_EXIT, fill: "forwards" });
+  const done = () => {
+    if (menu.dataset.closing !== "1") return;
+    menu.dataset.closing = "";
+    menu.style.pointerEvents = "";
+    const prev = activeAnims.get(menu);
+    if (prev) { try { prev.cancel(); } catch {} }
+    menu.hidden = true;
+  };
+  anim?.addEventListener("finish", done);
+  setTimeout(done, 150);
+}
+
+function syncRailActivePill() {
+  const pill = $("rail-active-pill");
+  const body = pill?.parentElement;
+  if (!pill || !body) return;
+  const active = body.querySelector(".friend.is-active");
+  if (!active || $("friends-content")?.hidden) {
+    pill.classList.remove("is-visible");
+    body.classList.remove("has-active-pill");
+    return;
+  }
+  const bRect = body.getBoundingClientRect();
+  const aRect = active.getBoundingClientRect();
+  if (aRect.height < 2) return;
+  const y = Math.round(aRect.top - bRect.top + body.scrollTop);
+  const h = Math.round(aRect.height);
+  if (!railPillInitialized || !pill.classList.contains("is-visible") || !canAnimate()) {
+    pill.classList.add("no-anim");
+    pill.style.height = `${h}px`;
+    pill.style.transform = `translateY(${y}px)`;
+    void pill.offsetWidth;
+    pill.classList.remove("no-anim");
+    railPillInitialized = true;
+  } else {
+    pill.style.height = `${h}px`;
+    pill.style.transform = `translateY(${y}px)`;
+  }
+  pill.classList.add("is-visible");
+  body.classList.add("has-active-pill");
+}
+window.addEventListener("resize", () => requestAnimationFrame(syncRailActivePill));
+
 function renderFriends(next) {
   for (const id of ["nick-form", "nick-settings"]) {
     const button = $(id).querySelector("button[type=submit]");
@@ -720,6 +1016,7 @@ function renderFriends(next) {
     }));
   }
   show("friends-empty", next.friends.length === 0 && groups.length === 0);
+  requestAnimationFrame(syncRailActivePill);
 }
 
 /* ---------------- chat, voice & 1080p60 screen share ---------------- */
@@ -1171,7 +1468,7 @@ function layoutStreams() {
 
 function renderCall(next) {
   const c = next.call;
-  show("call-dock", Boolean(c));
+  setCollapseOpen("call-dock-wrap", Boolean(c));
   if (c) {
     text("call-dock-title", c.title);
     const sig = $("call-signal");
@@ -1207,7 +1504,7 @@ function renderCall(next) {
   if (meter) meter.style.width = `${Math.round(meterVal * 100)}%`;
 
   const stageHere = Boolean(c && c.chatId === next.activeChat);
-  show("call-stage", stageHere);
+  const openingStage = setCallStageVisible(stageHere);
   const chatView = $("chat");
   if (!stageHere) {
     if (stageFullscreenId !== null) setStageFullscreen(null);
@@ -1511,6 +1808,7 @@ function renderCall(next) {
     }
   }
   clampStageHeight();
+  if (openingStage) animateCallStageOpen();
 }
 
 function renderChat(next) {
@@ -1550,9 +1848,15 @@ function renderChat(next) {
   const key = JSON.stringify([language.value, cid, list, list.length === 0 ? inThisCall : 0, avatarsKey(next.avatars)]);
   if (box.dataset.key === key) return;
   const chatChanged = lastRenderedChatId !== cid;
+  const hadPriorChat = lastRenderedChatId !== null;
   lastRenderedChatId = cid;
   const atBottom = chatChanged || box.scrollHeight - box.scrollTop - box.clientHeight < 60;
   box.dataset.key = key;
+  if (chatChanged && hadPriorChat && canAnimate()) {
+    box.classList.remove("is-chat-swap");
+    void box.offsetWidth;
+    box.classList.add("is-chat-swap");
+  }
   if (list.length === 0) {
     const welcome = document.createElement("div");
     welcome.className = "chat-welcome";
@@ -1866,20 +2170,30 @@ function switchSettingsTab(tab) {
 
 function closeFriendMenu() {
   friendMenuTarget = null;
-  show("friend-menu", false);
+  closeMenuAnimated($("friend-menu"));
 }
 
 function positionContextMenu(menu, x, y, fallbackH = 190) {
-  show(menu.id, false);
-  void menu.offsetWidth;
-  show(menu.id, true);
+  const prev = activeAnims.get(menu);
+  if (prev) { try { prev.cancel(); } catch {} }
+  menu.dataset.closing = "";
+  menu.style.pointerEvents = "";
+  menu.hidden = false;
   const mw = menu.offsetWidth || 224;
   const mh = menu.offsetHeight || fallbackH;
   const openLeft = x + mw + 8 > window.innerWidth;
   const openUp = y + mh + 8 > window.innerHeight;
   menu.style.transformOrigin = `${openUp ? "bottom" : "top"} ${openLeft ? "right" : "left"}`;
-  menu.style.left = `${Math.max(8, Math.min(window.innerWidth - mw - 8, x))}px`;
-  menu.style.top = `${Math.max(8, Math.min(window.innerHeight - mh - 8, y))}px`;
+  const left = openLeft ? Math.max(8, x - mw) : Math.min(window.innerWidth - mw - 8, x);
+  const top = openUp ? Math.max(8, y - mh) : Math.min(window.innerHeight - mh - 8, y);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  if (canAnimate()) {
+    runAnim(menu, [
+      { opacity: 0, transform: "scale(.86)" },
+      { opacity: 1, transform: "scale(1)" },
+    ], { duration: 165, easing: EASE_FLUID });
+  }
 }
 
 function openFriendMenu(friend, x, y) {
@@ -1932,7 +2246,7 @@ function openQuickSwitcher() {
   inp.value = "";
   qsIdx = 0;
   renderQuickSwitcher();
-  if (!dlg.open) dlg.showModal();
+  openDialogFrom(dlg, $("play-nav"));
   inp.focus();
 }
 
@@ -2007,7 +2321,7 @@ function renderQuickSwitcher() {
 
 function pickQuickSwitcher(idx) {
   const it = qsItems[idx];
-  $("quick-switcher")?.close();
+  closeDialogAnimated($("quick-switcher"));
   if (!it) return;
   if (it.kind === "play") {
     send("close_chat");
@@ -2046,16 +2360,16 @@ function renderComposerBanner() {
   const activeEdit = editingMsg && editingMsg.chatId === cid ? editingMsg : null;
   const activeReply = replyToMsg && replyToMsg.chatId === cid ? replyToMsg : null;
   if (!activeEdit && !activeReply) {
-    show("composer-banner", false);
+    setCollapseOpen("composer-banner-wrap", false);
     return;
   }
-  show("composer-banner", true);
   if (activeEdit) {
     text("composer-banner-text", pick("Редактирование сообщения", "Editing message"));
   } else {
     const preview = (activeReply.body || "").replace(/\s+/g, " ").slice(0, 72);
     text("composer-banner-text", pick(`Ответ ${activeReply.senderName}: ${preview}`, `Replying to ${activeReply.senderName}: ${preview}`));
   }
+  setCollapseOpen("composer-banner-wrap", true);
 }
 
 function cancelComposerMode(clearInput = false) {
@@ -2066,7 +2380,7 @@ function cancelComposerMode(clearInput = false) {
   renderComposerBanner();
 }
 
-function openAddToCallModal() {
+function openAddToCallModal(triggerEl = null) {
   if (!state?.call) return;
   const inCallIds = new Set((state.call.participants || []).map((p) => p.id));
   const candidates = (state.friends || [])
@@ -2104,12 +2418,12 @@ function openAddToCallModal() {
       return row;
     }));
   }
-  $("add-to-call-modal").showModal();
+  openDialogFrom($("add-to-call-modal"), triggerEl || $("call-add-peer"));
 }
 
 function closePeerMenu() {
   peerMenuId = null;
-  show("peer-menu", false);
+  closeMenuAnimated($("peer-menu"));
 }
 
 function openPeerMenu(peer, x, y) {
@@ -2128,7 +2442,6 @@ function openPeerMenu(peer, x, y) {
 
 function renderIncomingCall(next) {
   const ic = next.incomingCall;
-  show("incoming-call", Boolean(ic));
   if (ic) {
     const fromFriend = (next.friends || []).find((f) => f.chatId === ic.chatId || f.name === ic.fromName);
     const av = $("incoming-call-avatar");
@@ -2136,6 +2449,7 @@ function renderIncomingCall(next) {
     text("incoming-call-name", ic.fromName);
     text("incoming-call-sub", pick(`Звонит в «${ic.title}»…`, `Calling in "${ic.title}"…`));
   }
+  setCollapseOpen("incoming-call-wrap", Boolean(ic));
 }
 
 function renderScreenPicker(next) {
@@ -2388,23 +2702,23 @@ document.addEventListener("click", (e) => {
       case "settings":
         send("refresh_devices");
         switchSettingsTab("general");
-        settings.showModal();
+        openDialogFrom(settings, b);
         break;
       case "open_voice_settings":
         send("refresh_devices");
         switchSettingsTab("voice");
-        settings.showModal();
+        openDialogFrom(settings, b);
         break;
       case "video_settings":
         switchSettingsTab("video");
-        settings.showModal();
+        openDialogFrom(settings, b);
         $("video-title").focus();
         $("video-title").scrollIntoView({ block: "start" });
         break;
       case "close_settings":
         bindingHotkeyId = null;
         renderHotkeys();
-        settings.close();
+        closeDialogAnimated(settings);
         break;
       case "settings_tab":
         switchSettingsTab(id);
@@ -2516,16 +2830,16 @@ document.addEventListener("click", (e) => {
           }));
         }
         $("group-name").value = "";
-        $("group-modal").showModal();
+        openDialogFrom($("group-modal"), b);
         $("group-name").focus();
         break;
       }
-      case "close_group_modal": $("group-modal").close(); break;
-      case "open_add_to_call": openAddToCallModal(); break;
-      case "close_add_to_call": $("add-to-call-modal").close(); break;
+      case "close_group_modal": closeDialogAnimated($("group-modal")); break;
+      case "open_add_to_call": openAddToCallModal(b); break;
+      case "close_add_to_call": closeDialogAnimated($("add-to-call-modal")); break;
       case "call_invite_peer":
         if (id) send("call_invite_peer", { id });
-        $("add-to-call-modal").close();
+        closeDialogAnimated($("add-to-call-modal"));
         break;
       case "toggle_dnd":
         send("set_dnd", { on: !state?.dnd });
@@ -2635,11 +2949,11 @@ document.addEventListener("click", (e) => {
           break;
         }
         send("list_share_sources");
-        if (!$("screen-picker").open) $("screen-picker").showModal();
+        openDialogFrom($("screen-picker"), b);
         if (state) renderScreenPicker(state);
         break;
       case "close_screen_picker":
-        $("screen-picker").close();
+        closeDialogAnimated($("screen-picker"));
         break;
       case "picker_tab": {
         const nextTab = id === "screen" ? "screen" : "window";
@@ -2676,36 +2990,52 @@ document.addEventListener("click", (e) => {
             fps: pickerFps,
             audio: $("picker-audio").checked,
           });
-          $("screen-picker").close();
+          closeDialogAnimated($("screen-picker"));
         }
         break;
       case "stop_screen_share":
         send("call_stop_screen");
-        $("screen-picker").close();
+        closeDialogAnimated($("screen-picker"));
         break;
       case "tile_focus":
-      case "watch_stream_tile":
-        focusedStreamId = b.dataset.stream || null;
+      case "watch_stream_tile": {
+        const nextStream = b.dataset.stream || null;
+        const snap = captureCallStageSnapshot(nextStream);
+        focusedStreamId = nextStream;
         if (state) renderCall(state);
+        layoutStreams();
+        animateCallStageFromSnapshot(snap, 250);
         requestAnimationFrame(layoutStreams);
         break;
-      case "tile_unfocus":
+      }
+      case "tile_unfocus": {
+        const snap = captureCallStageSnapshot(focusedStreamId);
         focusedStreamId = null;
         stripCollapsed = false;
         if (state) renderCall(state);
+        animateCallStageFromSnapshot(snap, 235);
         break;
-      case "toggle_participants_strip":
+      }
+      case "toggle_participants_strip": {
+        const snap = captureCallStageSnapshot();
         stripCollapsed = !stripCollapsed;
         if (state) renderCall(state);
+        layoutStreams();
+        animateCallStageFromSnapshot(snap, 225);
         requestAnimationFrame(layoutStreams);
-        setTimeout(layoutStreams, 230);
+        setTimeout(layoutStreams, 235);
         break;
-      case "call_toggle_chat":
+      }
+      case "call_toggle_chat": {
+        const snap = captureCallStageSnapshot();
         chatHiddenInCall = !chatHiddenInCall;
         if (!chatHiddenInCall) chatUnreadWhileHidden = false;
         if (state) renderCall(state);
+        layoutStreams();
+        animateCallStageFromSnapshot(snap, 235);
         requestAnimationFrame(layoutStreams);
         break;
+      }
       case "tile_hide_preview":
         send("call_set_preview", { on: false });
         break;
@@ -2738,7 +3068,7 @@ document.addEventListener("click", (e) => {
         break;
       }
       case "open_lightbox": {
-        if (file) openLightbox(`/att/${encodeURIComponent(file)}`, b.alt || file, file);
+        if (file) openLightbox(`/att/${encodeURIComponent(file)}`, b.alt || file, file, b);
         break;
       }
       case "lightbox_close":
@@ -2772,8 +3102,11 @@ document.addEventListener("click", (e) => {
         if (peerMenuId) {
           const s = state?.call?.streams?.find((x) => x.id === peerMenuId);
           if (s) {
+            const snap = captureCallStageSnapshot(s.streamId);
             focusedStreamId = s.streamId;
             if (state) renderCall(state);
+            layoutStreams();
+            animateCallStageFromSnapshot(snap, 250);
             requestAnimationFrame(layoutStreams);
           }
         }
@@ -2833,8 +3166,11 @@ document.addEventListener("click", (e) => {
     const s = state?.call?.streams?.find((x) => x.id === liveCard.dataset.peerId);
     if (s) {
       if (focusedStreamId !== s.streamId) {
+        const snap = captureCallStageSnapshot(s.streamId);
         focusedStreamId = s.streamId;
         if (state) renderCall(state);
+        layoutStreams();
+        animateCallStageFromSnapshot(snap, 250);
         requestAnimationFrame(layoutStreams);
       } else {
         setStageFullscreen(s.streamId);
@@ -2869,6 +3205,8 @@ let fsPanOrigY = 0;
 let lastScreenVolPct = 100;
 const lastScreenVolByPeer = new Map();
 let lightboxFile = null;
+let lightboxSourceEl = null;
+let lightboxCloseTimer = null;
 
 function appendLinkified(el, textStr) {
   const re = /(https?:\/\/[^\s<>'"]+)/gi;
@@ -2895,24 +3233,83 @@ function appendLinkified(el, textStr) {
   if (last < textStr.length) el.append(document.createTextNode(textStr.slice(last)));
 }
 
-function openLightbox(src, caption, file) {
+function openLightbox(src, caption, file, sourceEl = null) {
   lightboxFile = file;
+  lightboxSourceEl = sourceEl || null;
   const lb = $("img-lightbox");
   const img = $("lightbox-img");
+  if (!lb || !img) return;
+  if (lightboxCloseTimer) {
+    clearTimeout(lightboxCloseTimer);
+    lightboxCloseTimer = null;
+  }
+  const fromRect = sourceEl?.isConnected ? sourceEl.getBoundingClientRect() : null;
+  lb.classList.remove("is-closing");
   img.src = src;
   img.classList.remove("is-zoomed");
   text("lightbox-caption", caption || "");
-  show("img-lightbox", true);
+  lb.hidden = false;
+  requestAnimationFrame(() => {
+    lb.classList.add("is-open");
+    if (fromRect && canAnimate()) {
+      const launchFlip = () => flipElement(img, fromRect, 240);
+      if (img.complete && img.naturalWidth > 0) launchFlip();
+      else img.addEventListener("load", launchFlip, { once: true });
+    }
+  });
 }
 
 function closeLightbox() {
-  lightboxFile = null;
-  show("img-lightbox", false);
+  const lb = $("img-lightbox");
   const img = $("lightbox-img");
-  if (img) {
-    img.src = "";
-    img.classList.remove("is-zoomed");
+  if (!lb || lb.hidden || lb.classList.contains("is-closing")) return;
+  lightboxFile = null;
+  if (!canAnimate() || !img) {
+    lb.classList.remove("is-open", "is-closing");
+    lb.hidden = true;
+    if (img) {
+      img.src = "";
+      img.classList.remove("is-zoomed");
+    }
+    lightboxSourceEl = null;
+    return;
   }
+  img.classList.remove("is-zoomed");
+  lb.classList.remove("is-open");
+  lb.classList.add("is-closing");
+  const targetRect = lightboxSourceEl?.isConnected ? lightboxSourceEl.getBoundingClientRect() : null;
+  const curRect = img.getBoundingClientRect();
+  let anim = null;
+  if (targetRect && targetRect.width > 2 && curRect.width > 2) {
+    const dx = targetRect.left - curRect.left;
+    const dy = targetRect.top - curRect.top;
+    const sx = targetRect.width / curRect.width;
+    const sy = targetRect.height / curRect.height;
+    anim = runAnim(img, [
+      { transformOrigin: "top left", transform: "none", opacity: 1 },
+      { transformOrigin: "top left", transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`, opacity: 0.92 },
+    ], { duration: 185, easing: EASE_FLUID, fill: "forwards" });
+  } else {
+    anim = runAnim(img, [
+      { transform: "scale(1)", opacity: 1 },
+      { transform: "scale(.92)", opacity: 0 },
+    ], { duration: 150, easing: EASE_EXIT, fill: "forwards" });
+  }
+  const finish = () => {
+    if (lightboxCloseTimer) {
+      clearTimeout(lightboxCloseTimer);
+      lightboxCloseTimer = null;
+    }
+    if (!lb.classList.contains("is-closing")) return;
+    lb.classList.remove("is-closing", "is-open");
+    lb.hidden = true;
+    const prev = activeAnims.get(img);
+    if (prev) { try { prev.cancel(); } catch {} }
+    img.src = "";
+    lightboxSourceEl = null;
+  };
+  anim?.addEventListener("finish", finish);
+  lightboxCloseTimer = setTimeout(finish, 230);
 }
 
 $("img-lightbox")?.addEventListener("click", (e) => {
@@ -3027,6 +3424,8 @@ function setStageFullscreen(streamId) {
   const body = document.body;
   if (!streamId) {
     if (stageFullscreenId === null) return;
+    const prevTile = document.querySelector(".screen-tile.is-fs");
+    const fromRect = prevTile ? prevTile.getBoundingClientRect() : null;
     resetStreamZoom();
     stageFullscreenId = null;
     clearTimeout(fsHudTimer);
@@ -3034,8 +3433,13 @@ function setStageFullscreen(streamId) {
     body.removeAttribute("data-fs-tile");
     send("set_fullscreen", { on: false });
     if (state) renderCall(state);
+    layoutStreams();
+    const nextTile = document.querySelector("#screen-grid .screen-tile");
+    if (nextTile && fromRect) flipElement(nextTile, fromRect, 225);
     return;
   }
+  const prevTile = document.querySelector(`#screen-grid .screen-tile[data-stream-id="${streamId}"]`) || document.querySelector("#screen-grid .screen-tile");
+  const fromRect = prevTile ? prevTile.getBoundingClientRect() : null;
   resetStreamZoom();
   stageFullscreenId = streamId;
   body.classList.add("is-stage-fullscreen");
@@ -3044,6 +3448,8 @@ function setStageFullscreen(streamId) {
   if (state) renderCall(state);
   applyFsTransform();
   showFsHud();
+  const fsTile = document.querySelector(".screen-tile.is-fs");
+  if (fsTile && fromRect) flipElement(fsTile, fromRect, 235);
 }
 
 // Escape resets zoom first, then exits fullscreen, then unpins stream. '0' resets zoom.
@@ -3072,8 +3478,10 @@ document.addEventListener("keydown", (e) => {
     setFsZoom(1);
     return;
   }
+  const snap = captureCallStageSnapshot(focusedStreamId);
   focusedStreamId = null;
   if (state) renderCall(state);
+  animateCallStageFromSnapshot(snap, 235);
 });
 
 // Mouse wheel zoom (1x..4x) + drag-to-pan in both windowed & fullscreen stream views, plus auto-hiding HUD in fullscreen.
@@ -3297,10 +3705,10 @@ $("qs-input")?.addEventListener("keydown", (e) => {
   }
 });
 $("quick-switcher")?.addEventListener("click", (e) => {
-  if (e.target === $("quick-switcher")) $("quick-switcher").close();
+  if (e.target === $("quick-switcher")) closeDialogAnimated($("quick-switcher"));
 });
 
-settings.addEventListener("click", (e) => { if (e.target === settings) settings.close(); });
+settings.addEventListener("click", (e) => { if (e.target === settings) closeDialogAnimated(settings); });
 settings.addEventListener("close", () => {
   line("settings-feedback", "");
   if (state?.micTesting) send("stop_mic_test");
@@ -3361,8 +3769,8 @@ $("discord").addEventListener("change", (e) => send("set_discord", { on: e.targe
 $("ui-sounds").addEventListener("change", (e) => send("set_sounds", { on: e.target.checked }));
 $("pref-dnd").addEventListener("change", (e) => send("set_dnd", { on: e.target.checked }));
 $("autostart").addEventListener("change", (e) => send("set_autostart", { on: e.target.checked }));
-$("screen-picker").addEventListener("click", (e) => { if (e.target === $("screen-picker")) $("screen-picker").close(); });
-$("add-to-call-modal").addEventListener("click", (e) => { if (e.target === $("add-to-call-modal")) $("add-to-call-modal").close(); });
+$("screen-picker").addEventListener("click", (e) => { if (e.target === $("screen-picker")) closeDialogAnimated($("screen-picker")); });
+$("add-to-call-modal").addEventListener("click", (e) => { if (e.target === $("add-to-call-modal")) closeDialogAnimated($("add-to-call-modal")); });
 
 $("avatar-file").addEventListener("change", (e) => {
   const file = e.target.files?.[0];
@@ -3624,7 +4032,7 @@ document.addEventListener("keydown", (e) => {
     if (state.call.sharing) send("call_stop_screen");
     else {
       send("list_share_sources");
-      if (!$("screen-picker").open) $("screen-picker").showModal();
+      openDialogFrom($("screen-picker"), $("call-screen"));
       renderScreenPicker(state);
     }
   } else if (matchesHotkey(e, hotkeys.leave)) {
@@ -3640,9 +4048,9 @@ $("group-form").addEventListener("submit", (e) => {
   if (!name) return toast(tr("Название группы — от 1 до 32 символов."));
   if (members.length === 0) return toast(tr("Выберите хотя бы одного друга."));
   send("create_group", { name, members });
-  $("group-modal").close();
+  closeDialogAnimated($("group-modal"));
 });
-$("group-modal").addEventListener("click", (e) => { if (e.target === $("group-modal")) $("group-modal").close(); });
+$("group-modal").addEventListener("click", (e) => { if (e.target === $("group-modal")) closeDialogAnimated($("group-modal")); });
 
 // Push-to-Talk key (V) when PTT is enabled (guarded against input typing & window blur).
 function releasePtt() {

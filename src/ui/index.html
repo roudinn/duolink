@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.56">
-  <script src="/i18n.js?v=1.16.56" defer></script>
-  <script src="/sounds.js?v=1.16.56" defer></script>
-  <script src="/app.js?v=1.16.56" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.57">
+  <script src="/i18n.js?v=1.16.57" defer></script>
+  <script src="/sounds.js?v=1.16.57" defer></script>
+  <script src="/app.js?v=1.16.57" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -88,28 +88,33 @@
 
       <div id="friends-content" class="panel-content" hidden>
         <div class="panel-body">
+          <div id="rail-active-pill" class="rail-active-pill" aria-hidden="true"></div>
           <div id="group-sections" class="stack"></div>
           <div id="friend-sections" class="stack"></div>
           <p id="friends-empty" class="empty muted" hidden>Пока никого. Отправьте другу свой ник — он внизу, нажмите, чтобы скопировать.</p>
         </div>
 
-        <div id="call-dock" class="call-dock" hidden>
-          <button type="button" class="call-dock-info" data-action="focus_call_chat" aria-label="Перейти в звонок">
-            <span class="call-dock-status">
-              <span id="call-signal" class="sig-bars" aria-hidden="true"><i class="b1"></i><i class="b2"></i><i class="b3"></i></span>
-              <span>Голосовая связь</span>
-            </span>
-            <span id="call-dock-title" class="call-dock-title"></span>
-          </button>
-          <span id="call-ping-tip" class="call-ping-tip" role="tooltip" aria-live="off">
-            <i class="ping-tip-dot" aria-hidden="true"></i>
-            <span id="call-ping-tip-text"></span>
-          </span>
-          <div class="call-dock-actions">
-            <button type="button" id="dock-mute" class="round small" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
-            <button type="button" id="dock-deafen" class="round small" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
-            <button type="button" id="dock-voice-settings" class="round small" data-action="open_voice_settings" title="Настройки голоса" aria-label="Настройки голоса"><svg aria-hidden="true"><use href="#i-settings"/></svg></button>
-            <button type="button" class="round small danger" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
+        <div id="call-dock-wrap" class="collapse-wrap collapse-from-bottom" inert>
+          <div class="collapse-inner">
+            <div id="call-dock" class="call-dock">
+              <button type="button" class="call-dock-info" data-action="focus_call_chat" aria-label="Перейти в звонок">
+                <span class="call-dock-status">
+                  <span id="call-signal" class="sig-bars" aria-hidden="true"><i class="b1"></i><i class="b2"></i><i class="b3"></i></span>
+                  <span>Голосовая связь</span>
+                </span>
+                <span id="call-dock-title" class="call-dock-title"></span>
+              </button>
+              <span id="call-ping-tip" class="call-ping-tip" role="tooltip" aria-live="off">
+                <i class="ping-tip-dot" aria-hidden="true"></i>
+                <span id="call-ping-tip-text"></span>
+              </span>
+              <div class="call-dock-actions">
+                <button type="button" id="dock-mute" class="round small" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
+                <button type="button" id="dock-deafen" class="round small" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
+                <button type="button" id="dock-voice-settings" class="round small" data-action="open_voice_settings" title="Настройки голоса" aria-label="Настройки голоса"><svg aria-hidden="true"><use href="#i-settings"/></svg></button>
+                <button type="button" class="round small danger" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -136,20 +141,24 @@
     </aside>
 
     <main>
-      <div id="incoming-call" class="incoming-call" hidden>
-        <div class="incoming-call-who">
-          <span class="incoming-call-av-wrap">
-            <span id="incoming-call-avatar" class="avatar small" aria-hidden="true"></span>
-            <span class="dot live pulse"></span>
-          </span>
-          <div class="incoming-call-text">
-            <b id="incoming-call-name"></b>
-            <small id="incoming-call-sub">Входящий звонок…</small>
+      <div id="incoming-call-wrap" class="collapse-wrap collapse-from-top" inert>
+        <div class="collapse-inner">
+          <div id="incoming-call" class="incoming-call">
+            <div class="incoming-call-who">
+              <span class="incoming-call-av-wrap">
+                <span id="incoming-call-avatar" class="avatar small" aria-hidden="true"></span>
+                <span class="dot live pulse"></span>
+              </span>
+              <div class="incoming-call-text">
+                <b id="incoming-call-name"></b>
+                <small id="incoming-call-sub">Входящий звонок…</small>
+              </div>
+            </div>
+            <div class="incoming-call-actions">
+              <button type="button" class="round incoming-btn accept" data-action="accept_call" title="Принять" aria-label="Принять"><svg aria-hidden="true"><use href="#i-phone"/></svg></button>
+              <button type="button" class="round incoming-btn decline" data-action="decline_call" title="Отклонить" aria-label="Отклонить"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
+            </div>
           </div>
-        </div>
-        <div class="incoming-call-actions">
-          <button type="button" class="round incoming-btn accept" data-action="accept_call" title="Принять" aria-label="Принять"><svg aria-hidden="true"><use href="#i-phone"/></svg></button>
-          <button type="button" class="round incoming-btn decline" data-action="decline_call" title="Отклонить" aria-label="Отклонить"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
         </div>
       </div>
       <div id="invites" class="view notices" aria-label="Приглашения" hidden></div>
@@ -204,9 +213,13 @@
         </div>
         <div id="chat-typing" class="chat-typing" hidden></div>
 
-        <div id="composer-banner" class="composer-banner" hidden>
-          <span id="composer-banner-text" class="composer-banner-text"></span>
-          <button type="button" class="round small" data-action="cancel_composer_mode" title="Отмена" aria-label="Отмена"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+        <div id="composer-banner-wrap" class="collapse-wrap collapse-from-bottom" inert>
+          <div class="collapse-inner">
+            <div id="composer-banner" class="composer-banner">
+              <span id="composer-banner-text" class="composer-banner-text"></span>
+              <button type="button" class="round small" data-action="cancel_composer_mode" title="Отмена" aria-label="Отмена"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+            </div>
+          </div>
         </div>
 
         <form id="chat-composer" class="chat-composer">

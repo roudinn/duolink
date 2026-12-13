@@ -31,6 +31,8 @@
   --group: 26px;
   --control: var(--pill);
   --ease-out: cubic-bezier(.16, 1, .3, 1);
+  --ease-fluid: cubic-bezier(.22, 1, .36, 1);
+  --ease-exit: cubic-bezier(.4, 0, .7, 1);
   view-transition-name: none;
   font: 15px/1.4 "Inter", system-ui, sans-serif;
   font-feature-settings: "cv11", "ss03";
@@ -263,7 +265,24 @@ main > #play { margin-block: auto; width: 100%; }
 .panel-title { padding: 18px 20px 6px; font-size: 15px; font-weight: 650; letter-spacing: -.01em; }
 .panel-title:focus { outline: none; }
 .panel-content { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.panel-body { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 8px 12px; scrollbar-width: thin; scrollbar-color: #555 transparent; }
+.panel-body { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding: 4px 8px 12px; scrollbar-width: thin; scrollbar-color: #555 transparent; }
+.rail-active-pill {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 0;
+  z-index: 0;
+  border-radius: 16px;
+  background: var(--raised);
+  box-shadow: inset 0 0 0 1px var(--sep);
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, height, opacity;
+  transition: transform 210ms var(--ease-fluid), height 210ms var(--ease-fluid), opacity 150ms ease;
+}
+.rail-active-pill.is-visible { opacity: 1; }
+.rail-active-pill.no-anim { transition: none; }
+#group-sections, #friend-sections { position: relative; z-index: 1; }
 #nick-form.panel-body { padding: 8px 20px 20px; }
 .panel-foot { display: flex; flex-direction: column; gap: 8px; padding: 10px; border-top: 1px solid var(--sep); background: rgb(0 0 0 / .16); }
 .panel-foot .field { height: 38px; padding: 0 12px; font-size: 13.5px; }
@@ -275,6 +294,7 @@ main > #play { margin-block: auto; width: 100%; }
 .panel .friend { position: relative; min-height: 48px; padding: 6px 8px; border-top: 0; border-radius: 16px; transition: background .15s; }
 .panel .friend:hover, .panel .friend:focus-within { background: var(--raised); }
 .panel .friend.is-active { background: var(--raised); box-shadow: inset 0 0 0 1px var(--sep); }
+.panel-body.has-active-pill .friend.is-active { background: transparent; box-shadow: none; }
 .panel .avatar { width: 34px; height: 34px; font-size: 13.5px; }
 .friend-handle { display: flex; align-items: baseline; white-space: nowrap; font-size: 14px; }
 .friend-name { overflow: hidden; text-overflow: ellipsis; }
@@ -505,14 +525,14 @@ kbd { padding: 2px 8px; border-radius: 10px; background: var(--raised); color: v
 .friend.confirm .btn:last-child { box-shadow: inset 0 0 0 1px #686868; }
 .empty { padding: 12px 2px; }
 
-/* settings sheet */
+/* settings sheet & origin-anchored dialogs */
 dialog { width: min(440px, calc(100vw - 28px)); max-height: calc(100vh - 40px); padding: 0; border: 0; background: transparent; color: var(--text); overflow: visible; }
-dialog[open] { display: flex; flex-direction: column; animation: sheet 180ms var(--ease-out); }
-dialog[open]::backdrop { animation: fade-in 160ms ease-out; }
+dialog[open] { display: flex; flex-direction: column; }
+dialog::backdrop { background: rgb(0 0 0 / .68); backdrop-filter: blur(6px); opacity: 0; transition: opacity 200ms ease; }
+dialog[open].is-open::backdrop { opacity: 1; }
+dialog.is-closing::backdrop { opacity: 0; transition-duration: 150ms; }
 .settings-panel, .settings-foot { border: 1px solid var(--sep); border-top-color: var(--rim); border-radius: 32px; background: var(--bg); }
 .settings-panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
-@keyframes sheet { from { opacity: 0; transform: translateY(10px) scale(.985); } }
-dialog::backdrop { background: rgb(0 0 0 / .62); }
 .settings-panel > header { display: flex; flex: none; align-items: center; justify-content: space-between; padding: 10px 16px 0 24px; }
 dialog h2 { font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
 .sheet { min-height: 0; overflow-y: auto; padding: 15px 12px 22px; display: flex; flex-direction: column; gap: 10px; scrollbar-gutter: stable both-edges; scroll-padding-block-start: 20px; mask-image: linear-gradient(to bottom, transparent, rgb(0 0 0 / .4) calc(var(--sheet-fade, 0px) * .45), #000 var(--sheet-fade, 0px)); }
@@ -600,7 +620,6 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   background: var(--surface);
   border: 1px solid rgb(74 222 128 / .24);
   box-shadow: 0 10px 28px rgb(0 0 0 / .38);
-  animation: sheet 200ms var(--ease-out);
 }
 .incoming-call-who { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .incoming-call-av-wrap { position: relative; flex: none; display: inline-flex; }
@@ -1204,6 +1223,7 @@ body.is-fs-panning .screen-tile canvas {
 .chat-view.is-chat-hidden .chat-messages-wrap,
 .chat-view.is-chat-hidden .chat-messages,
 .chat-view.is-chat-hidden .chat-typing,
+.chat-view.is-chat-hidden #composer-banner-wrap,
 .chat-view.is-chat-hidden .composer-banner,
 .chat-view.is-chat-hidden .chat-composer,
 .chat-view.is-chat-hidden .call-resizer {
@@ -1623,7 +1643,7 @@ body.is-stage-fullscreen .stage-corner-btn { display: none !important; }
 }
 
 /* Alignment when chat + incoming call banner are both visible */
-main:has(> #chat:not([hidden])) > #incoming-call {
+main:has(> #chat:not([hidden])) > #incoming-call-wrap .incoming-call {
   margin: 0 0 10px;
 }
 main:has(> #chat:not([hidden])) > #invites {
@@ -1633,49 +1653,60 @@ main:has(> #chat:not([hidden])) > #invites {
 }
 .call-grid { max-height: 280px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #3f3f46 transparent; }
 
-/* Clean, native-feeling motion system (zero bounce/slop, respects prefers-reduced-motion) */
+/* Smooth height-expanding drawers (zero layout jumps: dock, incoming call, reply banner) */
+.collapse-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  flex: none;
+  opacity: 0;
+  pointer-events: none;
+  transition: grid-template-rows 220ms var(--ease-fluid), opacity 170ms ease;
+}
+.collapse-wrap > .collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+  transform: translateY(0);
+  transition: transform 220ms var(--ease-fluid);
+}
+.collapse-wrap.collapse-from-bottom:not(.is-open) > .collapse-inner {
+  transform: translateY(10px);
+}
+.collapse-wrap.collapse-from-top:not(.is-open) > .collapse-inner {
+  transform: translateY(-10px);
+}
+.collapse-wrap.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+}
+.collapse-wrap.is-open.is-settled > .collapse-inner {
+  overflow: visible;
+}
+
+/* Spatial continuity motion system (GPU-only, interruptible, respects prefers-reduced-motion) */
 @keyframes fade-in { from { opacity: 0; } }
-@keyframes msg-in { from { opacity: 0; transform: translateY(4px); } }
-@keyframes card-in { from { opacity: 0; transform: scale(.97); } }
-@keyframes tile-in { from { opacity: 0; transform: scale(.985); } }
-@keyframes menu-pop { from { opacity: 0; transform: translateY(-4px) scale(.97); } }
-@keyframes dock-in { from { opacity: 0; transform: translateY(6px); } }
+@keyframes msg-in { from { opacity: 0; transform: translateY(10px); } }
+@keyframes chat-swap { from { opacity: 0; transform: translateY(6px); } }
 @keyframes tab-in { from { opacity: 0; transform: translateY(3px); } }
-@keyframes stage-in { from { opacity: 0; transform: translateY(-4px); } }
-@keyframes strip-in { from { opacity: 0; transform: translateY(4px); } }
 @keyframes banner-in { from { opacity: 0; transform: translateY(4px); } }
 @keyframes badge-pop { from { opacity: 0; scale: .76; } }
-@keyframes react-pop { from { opacity: 0; scale: .88; } }
-@keyframes qs-in { from { opacity: 0; transform: translateY(-8px) scale(.985); } }
-@keyframes lb-bar-in { from { opacity: 0; transform: translateY(-6px); } }
-@keyframes lb-img-in { from { opacity: 0; transform: scale(.96); } }
+@keyframes react-pop { from { opacity: 0; scale: .84; } }
 
-.msg.is-new { animation: msg-in 150ms var(--ease-out); }
-.react-pill.is-new { animation: react-pop 150ms var(--ease-out); }
-.call-card { animation: card-in 160ms var(--ease-out); }
-.screen-tile { animation: tile-in 170ms var(--ease-out); }
-.peer-menu:not([hidden]) { animation: menu-pop 125ms var(--ease-out); }
-.call-dock:not([hidden]) { animation: dock-in 160ms var(--ease-out); }
-.call-stage:not([hidden]) { animation: stage-in 170ms var(--ease-out); }
-#call-grid:not([hidden]) { animation: strip-in 150ms var(--ease-out); }
-.stage-note:not([hidden]) { animation: banner-in 150ms var(--ease-out); }
-.composer-banner:not([hidden]) { animation: banner-in 130ms var(--ease-out); }
-.chat-typing:not([hidden]) { animation: banner-in 140ms var(--ease-out); }
-.notice:not([hidden]) { animation: banner-in 160ms var(--ease-out); }
+.msg.is-new { animation: msg-in 180ms var(--ease-fluid); }
+.chat-messages.is-chat-swap { animation: chat-swap 170ms var(--ease-fluid); }
+.react-pill.is-new { animation: react-pop 160ms var(--ease-fluid); }
+.stage-note:not([hidden]) { animation: banner-in 160ms var(--ease-fluid); }
+.chat-typing:not([hidden]) { animation: banner-in 140ms var(--ease-fluid); }
+.notice:not([hidden]) { animation: banner-in 170ms var(--ease-fluid); }
 .status-badge:not([hidden]),
 .share-flag:not([hidden]),
-#dock-stop-screen:not([hidden]),
 #update-ready-pill:not([hidden]),
 #rail-update-pill:not([hidden]),
 .call-live-btn,
-.fs-zoom-chip:not([hidden]) { animation: badge-pop 140ms var(--ease-out); }
-.chat-view:not([hidden]) { animation: fade-in 130ms ease-out; }
-.chat-welcome { animation: fade-in 180ms ease-out; }
+.fs-zoom-chip:not([hidden]) { animation: badge-pop 150ms var(--ease-fluid); }
+.chat-welcome { animation: chat-swap 190ms var(--ease-fluid); }
 #settings .sheet:not([hidden]) { animation: fade-in 120ms ease-out; }
-#picker-list.is-tab-swap { animation: tab-in 140ms var(--ease-out); }
-dialog.quick-switcher[open] { animation: qs-in 150ms var(--ease-out); }
-.lightbox:not([hidden]) .lightbox-bar { animation: lb-bar-in 160ms var(--ease-out); }
-.lightbox:not([hidden]) img { animation: lb-img-in 170ms var(--ease-out); }
+#picker-list.is-tab-swap { animation: tab-in 140ms var(--ease-fluid); }
 :is(.picker-tab, .react-pill, .tile-btn, .pill, .call-live-btn):active { scale: .96; }
 
 @media (hover: none) {
@@ -1699,11 +1730,14 @@ dialog.quick-switcher[open] { animation: qs-in 150ms var(--ease-out); }
 body.is-stage-fullscreen { overflow: hidden; }
 body.is-stage-fullscreen .bar,
 body.is-stage-fullscreen .panel,
+body.is-stage-fullscreen #call-dock-wrap,
+body.is-stage-fullscreen #incoming-call-wrap,
 body.is-stage-fullscreen .call-dock,
 body.is-stage-fullscreen .chat-head,
 body.is-stage-fullscreen .chat-messages-wrap,
 body.is-stage-fullscreen .chat-messages,
 body.is-stage-fullscreen .chat-typing,
+body.is-stage-fullscreen #composer-banner-wrap,
 body.is-stage-fullscreen .composer-banner,
 body.is-stage-fullscreen .chat-composer,
 body.is-stage-fullscreen .call-strip-wrap,
@@ -2017,7 +2051,7 @@ body.is-stage-fullscreen .screen-tile.is-fs .tile-vol { width: 96px; opacity: 1;
 }
 .msg-link:hover { color: #bfdbfe; text-decoration-color: #bfdbfe; }
 
-/* In-app image lightbox */
+/* In-app image lightbox (Telegram-style FLIP open & close) */
 .lightbox {
   position: fixed;
   inset: 0;
@@ -2027,9 +2061,19 @@ body.is-stage-fullscreen .screen-tile.is-fs .tile-vol { width: 96px; opacity: 1;
   align-items: center;
   justify-content: center;
   padding: 56px 24px 24px;
+  background: rgb(8 8 10 / 0);
+  backdrop-filter: blur(0px);
+  transition: background-color 220ms ease, backdrop-filter 220ms ease;
+}
+.lightbox.is-open {
   background: rgb(8 8 10 / .88);
   backdrop-filter: blur(14px);
-  animation: fade-in 140ms var(--ease-out);
+}
+.lightbox.is-closing {
+  background: rgb(8 8 10 / 0);
+  backdrop-filter: blur(0px);
+  pointer-events: none;
+  transition-duration: 180ms;
 }
 .lightbox-bar {
   position: fixed;
@@ -2039,6 +2083,18 @@ body.is-stage-fullscreen .screen-tile.is-fs .tile-vol { width: 96px; opacity: 1;
   display: flex;
   align-items: center;
   gap: 10px;
+  opacity: 0;
+  transform: translateY(-8px);
+  transition: opacity 180ms ease, transform 200ms var(--ease-fluid);
+}
+.lightbox.is-open .lightbox-bar {
+  opacity: 1;
+  transform: none;
+}
+.lightbox.is-closing .lightbox-bar {
+  opacity: 0;
+  transform: translateY(-6px);
+  transition-duration: 130ms;
 }
 .lightbox-caption {
   flex: 1;
