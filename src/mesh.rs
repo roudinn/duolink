@@ -5,8 +5,8 @@ use std::{
     collections::{HashMap, HashSet},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     time::Duration,
@@ -152,6 +152,7 @@ struct VideoOutFrame {
 
 struct PeerEntry {
     conn: Connection,
+    is_client: bool,
     video_tx: tokio::sync::mpsc::Sender<VideoOutFrame>,
     video_need_kf: Arc<AtomicBool>,
 }
@@ -161,6 +162,8 @@ struct Shared {
     my_public: [u8; 32],
     cert_fp: [u8; 32],
     peers: Mutex<HashMap<[u8; 32], PeerEntry>>,
+    allowed_peers: RwLock<HashSet<[u8; 32]>>,
+    dialing: Mutex<HashSet<[u8; 32]>>,
     candidates: Mutex<Vec<String>>,
     upnp_mapping: Mutex<Option<crate::tunnel::PortMapping>>,
     punch_sock: Option<StdUdpSocket>,
@@ -253,6 +256,8 @@ impl PeerMesh {
             my_public,
             cert_fp,
             peers: Mutex::new(HashMap::new()),
+            allowed_peers: RwLock::new(HashSet::new()),
+            dialing: Mutex::new(HashSet::new()),
             candidates: Mutex::new(initial_candidates),
             upnp_mapping: Mutex::new(None),
             punch_sock,
@@ -311,12 +316,17 @@ impl PeerMesh {
 
         let accept_ep = endpoint.clone();
         let accept_shared = shared.clone();
+        let accept_sem = Arc::new(tokio::sync::Semaphore::new(64));
         runtime.spawn(async move {
             while let Some(incoming) = accept_ep.accept().await {
+                let Ok(permit) = accept_sem.clone().acquire_owned().await else {
+                    break;
+                };
                 let s = accept_shared.clone();
                 tokio::spawn(async move {
-                    if let Ok(conn) = incoming.await {
-                        handle_server_connection(s, conn).await;
+                    let conn_res = tokio::time::timeout(Duration::from_secs(5), incoming).await;
+                    if let Ok(Ok(conn)) = conn_res {
+                        handle_server_connection(s, conn, permit).await;
                     }
                 });
             }
@@ -346,6 +356,14 @@ impl PeerMesh {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         (addrs, URL_SAFE_NO_PAD.encode(self.shared.cert_fp))
+    }
+
+    pub fn set_allowed_peers(&self, allowed: HashSet<[u8; 32]>) {
+        *self
+            .shared
+            .allowed_peers
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = allowed;
     }
 
     pub fn set_voice_sink(&self, sink: Option<VoiceSink>) {
@@ -432,37 +450,80 @@ impl PeerMesh {
         let Ok(client_cfg) = build_client_config(peer_fp) else {
             return;
         };
-        for addr in parsed {
-            let ep = self.endpoint.clone();
-            let shared = self.shared.clone();
-            let cfg = client_cfg.clone();
-            rt.spawn(async move {
-                for attempt in 0..3 {
-                    if shared
-                        .peers
+        {
+            let mut allowed = self
+                .shared
+                .allowed_peers
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            allowed.insert(peer);
+        }
+        {
+            let mut dialing = self
+                .shared
+                .dialing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !dialing.insert(peer) {
+                return;
+            }
+        }
+        let ep = self.endpoint.clone();
+        let shared = self.shared.clone();
+        rt.spawn(async move {
+            struct DialGuard {
+                shared: Arc<Shared>,
+                peer: [u8; 32],
+            }
+            impl Drop for DialGuard {
+                fn drop(&mut self) {
+                    self.shared
+                        .dialing
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .get(&peer)
-                        .is_some_and(|e| e.conn.close_reason().is_none())
-                    {
-                        return;
-                    }
-                    if let Some(ref punch) = shared.punch_sock {
-                        let _ = punch.send_to(b"DLP!", addr);
-                    }
-                    if let Ok(connecting) = ep.connect_with(cfg.clone(), addr, "duolink")
-                        && let Ok(Ok(conn)) =
-                            tokio::time::timeout(Duration::from_secs(3), connecting).await
-                        && handle_client_connection(shared.clone(), conn, peer, peer_fp).await
-                    {
-                        return;
-                    }
-                    if attempt < 2 {
-                        tokio::time::sleep(Duration::from_millis(600)).await;
-                    }
+                        .remove(&self.peer);
                 }
-            });
-        }
+            }
+            let _guard = DialGuard {
+                shared: shared.clone(),
+                peer,
+            };
+            let mut tasks = Vec::with_capacity(parsed.len());
+            for addr in parsed {
+                let ep = ep.clone();
+                let shared = shared.clone();
+                let cfg = client_cfg.clone();
+                tasks.push(tokio::spawn(async move {
+                    for attempt in 0..3 {
+                        if shared
+                            .peers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&peer)
+                            .is_some_and(|e| e.conn.close_reason().is_none())
+                        {
+                            return;
+                        }
+                        if let Some(ref punch) = shared.punch_sock {
+                            let _ = punch.send_to(b"DLP!", addr);
+                        }
+                        if let Ok(connecting) = ep.connect_with(cfg.clone(), addr, "duolink")
+                            && let Ok(Ok(conn)) =
+                                tokio::time::timeout(Duration::from_secs(3), connecting).await
+                            && handle_client_connection(shared.clone(), conn, peer, peer_fp).await
+                        {
+                            return;
+                        }
+                        if attempt < 2 {
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                        }
+                    }
+                }));
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
+        });
     }
 
     /// Sends a control/chat/file/call packet over an active P2P QUIC link.
@@ -642,23 +703,59 @@ fn build_client_config(peer_fp: [u8; 32]) -> Result<ClientConfig> {
     Ok(cfg)
 }
 
-async fn handle_server_connection(shared: Arc<Shared>, conn: Connection) {
-    let Ok((mut send, mut recv)) =
-        tokio::time::timeout(Duration::from_secs(4), conn.accept_bi())
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .ok_or(())
-    else {
+/// Reads `len` bytes incrementally in <=64 KiB chunks so a spoofed 4-byte length
+/// header cannot allocate megabytes of RAM before the peer actually sends data.
+async fn read_bounded_exact(
+    recv: &mut quinn::RecvStream,
+    len: usize,
+    max: usize,
+) -> Option<Vec<u8>> {
+    if len == 0 || len > max {
+        return None;
+    }
+    let mut out = Vec::with_capacity(len.min(65536));
+    let mut buf = [0u8; 65536];
+    while out.len() < len {
+        let need = (len - out.len()).min(buf.len());
+        recv.read_exact(&mut buf[..need]).await.ok()?;
+        out.extend_from_slice(&buf[..need]);
+    }
+    Some(out)
+}
+
+async fn handle_server_connection(
+    shared: Arc<Shared>,
+    conn: Connection,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let hello_res = tokio::time::timeout(Duration::from_secs(4), async {
+        let (send, mut recv) = conn.accept_bi().await.ok()?;
+        let mut hello = [0u8; 64];
+        recv.read_exact(&mut hello).await.ok()?;
+        Some((send, hello))
+    })
+    .await;
+    let Ok(Some((mut send, hello))) = hello_res else {
+        conn.close(VarInt::from_u32(1), b"hello-timeout");
         return;
     };
-    let mut hello = [0u8; 64];
-    if recv.read_exact(&mut hello).await.is_err() {
-        return;
-    }
     let peer_pub: [u8; 32] = hello[..32].try_into().unwrap();
     let proof: [u8; 32] = hello[32..64].try_into().unwrap();
+    if peer_pub == shared.my_public {
+        conn.close(VarInt::from_u32(1), b"self");
+        return;
+    }
+    let allowed = shared
+        .allowed_peers
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&peer_pub);
+    if !allowed {
+        conn.close(VarInt::from_u32(1), b"unauthorized");
+        return;
+    }
     let Some(expected) = shared.auth_proof(&peer_pub, &shared.cert_fp) else {
+        conn.close(VarInt::from_u32(1), b"auth");
         return;
     };
     if !bool::from(expected.ct_eq(&proof)) {
@@ -667,7 +764,8 @@ async fn handle_server_connection(shared: Arc<Shared>, conn: Connection) {
     }
     let _ = send.write_all(&shared.my_public).await;
     let _ = send.finish();
-    register_and_pump(shared, peer_pub, conn).await;
+    drop(permit);
+    register_and_pump(shared, peer_pub, conn, false).await;
 }
 
 async fn handle_client_connection(
@@ -677,15 +775,18 @@ async fn handle_client_connection(
     peer_fp: [u8; 32],
 ) -> bool {
     let Some(proof) = shared.auth_proof(&peer_pub, &peer_fp) else {
+        conn.close(VarInt::from_u32(1), b"auth");
         return false;
     };
     let Ok((mut send, mut recv)) = conn.open_bi().await else {
+        conn.close(VarInt::from_u32(1), b"open-bi");
         return false;
     };
     let mut hello = [0u8; 64];
     hello[..32].copy_from_slice(&shared.my_public);
     hello[32..64].copy_from_slice(&proof);
     if send.write_all(&hello).await.is_err() {
+        conn.close(VarInt::from_u32(1), b"hello-write");
         return false;
     }
     let _ = send.finish();
@@ -697,35 +798,68 @@ async fn handle_client_connection(
         .is_none()
         || ack != peer_pub
     {
+        conn.close(VarInt::from_u32(1), b"ack");
         return false;
     }
-    tokio::spawn(register_and_pump(shared, peer_pub, conn));
+    tokio::spawn(register_and_pump(shared, peer_pub, conn, true));
     true
 }
 
-async fn register_and_pump(shared: Arc<Shared>, peer: [u8; 32], conn: Connection) {
+async fn register_and_pump(
+    shared: Arc<Shared>,
+    peer: [u8; 32],
+    conn: Connection,
+    is_client: bool,
+) {
     let (video_tx, mut video_rx) = tokio::sync::mpsc::channel::<VideoOutFrame>(VIDEO_QUEUE_CAP);
     let video_need_kf = Arc::new(AtomicBool::new(false));
-    let was_already_connected = {
+    let (accepted, was_already_connected) = {
         let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
-        let old = peers.insert(
-            peer,
-            PeerEntry {
-                conn: conn.clone(),
-                video_tx,
-                video_need_kf: video_need_kf.clone(),
-            },
-        );
-        if let Some(prev) = old {
-            let alive = prev.conn.close_reason().is_none();
-            if alive && prev.conn.stable_id() != conn.stable_id() {
-                prev.conn.close(VarInt::from_u32(0), b"replaced");
+        if let Some(prev) = peers.get(&peer)
+            && prev.conn.close_reason().is_none()
+            && prev.conn.stable_id() != conn.stable_id()
+        {
+            // Deterministic tie-breaker for simultaneous bidirectional P2P connects:
+            // the lexicographically larger public key's client connection wins.
+            let new_wins = (shared.my_public > peer) == is_client;
+            let prev_wins = (shared.my_public > peer) == prev.is_client;
+            if prev_wins || !new_wins {
+                conn.close(VarInt::from_u32(0), b"duplicate");
+                (false, true)
+            } else {
+                let old = peers.insert(
+                    peer,
+                    PeerEntry {
+                        conn: conn.clone(),
+                        is_client,
+                        video_tx,
+                        video_need_kf: video_need_kf.clone(),
+                    },
+                );
+                if let Some(prev) = old {
+                    prev.conn.close(VarInt::from_u32(0), b"replaced");
+                }
+                (true, true)
             }
-            alive
         } else {
-            false
+            let old = peers.insert(
+                peer,
+                PeerEntry {
+                    conn: conn.clone(),
+                    is_client,
+                    video_tx,
+                    video_need_kf: video_need_kf.clone(),
+                },
+            );
+            let alive = old
+                .as_ref()
+                .is_some_and(|prev| prev.conn.close_reason().is_none());
+            (true, alive)
         }
     };
+    if !accepted {
+        return;
+    }
     if !was_already_connected {
         shared.emit(MeshEvent::PeerConnected(peer));
     }
@@ -741,15 +875,11 @@ async fn register_and_pump(shared: Arc<Shared>, peer: [u8; 32], conn: Connection
                     return;
                 }
                 let len = u32::from_be_bytes(len_buf) as usize;
-                if len == 0 || len > MAX_CONTROL_FRAME {
+                let Some(body) = read_bounded_exact(&mut recv, len, MAX_CONTROL_FRAME).await else {
                     return;
-                }
-                let mut body = vec![0u8; len];
-                if recv.read_exact(&mut body).await.is_err() {
-                    return;
-                }
+                };
                 if let Ok(packet) = serde_json::from_slice::<MeshPacket>(&body) {
-                    // Handle 1-hop Peer-Relay forwarding transparently.
+                    // Handle 1-hop Peer-Relay forwarding transparently (only between authenticated peers).
                     if let MeshPacket::Relay { ref to, .. } = packet
                         && let Ok(to_vec) = URL_SAFE_NO_PAD.decode(to)
                         && let Ok(to_key) = <[u8; 32]>::try_from(to_vec.as_slice())
@@ -808,12 +938,16 @@ async fn register_and_pump(shared: Arc<Shared>, peer: [u8; 32], conn: Connection
         while let Some(frame) = video_rx.recv().await {
             // Start each GOP on a fresh QUIC uni-stream: guarantees 100% strict in-order
             // delivery within a GOP while avoiding head-of-line blocking from stale GOPs.
-            if frame.keyframe {
-                if let Some(mut old) = cur_stream.take() {
-                    let _ = old.finish();
-                }
+            if frame.keyframe
+                && let Some(mut old) = cur_stream.take()
+            {
+                let _ = old.finish();
             }
             if cur_stream.is_none() {
+                if !frame.keyframe {
+                    nk_vid.store(true, Ordering::Relaxed);
+                    continue;
+                }
                 match tokio::time::timeout(Duration::from_millis(1200), c_vid.open_uni()).await {
                     Ok(Ok(s)) => cur_stream = Some(s),
                     _ => {
@@ -850,10 +984,13 @@ async fn register_and_pump(shared: Arc<Shared>, peer: [u8; 32], conn: Connection
 
     let s_uni = shared.clone();
     let c_uni = conn.clone();
+    let latest_gop = Arc::new(AtomicU64::new(0));
     let uni_task = tokio::spawn(async move {
         while let Ok(mut recv) = c_uni.accept_uni().await {
             let s = s_uni.clone();
+            let gop_counter = latest_gop.clone();
             tokio::spawn(async move {
+                let mut stream_gop: Option<u64> = None;
                 loop {
                     let mut hdr = [0u8; 22];
                     if recv.read_exact(&mut hdr).await.is_err() || hdr[0] != TAG_VIDEO_STREAM {
@@ -864,11 +1001,21 @@ async fn register_and_pump(shared: Arc<Shared>, peer: [u8; 32], conn: Connection
                     let keyframe = (hdr[9] & 1) != 0;
                     let ts_ms = u64::from_be_bytes(hdr[10..18].try_into().unwrap());
                     let len = u32::from_be_bytes(hdr[18..22].try_into().unwrap()) as usize;
-                    if len == 0 || len > MAX_VIDEO_FRAME {
+                    let Some(data) = read_bounded_exact(&mut recv, len, MAX_VIDEO_FRAME).await
+                    else {
                         break;
+                    };
+                    if keyframe {
+                        let g = gop_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                        stream_gop = Some(g);
+                    } else if stream_gop.is_none() {
+                        // Drop orphaned delta frames before an IDR on this stream.
+                        continue;
                     }
-                    let mut data = vec![0u8; len];
-                    if recv.read_exact(&mut data).await.is_err() {
+                    if let Some(my_gop) = stream_gop
+                        && my_gop < gop_counter.load(Ordering::Acquire)
+                    {
+                        // A newer GOP has already started; drop superseded frames.
                         break;
                     }
                     let sink = s
@@ -928,6 +1075,8 @@ mod tests {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let m1 = PeerMesh::start(s1.to_bytes(), p1, wake.clone()).unwrap();
         let m2 = PeerMesh::start(s2.to_bytes(), p2, wake).unwrap();
+        m1.set_allowed_peers([p2].into());
+        m2.set_allowed_peers([p1].into());
 
         let voice_got = Arc::new(Mutex::new(Vec::<u8>::new()));
         let v_clone = voice_got.clone();

@@ -119,16 +119,45 @@ struct Release {
 /// the time of the fastest.
 const PARTS: u64 = 4;
 
-fn latest_from_api() -> Result<Release> {
-    let output = curl()?.args([
+/// Runs a short metadata `curl.exe` command wrapped in a Job Object (`Process::spawn`)
+/// so shutdown terminates it cleanly without leaking or blocking exit.
+fn run_curl_capture(mut command: Command, stopping: &Mutex<bool>) -> Result<(bool, Vec<u8>, Vec<u8>)> {
+    use std::io::Seek;
+    ensure!(!*stopping.lock().unwrap(), "Обновление отменено.");
+    let mut out_file = tempfile::tempfile()?;
+    let mut err_file = tempfile::tempfile()?;
+    command
+        .stdout(Stdio::from(out_file.try_clone()?))
+        .stderr(Stdio::from(err_file.try_clone()?));
+    let mut child = Process::spawn(&mut command)?;
+    let status = loop {
+        ensure!(!*stopping.lock().unwrap(), "Обновление отменено.");
+        if let Some(status) = child.status()? {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    out_file.rewind()?;
+    err_file.rewind()?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    out_file.read_to_end(&mut stdout)?;
+    err_file.read_to_end(&mut stderr)?;
+    Ok((status.success(), stdout, stderr))
+}
+
+fn latest_from_api(stopping: &Mutex<bool>) -> Result<Release> {
+    let mut command = curl()?;
+    command.args([
         "--max-time",
         "20",
         "--header",
         "Accept: application/vnd.github+json",
         &format!("https://api.github.com/repos/{REPOSITORY}/releases/latest"),
-    ]).output()?;
-    ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr).trim());
-    let release: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    ]);
+    let (ok, stdout, stderr) = run_curl_capture(command, stopping)?;
+    ensure!(ok, "{}", String::from_utf8_lossy(&stderr).trim());
+    let release: serde_json::Value = serde_json::from_slice(&stdout)?;
     let version = release["tag_name"].as_str().context("Нет версии в релизе.")?.to_string();
     let asset = release["assets"]
         .as_array()
@@ -167,14 +196,16 @@ fn manifest_digest(manifest: &str) -> Result<String> {
     Ok(digest.to_ascii_lowercase())
 }
 
-fn latest_from_manifest() -> Result<Release> {
+fn latest_from_manifest(stopping: &Mutex<bool>) -> Result<Release> {
     let origin = format!("https://github.com/{REPOSITORY}/releases");
-    let redirect = curl()?.args([
+    let mut redir_cmd = curl()?;
+    redir_cmd.args([
         "--no-location", "--max-time", "15", "--output", "NUL", "--write-out", "%{redirect_url}",
         &format!("{origin}/latest"),
-    ]).output()?;
-    ensure!(redirect.status.success(), "Не удалось открыть страницу обновлений.");
-    let location = std::str::from_utf8(&redirect.stdout)?;
+    ]);
+    let (redir_ok, redir_stdout, _) = run_curl_capture(redir_cmd, stopping)?;
+    ensure!(redir_ok, "Не удалось открыть страницу обновлений.");
+    let location = std::str::from_utf8(&redir_stdout)?;
     let tag_prefix = format!("{origin}/tag/");
     let tag = location.trim().strip_prefix(&tag_prefix).context("Нет версии на странице обновлений.")?;
     let version = tag.strip_prefix('v').context("Неверная версия на странице обновлений.")?;
@@ -182,20 +213,26 @@ fn latest_from_manifest() -> Result<Release> {
     ensure!(version == format!("{major}.{minor}.{patch}"), "Неверная версия на странице обновлений.");
 
     let assets = format!("{origin}/download/{tag}");
-    let manifest = curl()?.args(["--max-time", "20", &format!("{assets}/SHA256SUMS.txt")]).output()?;
-    ensure!(manifest.status.success(), "Не удалось скачать список контрольных сумм.");
+    let mut man_cmd = curl()?;
+    man_cmd.args(["--max-time", "20", &format!("{assets}/SHA256SUMS.txt")]);
+    let (man_ok, man_stdout, _) = run_curl_capture(man_cmd, stopping)?;
+    ensure!(man_ok, "Не удалось скачать список контрольных сумм.");
     Ok(Release {
         version: version.to_string(),
         url: format!("{assets}/{ASSET}"),
-        sha256: manifest_digest(std::str::from_utf8(&manifest.stdout)?)?,
+        sha256: manifest_digest(std::str::from_utf8(&man_stdout)?)?,
         size: 0,
     })
 }
 
-fn latest() -> Result<Release> {
-    match latest_from_api() {
+fn latest(stopping: &Mutex<bool>) -> Result<Release> {
+    match latest_from_api(stopping) {
         Ok(release) => Ok(release),
-        Err(api) => latest_from_manifest().with_context(|| format!("Не удалось проверить обновления: {api:#}")),
+        Err(api) => {
+            ensure!(!*stopping.lock().unwrap(), "Обновление отменено.");
+            latest_from_manifest(stopping)
+                .with_context(|| format!("Не удалось проверить обновления: {api:#}"))
+        }
     }
 }
 
@@ -254,9 +291,9 @@ fn download_parts(release: &Release, target: &Path, parts: u64, progress: &dyn F
                     None => done = false,
                 }
             }
-            if release.size > 0 {
-                let have: u64 = files.iter().filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum();
-                progress((have * 100 / release.size).min(99) as u8);
+            let have: u64 = files.iter().filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum();
+            if let Some(pct) = have.saturating_mul(100).checked_div(release.size) {
+                progress(pct.min(99) as u8);
             }
             if done {
                 return Ok(());
@@ -335,10 +372,13 @@ fn install(exe: &Path, release: &Release, progress: &dyn Fn(u8), stopping: &Mute
 
 fn check(exe: &Path, report: impl Fn(Status), stopping: &Mutex<bool>) -> Status {
     report(Status::Checking);
-    let release = match latest() {
+    let release = match latest(stopping) {
         Ok(release) => release,
         Err(error) => return Status::Failed(format!("{error:#}")),
     };
+    if *stopping.lock().unwrap() {
+        return Status::Failed("Обновление отменено.".into());
+    }
     if !newer(&release.version, CURRENT) {
         return Status::Current;
     }
@@ -487,9 +527,9 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let exe = folder.path().join("DuoLink.exe");
         fs::write(&exe, b"MZ old build").unwrap();
-        let release = latest().unwrap();
-        eprintln!("latest release {} sha256 {}", release.version, release.sha256);
         let stopping = Mutex::new(false);
+        let release = latest(&stopping).unwrap();
+        eprintln!("latest release {} sha256 {}", release.version, release.sha256);
         let started = std::time::Instant::now();
         install(&exe, &release, &|p| eprintln!("{p} %"), &stopping).unwrap();
         eprintln!("downloaded in {:?}", started.elapsed());

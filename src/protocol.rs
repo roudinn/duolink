@@ -101,7 +101,7 @@ impl Invite {
             "Повреждённый код приглашения."
         );
         let mut candidates = Vec::with_capacity(count);
-        for chunk in bytes[49..].chunks_exact(7) {
+        for chunk in bytes[49..].as_chunks::<7>().0 {
             let Some(kind) = PathKind::from_byte(chunk[0]) else {
                 bail!("Повреждённый код приглашения.");
             };

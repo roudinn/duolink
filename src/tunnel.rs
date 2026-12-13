@@ -302,7 +302,7 @@ pub(crate) fn discover_mesh_candidates(socket: &StdUdpSocket) -> Vec<SocketAddrV
     }
     if let Ok(SocketAddr::V4(local)) = socket.local_addr() {
         let port = local.port();
-        for ip in local_addresses() {
+        for ip in lan_addresses() {
             let candidate = SocketAddrV4::new(ip, port);
             if !addrs.contains(&candidate) {
                 addrs.push(candidate);
@@ -321,6 +321,7 @@ pub(crate) fn discover_mesh_candidates(socket: &StdUdpSocket) -> Vec<SocketAddrV
 /// An open port mapping, closed again when the session ends.
 pub struct PortMapping {
     kind: PortMappingKind,
+    internal_port: u16,
     port: u16,
 }
 
@@ -336,11 +337,16 @@ impl PortMapping {
                 let _ = gateway.remove_port(igd_next::PortMappingProtocol::UDP, self.port);
             }
             PortMappingKind::NatPmp => {
-                // NAT-PMP has no explicit delete; a zero-lifetime request removes it.
+                // RFC 6886 §3.4: delete mapping with internal_port, suggested external port 0, lifetime 0.
                 if let Ok(gateway) = natpmp::get_default_gateway()
                     && let Ok(mut client) = natpmp::Natpmp::new_with(gateway)
                 {
-                    let _ = client.send_port_mapping_request(natpmp::Protocol::UDP, self.port, self.port, 0);
+                    let _ = client.send_port_mapping_request(
+                        natpmp::Protocol::UDP,
+                        self.internal_port,
+                        0,
+                        0,
+                    );
                 }
             }
         }
@@ -351,9 +357,10 @@ impl Drop for PortMapping {
     fn drop(&mut self) {
         // Avoid blocking session teardown on a slow UPnP SOAP response.
         let kind = std::mem::replace(&mut self.kind, PortMappingKind::NatPmp);
+        let internal_port = self.internal_port;
         let port = self.port;
         thread::spawn(move || {
-            let mut mapping = PortMapping { kind, port };
+            let mut mapping = PortMapping { kind, internal_port, port };
             mapping.remove();
             // Do not re-run Drop recursively.
             std::mem::forget(mapping);
@@ -408,6 +415,7 @@ fn forward_natpmp(port: u16) -> Option<(SocketAddrV4, PortMapping)> {
         SocketAddrV4::new(external, external_port),
         PortMapping {
             kind: PortMappingKind::NatPmp,
+            internal_port: port,
             port: external_port,
         },
     ))
@@ -449,6 +457,7 @@ fn forward_upnp(port: u16) -> Option<(SocketAddrV4, PortMapping)> {
         SocketAddrV4::new(external, external_port),
         PortMapping {
             kind: PortMappingKind::Upnp(gateway),
+            internal_port: port,
             port: external_port,
         },
     ))
@@ -510,7 +519,9 @@ fn unseal(token: &[u8; 16], text: &str) -> Option<Vec<SocketAddrV4>> {
     }
     Some(
         plain
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .map(|c| SocketAddrV4::new(Ipv4Addr::new(c[0], c[1], c[2], c[3]), u16::from_be_bytes([c[4], c[5]])))
             .collect(),
     )
@@ -1142,37 +1153,37 @@ async fn serve_guest(
             stats.last = Some(now);
             continue;
         }
-        if let Some((socket, client)) = routes.get(&port) {
-            if let Some(target) = unpack_addr(client.load(Ordering::Relaxed)) {
-                let payload = &datagram[2..];
-                // Never block the shared QUIC receive loop on a full Moonlight
-                // video loopback buffer: dropping overflow video keeps audio,
-                // gamepad input and RTT echoes responsive.
-                let result = if port == VIDEO_PORT {
-                    video_batch += 1;
-                    if video_batch == 64 {
-                        video_batch = 0;
-                        tokio::task::consume_budget().await;
-                    }
-                    socket.try_send_to(payload, target)
-                } else {
-                    match socket.try_send_to(payload, target) {
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            socket.send_to(payload, target).await
-                        }
-                        result => result,
-                    }
-                };
-                match result {
-                    Ok(_) => {
-                        #[cfg(test)]
-                        if port == VIDEO_PORT {
-                            LOCAL_VIDEO_SENT.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    Err(error) if !reset(&error) => record_drop(),
-                    Err(_) => {}
+        if let Some((socket, client)) = routes.get(&port)
+            && let Some(target) = unpack_addr(client.load(Ordering::Relaxed))
+        {
+            let payload = &datagram[2..];
+            // Never block the shared QUIC receive loop on a full Moonlight
+            // video loopback buffer: dropping overflow video keeps audio,
+            // gamepad input and RTT echoes responsive.
+            let result = if port == VIDEO_PORT {
+                video_batch += 1;
+                if video_batch == 64 {
+                    video_batch = 0;
+                    tokio::task::consume_budget().await;
                 }
+                socket.try_send_to(payload, target)
+            } else {
+                match socket.try_send_to(payload, target) {
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        socket.send_to(payload, target).await
+                    }
+                    result => result,
+                }
+            };
+            match result {
+                Ok(_) => {
+                    #[cfg(test)]
+                    if port == VIDEO_PORT {
+                        LOCAL_VIDEO_SENT.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(error) if !reset(&error) => record_drop(),
+                Err(_) => {}
             }
         }
     }
@@ -1341,6 +1352,8 @@ pub fn describe(kind: PathKind, addr: SocketAddr) -> &'static str {
 
 /* ------------------------------------------------------------------ host */
 
+type MappingReceiver = mpsc::Receiver<Option<(SocketAddrV4, PortMapping)>>;
+
 pub struct HostTunnel {
     runtime: Option<Runtime>,
     endpoint: Endpoint,
@@ -1349,7 +1362,7 @@ pub struct HostTunnel {
     pub reflexive: Reflexive,
     forwarded: AtomicBool,
     mapping: Mutex<Option<PortMapping>>,
-    mapping_rx: Mutex<Option<mpsc::Receiver<Option<(SocketAddrV4, PortMapping)>>>>,
+    mapping_rx: Mutex<Option<MappingReceiver>>,
     links: Arc<Mutex<Vec<Link>>>,
     probes: Arc<ProbeGate>,
     alive: Arc<AtomicBool>,

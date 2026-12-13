@@ -379,6 +379,7 @@ pub fn capture_source_thumbnails(sources: &[ShareSource]) -> HashMap<String, Vec
                 )
                 .as_bool();
                 let _ = ReleaseDC(None, screen_dc);
+                let _ = windows::Win32::Graphics::Gdi::GdiFlush();
                 res
             };
             if ok {
@@ -466,7 +467,7 @@ impl ScreenBridge {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
-        let (tx, _) = broadcast::channel::<Bytes>(16);
+        let (tx, _) = broadcast::channel::<Bytes>(32);
         let last_keyframes: Arc<Mutex<HashMap<u64, Bytes>>> = Arc::new(Mutex::new(HashMap::new()));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let tx_bg = tx.clone();
@@ -489,7 +490,7 @@ impl ScreenBridge {
                         };
                         let Ok((stream, _)) = accepted else { break };
                         let _ = stream.set_nodelay(true);
-                        let mut rx = tx_bg.subscribe();
+                        let tx_sub = tx_bg.clone();
                         let kf_slot = kf_bg.clone();
                         let tok = expected_token.clone();
                         tokio::spawn(async move {
@@ -519,6 +520,7 @@ impl ScreenBridge {
                             if !authorized {
                                 return;
                             }
+                            let mut rx = tx_sub.subscribe();
                             let cached: Vec<Bytes> = kf_slot
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -530,14 +532,35 @@ impl ScreenBridge {
                                     return;
                                 }
                             }
+                            let mut synced_streams: std::collections::HashSet<u64> =
+                                std::collections::HashSet::new();
+                            let mut need_kf_resync = false;
                             loop {
                                 match rx.recv().await {
                                     Ok(frame) => {
+                                        if frame.len() >= 9 {
+                                            let is_kf = (frame[0] & 1) != 0;
+                                            let sid = u64::from_be_bytes(
+                                                frame[1..9].try_into().unwrap(),
+                                            );
+                                            if need_kf_resync {
+                                                synced_streams.clear();
+                                                need_kf_resync = false;
+                                            }
+                                            if is_kf {
+                                                synced_streams.insert(sid);
+                                            } else if !synced_streams.contains(&sid) {
+                                                continue;
+                                            }
+                                        }
                                         if ws.send(WsMessage::Binary(frame)).await.is_err() {
                                             break;
                                         }
                                     }
-                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                                        need_kf_resync = true;
+                                        continue;
+                                    }
                                     Err(broadcast::error::RecvError::Closed) => break,
                                 }
                             }
@@ -704,8 +727,9 @@ impl ScreenSharer {
                 return Err(e);
             }
             Err(_) => {
+                // Detach hung worker instead of blocking the GUI thread indefinitely.
                 running.store(false, Ordering::Relaxed);
-                let _ = worker.join();
+                drop(worker);
                 return Err(anyhow!("Таймаут инициализации видеокодека"));
             }
         }
@@ -718,14 +742,20 @@ impl ScreenSharer {
                 .name("duolink-screen-audio".into())
                 .spawn(move || {
                     // WASAPI activation can fail transiently (device change,
-                    // audio-service restart). Retry with backoff instead of
-                    // silently streaming no audio for the rest of the share.
+                    // audio-service restart). Retry with interruptible backoff.
                     let mut delay = Duration::from_millis(500);
                     while r_a.load(Ordering::Relaxed) {
+                        let started = Instant::now();
                         match run_screen_audio_loop(mesh_a.clone(), call_hash, r_a.clone(), v_a.clone()) {
                             Ok(()) => break,
                             Err(_) if r_a.load(Ordering::Relaxed) => {
-                                std::thread::sleep(delay);
+                                if started.elapsed() >= Duration::from_secs(5) {
+                                    delay = Duration::from_millis(500);
+                                }
+                                let deadline = Instant::now() + delay;
+                                while r_a.load(Ordering::Relaxed) && Instant::now() < deadline {
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
                                 delay = (delay * 2).min(Duration::from_secs(5));
                             }
                             Err(_) => break,
@@ -1084,6 +1114,7 @@ impl GdiCapture {
                     anyhow!("CreateDIBSection failed: {e}")
                 })?;
             if bits.is_null() {
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(bitmap.into());
                 let _ = DeleteDC(mem_dc);
                 return Err(anyhow!("CreateDIBSection returned null buffer"));
             }
@@ -1100,7 +1131,7 @@ impl GdiCapture {
     }
 
     fn capture_rect(&self, left: i32, top: i32) -> bool {
-        use windows::Win32::Graphics::Gdi::{BitBlt, CAPTUREBLT, GetDC, ReleaseDC, SRCCOPY};
+        use windows::Win32::Graphics::Gdi::{BitBlt, CAPTUREBLT, GdiFlush, GetDC, ReleaseDC, SRCCOPY};
         unsafe {
             let screen_dc = GetDC(None);
             let ok = BitBlt(
@@ -1116,15 +1147,24 @@ impl GdiCapture {
             )
             .is_ok();
             let _ = ReleaseDC(None, screen_dc);
+            if ok {
+                let _ = GdiFlush();
+            }
             ok
         }
     }
 
     fn capture_window(&self, hwnd: windows::Win32::Foundation::HWND, rect_left: i32, rect_top: i32) -> bool {
-        use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+        use windows::Win32::{
+            Graphics::Gdi::GdiFlush,
+            Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
+        };
         // PW_RENDERFULLCONTENT (0x00000002) captures DirectX/OpenGL/Chrome/WebView2 windows cleanly.
         let ok = unsafe { PrintWindow(hwnd, self.mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool() };
         if ok {
+            unsafe {
+                let _ = GdiFlush();
+            }
             true
         } else {
             self.capture_rect(rect_left, rect_top)
@@ -1213,7 +1253,7 @@ impl CursorOverlay {
             }
 
             let len = (Self::SIZE as usize) * (Self::SIZE as usize) * 4;
-            let buf_mut = std::slice::from_raw_parts_mut(scratch.bits as *mut u8, len);
+            let buf_mut = std::slice::from_raw_parts_mut(scratch.bits, len);
 
             // Pass 1: draw cursor on solid black background.
             buf_mut.fill(0x00);
@@ -1386,6 +1426,10 @@ impl H264Encoder {
             System::Com::CoTaskMemFree,
         };
 
+        let in_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_NV12,
+        };
         let out_info = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: MFVideoFormat_H264,
@@ -1396,29 +1440,29 @@ impl H264Encoder {
             MFTEnumEx(
                 MFT_CATEGORY_VIDEO_ENCODER,
                 MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-                None,
+                Some(&in_info),
                 Some(&out_info),
                 &mut activates,
                 &mut count,
             )
             .context("MFTEnumEx H.264 failed")?;
         }
-        let mut found: Option<IMFTransform> = None;
+        let mut candidates: Vec<IMFTransform> = Vec::new();
         if count > 0 && !activates.is_null() {
             let slice = unsafe { std::slice::from_raw_parts_mut(activates, count as usize) };
             for act_slot in slice.iter_mut() {
                 if let Some(act) = act_slot.take() {
-                    if found.is_none()
-                        && let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() }
-                    {
-                        found = Some(mft);
+                    if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
+                        candidates.push(mft);
                     }
                     drop(act);
                 }
             }
             unsafe { CoTaskMemFree(Some(activates as *const _)) };
         }
-        let mft = found.context("В Windows не найден H.264 Media Foundation кодек")?;
+        if candidates.is_empty() {
+            return Err(anyhow!("В Windows не найден H.264 Media Foundation кодек"));
+        }
 
         // High-clarity Discord-grade bitrate with Peak-Constrained VBR + AIMD congestion adaptation.
         let bitrate = if out_h >= 1000 && fps >= 50 {
@@ -1430,57 +1474,65 @@ impl H264Encoder {
         } else {
             3_000_000
         };
-
-        // Configure low-latency (0 B-frames, Peak-Constrained VBR, 4s GOP, fast real-time preset)
-        // BEFORE SetOutputType so MS H.264 MFT emits clean sharp frames with zero startup buffering.
-        unsafe { Self::configure_codec_api(&mft, fps, bitrate) };
         let pack_u64 = |hi: u32, lo: u32| ((hi as u64) << 32) | (lo as u64);
 
-        unsafe {
-            let out_type: IMFMediaType = MFCreateMediaType()?;
-            out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-            out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-            out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h))?;
-            out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
-            // High profile (100, CABAC) yields ~20% sharper picture at the same bitrate;
-            // gracefully fall back to Main (77) and Baseline (66).
-            out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 100)?;
-            if mft.SetOutputType(0, &out_type, 0).is_err() {
-                out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 77)?;
-                if mft.SetOutputType(0, &out_type, 0).is_err() {
-                    out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 66)?;
-                    mft.SetOutputType(0, &out_type, 0)
-                        .context("H.264 SetOutputType failed")?;
-                }
+        let mut last_err: Option<anyhow::Error> = None;
+        for mft in candidates {
+            let init_one = unsafe {
+                (|| -> Result<Self> {
+                    Self::configure_codec_api(&mft, fps, bitrate);
+
+                    let out_type: IMFMediaType = MFCreateMediaType()?;
+                    out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                    out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                    out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+                    out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                    out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h))?;
+                    out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
+                    // High profile (100, CABAC) yields ~20% sharper picture at the same bitrate;
+                    // gracefully fall back to Main (77) and Baseline (66).
+                    out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 100)?;
+                    if mft.SetOutputType(0, &out_type, 0).is_err() {
+                        out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 77)?;
+                        if mft.SetOutputType(0, &out_type, 0).is_err() {
+                            out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 66)?;
+                            mft.SetOutputType(0, &out_type, 0)
+                                .context("H.264 SetOutputType failed")?;
+                        }
+                    }
+
+                    let in_type: IMFMediaType = MFCreateMediaType()?;
+                    in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                    in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+                    in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                    in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h))?;
+                    in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
+                    mft.SetInputType(0, &in_type, 0)
+                        .context("H.264 SetInputType(NV12) failed")?;
+
+                    mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+                    mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+
+                    let info = mft.GetOutputStreamInfo(0)?;
+                    let alloc_output = (info.dwFlags & 0x100) == 0;
+                    Ok(Self {
+                        mft,
+                        out_w,
+                        out_h,
+                        fps,
+                        target_bitrate: bitrate,
+                        alloc_output,
+                        out_buf_size: info.cbSize.max(512 * 1024),
+                        cached_sps_pps: None,
+                    })
+                })()
+            };
+            match init_one {
+                Ok(enc) => return Ok(enc),
+                Err(e) => last_err = Some(e),
             }
-
-            let in_type: IMFMediaType = MFCreateMediaType()?;
-            in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-            in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(out_w, out_h))?;
-            in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
-            mft.SetInputType(0, &in_type, 0)
-                .context("H.264 SetInputType(NV12) failed")?;
-
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-
-            let info = mft.GetOutputStreamInfo(0)?;
-            let alloc_output = (info.dwFlags & 0x100) == 0;
-            Ok(Self {
-                mft,
-                out_w,
-                out_h,
-                fps,
-                target_bitrate: bitrate,
-                alloc_output,
-                out_buf_size: info.cbSize.max(512 * 1024),
-                cached_sps_pps: None,
-            })
         }
+        Err(last_err.unwrap_or_else(|| anyhow!("Не удалось инициализировать H.264 кодек")))
     }
 
     unsafe fn configure_codec_api(
@@ -1589,11 +1641,12 @@ impl H264Encoder {
 
     fn collect_output(&mut self) -> Result<Vec<(Vec<u8>, bool)>> {
         use windows::Win32::Media::MediaFoundation::{
-            MF_E_TRANSFORM_NEED_MORE_INPUT, MFT_OUTPUT_DATA_BUFFER, MFCreateMemoryBuffer,
-            MFCreateSample,
+            MF_E_BUFFERTOOSMALL, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+            MFT_OUTPUT_DATA_BUFFER, MFCreateMemoryBuffer, MFCreateSample,
         };
 
         let mut out = Vec::new();
+        let mut retries = 0u32;
         unsafe {
             loop {
                 let out_sample = if self.alloc_output {
@@ -1617,6 +1670,7 @@ impl H264Encoder {
                 let _ = std::mem::ManuallyDrop::into_inner(out_buf.pEvents);
                 match hr {
                     Ok(()) => {
+                        retries = 0;
                         if let Some(s) = got_sample
                             && let Ok(buf) = s.ConvertToContiguousBuffer()
                         {
@@ -1637,6 +1691,20 @@ impl H264Encoder {
                         }
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE && retries < 2 => {
+                        retries += 1;
+                        if let Ok(new_type) = self.mft.GetOutputAvailableType(0, 0) {
+                            let _ = self.mft.SetOutputType(0, &new_type, 0);
+                        }
+                        if let Ok(info) = self.mft.GetOutputStreamInfo(0) {
+                            self.alloc_output = (info.dwFlags & 0x100) == 0;
+                            self.out_buf_size = info.cbSize.max(self.out_buf_size);
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_BUFFERTOOSMALL && retries < 2 => {
+                        retries += 1;
+                        self.out_buf_size = self.out_buf_size.saturating_mul(2).min(4 * 1024 * 1024);
+                    }
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -1678,7 +1746,7 @@ fn run_share_loop(
     use windows::Win32::{
         Foundation::{HWND, RECT},
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
+            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::{
                 D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
                 D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
@@ -1687,13 +1755,13 @@ fn run_share_loop(
             },
             Dxgi::{
                 Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB},
-                DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput1,
-                IDXGIOutputDuplication,
+                CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+                IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
             },
         },
         Media::MediaFoundation::{MF_VERSION, MFShutdown, MFStartup, MFSTARTUP_NOSOCKET},
         System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
-        UI::WindowsAndMessaging::{GetWindowRect, IsWindow},
+        UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow},
     };
     use windows::core::Interface;
 
@@ -1750,11 +1818,36 @@ fn run_share_loop(
         fn create_dxgi(mon: MonitorInfo) -> Option<DxgiState> {
             (|| -> Result<DxgiState> {
                 unsafe {
+                    // Enumerate all DXGI adapters (supports hybrid/Optimus & multi-GPU rigs)
+                    // to match the exact HMONITOR and create the D3D11 device on its owning GPU.
+                    let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+                    let mut matched: Option<(IDXGIAdapter, IDXGIOutput1)> = None;
+                    let mut ad_idx = 0u32;
+                    while let Ok(adapter1) = factory.EnumAdapters1(ad_idx) {
+                        let mut out_idx = 0u32;
+                        while let Ok(out) = adapter1.EnumOutputs(out_idx) {
+                            if let Ok(desc) = out.GetDesc()
+                                && (desc.Monitor.0 as isize) == mon.hmon
+                                && let Ok(out1) = out.cast::<IDXGIOutput1>()
+                            {
+                                let base: IDXGIAdapter = adapter1.cast()?;
+                                matched = Some((base, out1));
+                                break;
+                            }
+                            out_idx += 1;
+                        }
+                        if matched.is_some() {
+                            break;
+                        }
+                        ad_idx += 1;
+                    }
+                    let (adapter, output1) =
+                        matched.context("DXGI output for monitor not found")?;
                     let mut device: Option<ID3D11Device> = None;
                     let mut context: Option<ID3D11DeviceContext> = None;
                     D3D11CreateDevice(
-                        None,
-                        D3D_DRIVER_TYPE_HARDWARE,
+                        Some(&adapter),
+                        D3D_DRIVER_TYPE_UNKNOWN,
                         windows::Win32::Foundation::HMODULE::default(),
                         D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                         Some(&[D3D_FEATURE_LEVEL_11_0]),
@@ -1765,22 +1858,6 @@ fn run_share_loop(
                     )?;
                     let device = device.context("D3D11 device")?;
                     let context = context.context("D3D11 context")?;
-                    let dxgi_dev: IDXGIDevice = device.cast()?;
-                    let adapter = dxgi_dev.GetAdapter()?;
-                    // Match exact HMONITOR instead of assuming GDI enum order == DXGI output order.
-                    let mut matched_output = None;
-                    let mut out_idx = 0u32;
-                    while let Ok(out) = adapter.EnumOutputs(out_idx) {
-                        if let Ok(desc) = out.GetDesc()
-                            && (desc.Monitor.0 as isize) == mon.hmon
-                        {
-                            matched_output = Some(out);
-                            break;
-                        }
-                        out_idx += 1;
-                    }
-                    let output = matched_output.context("DXGI output for monitor not found")?;
-                    let output1: IDXGIOutput1 = output.cast()?;
                     let dupl = output1.DuplicateOutput(&device)?;
                     Ok(DxgiState {
                         device,
@@ -1793,6 +1870,7 @@ fn run_share_loop(
             .ok()
         }
         let mut dxgi: Option<DxgiState> = monitor_info.and_then(create_dxgi);
+        let mut hdr_fallback = false;
         // DXGI can be lost on UAC, resolution changes and driver resets. Retry
         // instead of degrading to the slow GDI path for the rest of the share.
         let mut dxgi_retry_at = Instant::now() + Duration::from_secs(2);
@@ -1825,36 +1903,38 @@ fn run_share_loop(
                 if !IsWindow(Some(hwnd)).as_bool() {
                     break;
                 }
-                let mut rect = RECT::default();
-                if GetWindowRect(hwnd, &mut rect).is_ok() {
-                    let w = (rect.right - rect.left).max(2);
-                    let h = (rect.bottom - rect.top).max(2);
-                    if gdi
-                        .as_ref()
-                        .is_none_or(|g| g.width != w || g.height != h)
-                    {
-                        gdi = GdiCapture::new(w, h).ok();
-                    }
-                    if let Some(ref g) = gdi
-                        && g.capture_window(hwnd, rect.left, rect.top)
-                    {
-                        bgra_to_nv12(
-                            g.as_slice(),
-                            (g.width as usize) * 4,
-                            g.width as usize,
-                            g.height as usize,
-                            &mut nv12_buf,
-                            out_w as usize,
-                            out_h as usize,
-                        );
-                        cap_origin = (rect.left, rect.top);
-                        cap_size = (g.width, g.height);
-                        captured_new = true;
-                        have_frame = true;
+                if !IsIconic(hwnd).as_bool() {
+                    let mut rect = RECT::default();
+                    if GetWindowRect(hwnd, &mut rect).is_ok() {
+                        let w = (rect.right - rect.left).max(2);
+                        let h = (rect.bottom - rect.top).max(2);
+                        if gdi
+                            .as_ref()
+                            .is_none_or(|g| g.width != w || g.height != h)
+                        {
+                            gdi = GdiCapture::new(w, h).ok();
+                        }
+                        if let Some(ref g) = gdi
+                            && g.capture_window(hwnd, rect.left, rect.top)
+                        {
+                            bgra_to_nv12(
+                                g.as_slice(),
+                                (g.width as usize) * 4,
+                                g.width as usize,
+                                g.height as usize,
+                                &mut nv12_buf,
+                                out_w as usize,
+                                out_h as usize,
+                            );
+                            cap_origin = (rect.left, rect.top);
+                            cap_size = (g.width, g.height);
+                            captured_new = true;
+                            have_frame = true;
+                        }
                     }
                 }
             } else if let Some(mon) = monitor_info {
-                if dxgi.is_none() && Instant::now() >= dxgi_retry_at {
+                if dxgi.is_none() && !hdr_fallback && Instant::now() >= dxgi_retry_at {
                     dxgi = create_dxgi(mon);
                     dxgi_retry_at = Instant::now() + Duration::from_secs(2);
                 }
@@ -1873,12 +1953,14 @@ fn run_share_loop(
                                 if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
                                     && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
                                 {
-                                    // HDR desktop (FP16 / R10G10B10A2): fall back to GDI tonemapped capture.
+                                    // HDR desktop (FP16 / R10G10B10A2): latch GDI tonemapped capture
+                                    // instead of recreating D3D11 every 2 seconds.
                                     hdr_mismatch = true;
                                 } else {
                                     if d.staging.as_ref().is_none_or(|(_, sw, sh)| {
                                         *sw != desc.Width || *sh != desc.Height
                                     }) {
+                                        d.staging = None;
                                         let mut sdesc = desc;
                                         sdesc.Usage = D3D11_USAGE_STAGING;
                                         sdesc.BindFlags = 0;
@@ -1902,24 +1984,27 @@ fn run_share_loop(
                                             .is_ok()
                                         {
                                             let pitch = mapped.RowPitch as usize;
-                                            let bytes = std::slice::from_raw_parts(
-                                                mapped.pData as *const u8,
-                                                pitch * sh as usize,
-                                            );
-                                            bgra_to_nv12(
-                                                bytes,
-                                                pitch,
-                                                sw as usize,
-                                                sh as usize,
-                                                &mut nv12_buf,
-                                                out_w as usize,
-                                                out_h as usize,
-                                            );
+                                            if !mapped.pData.is_null() && pitch >= (sw as usize) * 4
+                                            {
+                                                let bytes = std::slice::from_raw_parts(
+                                                    mapped.pData as *const u8,
+                                                    pitch * sh as usize,
+                                                );
+                                                bgra_to_nv12(
+                                                    bytes,
+                                                    pitch,
+                                                    sw as usize,
+                                                    sh as usize,
+                                                    &mut nv12_buf,
+                                                    out_w as usize,
+                                                    out_h as usize,
+                                                );
+                                                cap_origin = (mon.left, mon.top);
+                                                cap_size = (sw as i32, sh as i32);
+                                                captured_new = true;
+                                                have_frame = true;
+                                            }
                                             d.context.Unmap(stex, 0);
-                                            cap_origin = (mon.left, mon.top);
-                                            cap_size = (sw as i32, sh as i32);
-                                            captured_new = true;
-                                            have_frame = true;
                                         }
                                     }
                                 }
@@ -1927,8 +2012,8 @@ fn run_share_loop(
                             let _ = d.dupl.ReleaseFrame();
                             if hdr_mismatch {
                                 dxgi = None;
+                                hdr_fallback = true;
                                 need_gdi = true;
-                                dxgi_retry_at = Instant::now() + Duration::from_secs(2);
                             }
                         }
                         Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
@@ -1983,7 +2068,7 @@ fn run_share_loop(
             // Cooldown forced keyframes to >= 750 ms so packet congestion never triggers an
             // IDR death-spiral (flooding 60 keyframes/sec into a saturated link).
             let kf_cooldown_ok = frame_id == 0 || last_kf_at.elapsed() >= Duration::from_millis(750);
-            let want_kf = periodic_kf || (kf_cooldown_ok && force_keyframe.swap(false, Ordering::Relaxed));
+            let want_kf = periodic_kf || (kf_cooldown_ok && force_keyframe.load(Ordering::Relaxed));
 
             // AIMD recovery: after 4 seconds with zero congestion drops, ramp bitrate back up.
             if cur_bitrate < target_bitrate
@@ -2027,6 +2112,7 @@ fn run_share_loop(
                         for (data, keyframe) in packets {
                             if keyframe {
                                 last_kf_at = Instant::now();
+                                force_keyframe.store(false, Ordering::Relaxed);
                             }
                             // Local preview for the sharer in the multi-stream grid.
                             if preview_enabled.load(Ordering::Relaxed) {
@@ -2208,6 +2294,15 @@ fn run_screen_audio_loop(
             )?;
             let capture: IAudioCaptureClient = client.GetService()?;
             client.Start()?;
+            struct StopGuard<'a>(&'a IAudioClient);
+            impl Drop for StopGuard<'_> {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = self.0.Stop();
+                    }
+                }
+            }
+            let _stop_guard = StopGuard(&client);
 
             let mut opus_enc = Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Audio)
                 .map_err(|e| anyhow!("opus screen-audio enc: {e:?}"))?;
@@ -2220,26 +2315,21 @@ fn run_screen_audio_loop(
 
             while running.load(Ordering::Relaxed) {
                 loop {
-                    let pkt_len = capture.GetNextPacketSize().unwrap_or(0);
+                    let pkt_len = capture.GetNextPacketSize()?;
                     if pkt_len == 0 {
                         break;
                     }
                     let mut ptr = std::ptr::null_mut();
                     let mut frames = 0u32;
                     let mut flags = 0u32;
-                    if capture
-                        .GetBuffer(&mut ptr, &mut frames, &mut flags, None, None)
-                        .is_err()
-                    {
-                        break;
-                    }
+                    capture.GetBuffer(&mut ptr, &mut frames, &mut flags, None, None)?;
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || ptr.is_null() {
                         pcm_accum.resize(pcm_accum.len() + frames as usize, 0);
                     } else {
                         let samples = std::slice::from_raw_parts(ptr as *const i16, frames as usize);
                         pcm_accum.extend_from_slice(samples);
                     }
-                    let _ = capture.ReleaseBuffer(frames);
+                    capture.ReleaseBuffer(frames)?;
                 }
 
                 while pcm_accum.len() >= 960 {
@@ -2257,14 +2347,13 @@ fn run_screen_audio_loop(
                             let targets = viewers.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             if !targets.is_empty() {
                                 mesh.send_screen_audio(&targets, call_hash, seq, encoded);
-                                seq = seq.wrapping_add(1);
                             }
                         }
                     }
+                    seq = seq.wrapping_add(1);
                 }
                 thread::sleep(Duration::from_millis(8));
             }
-            let _ = client.Stop();
             Ok(())
         })();
         if com_ok {

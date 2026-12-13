@@ -153,7 +153,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.cancel();
         if let Some(task) = self.task.take() {
-            let deadline = Instant::now() + Duration::from_millis(400);
+            let deadline = Instant::now() + Duration::from_secs(2);
             while !task.is_finished() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -490,7 +490,7 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
     if background_recording() {
         worker.fact("Xbox Game Bar", "Фоновая запись включена");
     }
-    let invite = Invite {
+    let mut invite = Invite {
         token,
         fingerprint: identity.fingerprint(),
         candidates: tunnel.candidates.clone(),
@@ -560,26 +560,19 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
         let mut index = 0;
         while index < knocks.len() {
             let knock = &mut knocks[index];
-            let mut request = None;
-            let mut failed = false;
-            for _ in 0..8 {
-                match knock.wire.poll::<Request>() {
-                    Ok(Some(msg)) => {
-                        request = Some(msg);
-                        break;
-                    }
-                    Ok(None) => break,
-                    Err(_) => {
-                        failed = true;
-                        break;
-                    }
-                }
-            }
+            let (request, failed) = match knock.wire.poll::<Request>() {
+                Ok(Some(msg)) => (Some(msg), false),
+                Ok(None) => (None, false),
+                Err(_) => (None, true),
+            };
             if request.is_none() && !failed && Instant::now() < knock.by {
                 index += 1;
                 continue;
             }
             let mut knock = knocks.swap_remove(index);
+            if failed || request.is_none() {
+                continue;
+            }
             match request {
                 Some(Request::Join {
                     token, name, lobby, controller_hotplug, fec: wanted, audio_opus, bitrate_restart, ..
@@ -781,9 +774,11 @@ fn host(worker: &Worker, commands: Receiver<Command>, data: PathBuf) -> Result<S
         // Reopens and new streams share one queue: Sunshine's "connected" has no guest ID.
         let now = Instant::now();
         // A router that answered UPnP/NAT-PMP after the code was shown updates
-        // the lobby's reachability line in place.
+        // the lobby's reachability line and refreshed invite candidates in place.
         if tunnel.refresh() {
             worker.fact("Доступ", reachability(&tunnel));
+            invite.candidates = tunnel.candidates.clone();
+            worker.emit(Event::Invite(invite.encode()));
         }
         if now >= next_bandwidth {
             next_bandwidth = now + SAMPLE_INTERVAL;
@@ -1283,6 +1278,9 @@ fn guest(
                 waiting_restart = true;
                 wire.send(&Request::RestartReady { closed_cleanly: exited.is_some_and(|status| status.success()) })?;
             } else if let Some(status) = exited {
+                if let Some(reason) = drain_closed(&mut wire) {
+                    return Ok(reason);
+                }
                 let _ = wire.send(&Request::Leave);
                 if status.success() && streaming {
                     return Ok("Поток закрыт.".into());
@@ -1311,14 +1309,28 @@ fn guest(
             "Хост не ответил."
         );
         if Instant::now() >= next_ping {
-            wire.send(&Request::Ping)?;
+            if let Err(error) = wire.send(&Request::Ping) {
+                if let Some(reason) = drain_closed(&mut wire) {
+                    return Ok(reason);
+                }
+                return Err(error);
+            }
             next_ping = Instant::now() + HEARTBEAT;
         }
         for _ in 0..8 {
-            match wire.poll::<Reply>().context("Связь с хостом закрыта.")? {
+            let reply = match wire.poll::<Reply>() {
+                Ok(reply) => reply,
+                Err(error) => {
+                    if let Some(reason) = drain_closed(&mut wire) {
+                        return Ok(reason);
+                    }
+                    return Err(error).context("Связь с хостом закрыта.");
+                }
+            };
+            match reply {
                 Some(Reply::Pending) => worker.status("Ждём, пока хост разрешит…"),
                 Some(Reply::Preparing) => {
-                    by = Instant::now() + START_TIMEOUT + SILENCE;
+                    by = Instant::now() + START_TIMEOUT * 2 + SILENCE;
                     worker.status("Хост разрешил. Запускаем…");
                 }
                 Some(Reply::Ready {

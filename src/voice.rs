@@ -675,15 +675,33 @@ impl PeerAudio {
     fn push(&mut self, seq: u32, data: Vec<u8>) {
         if let Some(expected) = self.next_seq {
             let diff = seq.wrapping_sub(expected) as i32;
-            if diff < -4 {
+            if diff < 0 {
                 return;
+            }
+            if diff > 20 {
+                self.queue.clear();
+                self.next_seq = Some(seq);
             }
         }
         self.queue.insert(seq, data);
         while self.queue.len() > 7 {
-            if let Some(&first_key) = self.queue.keys().next() {
+            let oldest = if let Some(expected) = self.next_seq {
+                self.queue
+                    .keys()
+                    .copied()
+                    .min_by_key(|k| k.wrapping_sub(expected) as i32)
+            } else {
+                self.queue.keys().next().copied()
+            };
+            if let Some(first_key) = oldest {
                 self.queue.remove(&first_key);
-                self.next_seq = Some(first_key.wrapping_add(1));
+                let next = first_key.wrapping_add(1);
+                if self
+                    .next_seq
+                    .is_none_or(|cur| (next.wrapping_sub(cur) as i32) > 0)
+                {
+                    self.next_seq = Some(next);
+                }
             }
         }
         self.last_active = Instant::now();
@@ -811,22 +829,32 @@ impl VoiceEngine {
                     .get(&from)
                     .copied()
                     .unwrap_or(guard.screen_volume);
-                let entry = guard.screen_audio.entry(from).or_insert_with(|| {
-                    let mut sa = PeerAudio::new().expect("Opus decoder");
-                    sa.volume = screen_vol;
-                    sa
-                });
+                let entry = match guard.screen_audio.entry(from) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let Some(mut sa) = PeerAudio::new() else {
+                            return;
+                        };
+                        sa.volume = screen_vol;
+                        e.insert(sa)
+                    }
+                };
                 entry.volume = screen_vol;
                 entry.push(seq, data.to_vec());
             } else {
                 let vol = guard.peer_volumes.get(&from).copied().unwrap_or(1.0);
                 let muted = guard.peer_mutes.contains(&from);
-                let entry = guard.peer_audio.entry(from).or_insert_with(|| {
-                    let mut pa = PeerAudio::new().expect("Opus decoder");
-                    pa.volume = vol;
-                    pa.muted = muted;
-                    pa
-                });
+                let entry = match guard.peer_audio.entry(from) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let Some(mut pa) = PeerAudio::new() else {
+                            return;
+                        };
+                        pa.volume = vol;
+                        pa.muted = muted;
+                        e.insert(pa)
+                    }
+                };
                 entry.volume = vol;
                 entry.muted = muted;
                 entry.push(seq, data.to_vec());
@@ -866,6 +894,9 @@ impl VoiceEngine {
 
     pub fn set_peers(&self, peers: Vec<[u8; 32]>) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let active: HashSet<[u8; 32]> = peers.iter().copied().collect();
+        s.peer_audio.retain(|k, _| active.contains(k));
+        s.screen_audio.retain(|k, _| active.contains(k));
         s.peers = peers;
     }
 
@@ -874,10 +905,23 @@ impl VoiceEngine {
     }
 
     pub fn set_deafened(&self, deafened: bool) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .deafened = deafened;
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.deafened = deafened;
+        if deafened {
+            s.far_ref.clear();
+            for pa in s.peer_audio.values_mut() {
+                pa.queue.clear();
+                pa.primed = false;
+                pa.next_seq = None;
+                pa.speaking = false;
+            }
+            for sa in s.screen_audio.values_mut() {
+                sa.queue.clear();
+                sa.primed = false;
+                sa.next_seq = None;
+                sa.speaking = false;
+            }
+        }
     }
 
     pub fn set_ptt_pressed(&self, pressed: bool) {
@@ -1200,8 +1244,17 @@ fn run_mic_test(
             let mut opus_buf = [0u8; 512];
             let mut dec_pcm = [0u16; FRAME_20MS];
             let zero_far = [0.0f32; FRAME_10MS];
+            let default_cap_changed = Arc::new(AtomicBool::new(false));
+            let default_ren_changed = Arc::new(AtomicBool::new(false));
+            let _watcher = VoiceDeviceWatcherGuard::register(
+                &enumerator,
+                Some(default_cap_changed.clone()),
+                Some(default_ren_changed.clone()),
+            );
 
             while running.load(Ordering::Relaxed) {
+                default_cap_changed.store(false, Ordering::Release);
+                default_ren_changed.store(false, Ordering::Release);
                 let (in_id, out_id) = {
                     let p = prefs_arc.lock().unwrap_or_else(|e| e.into_inner());
                     (p.input_id.clone(), p.output_id.clone())
@@ -1277,14 +1330,18 @@ fn run_mic_test(
                 let mut accum = Vec::<f32>::with_capacity(FRAME_20MS * 2);
                 let mut pcm_20ms = Vec::<u16>::with_capacity(FRAME_20MS);
 
-                while running.load(Ordering::Relaxed) {
+                'session: while running.load(Ordering::Relaxed) {
                     let cur_prefs = prefs_arc.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if cur_prefs.input_id != in_id || cur_prefs.output_id != out_id {
-                        break;
+                    if cur_prefs.input_id != in_id
+                        || cur_prefs.output_id != out_id
+                        || (in_id.is_empty() && default_cap_changed.load(Ordering::Acquire))
+                        || (out_id.is_empty() && default_ren_changed.load(Ordering::Acquire))
+                    {
+                        break 'session;
                     }
                     let mut pkt_frames = match capture.GetNextPacketSize() {
                         Ok(n) => n,
-                        Err(_) => break,
+                        Err(_) => break 'session,
                     };
                     if pkt_frames == 0 {
                         thread::sleep(Duration::from_millis(4));
@@ -1298,7 +1355,7 @@ fn run_mic_test(
                             .GetBuffer(&mut ptr, &mut frames, &mut flags, None, None)
                             .is_err()
                         {
-                            break;
+                            break 'session;
                         }
                         if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || ptr.is_null() {
                             accum.resize(accum.len() + frames as usize, 0.0);
@@ -1325,20 +1382,25 @@ fn run_mic_test(
                                 pcm_20ms.push(((s.clamp(-1.0, 1.0) * 32767.0) as i16) as u16);
                             }
                             if pcm_20ms.len() >= FRAME_20MS {
-                                if let Ok(n) =
-                                    encoder.encode_to_slice(&pcm_20ms[..FRAME_20MS], &mut opus_buf)
-                                    && n > 0
-                                    && decoder
-                                        .decode_to_slice(&opus_buf[..n], &mut dec_pcm, false)
-                                        .is_ok()
-                                {
+                                let encoded_ok = encoder
+                                    .encode_to_slice(&pcm_20ms[..FRAME_20MS], &mut opus_buf)
+                                    .ok()
+                                    .filter(|&n| n > 0)
+                                    .is_some_and(|n| {
+                                        decoder
+                                            .decode_to_slice(&opus_buf[..n], &mut dec_pcm, false)
+                                            .is_ok()
+                                    });
+                                pcm_20ms.clear();
+                                if encoded_ok {
                                     let Ok(pad) = ren_client.GetCurrentPadding() else {
-                                        break;
+                                        break 'session;
                                     };
                                     let free = (buf_frames as usize).saturating_sub(pad as usize);
-                                    if free >= FRAME_20MS
-                                        && let Ok(rptr) = render.GetBuffer(FRAME_20MS as u32)
-                                    {
+                                    if free >= FRAME_20MS {
+                                        let Ok(rptr) = render.GetBuffer(FRAME_20MS as u32) else {
+                                            break 'session;
+                                        };
                                         let out = std::slice::from_raw_parts_mut(
                                             rptr as *mut f32,
                                             FRAME_20MS * 2,
@@ -1348,13 +1410,17 @@ fn run_mic_test(
                                             out[i * 2] = v;
                                             out[i * 2 + 1] = v;
                                         }
-                                        let _ = render.ReleaseBuffer(FRAME_20MS as u32, 0);
+                                        if render.ReleaseBuffer(FRAME_20MS as u32, 0).is_err() {
+                                            break 'session;
+                                        }
                                     }
                                 }
-                                pcm_20ms.clear();
                             }
                         }
-                        pkt_frames = capture.GetNextPacketSize().unwrap_or(0);
+                        pkt_frames = match capture.GetNextPacketSize() {
+                            Ok(n) => n,
+                            Err(_) => break 'session,
+                        };
                     }
                 }
                 let _ = cap_client.Stop();
@@ -1422,8 +1488,15 @@ fn run_capture(
             let mut dsp = MicProcessor::new();
             let mut opus_buf = [0u8; 512];
             let mut seq = 0u32;
+            let default_cap_changed = Arc::new(AtomicBool::new(false));
+            let _watcher = VoiceDeviceWatcherGuard::register(
+                &enumerator,
+                Some(default_cap_changed.clone()),
+                None,
+            );
 
             while running.load(Ordering::Relaxed) {
+                default_cap_changed.store(false, Ordering::Release);
                 let active_id = state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1476,20 +1549,21 @@ fn run_capture(
                 let mut accum = Vec::<f32>::with_capacity(FRAME_20MS * 2);
                 let mut pcm_20ms = Vec::<u16>::with_capacity(FRAME_20MS);
 
-                while running.load(Ordering::Relaxed) {
+                'cap_session: while running.load(Ordering::Relaxed) {
                     if state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .prefs
                         .input_id
                         != active_id
+                        || (active_id.is_empty() && default_cap_changed.load(Ordering::Acquire))
                     {
-                        break;
+                        break 'cap_session;
                     }
 
                     let mut pkt_frames = match capture.GetNextPacketSize() {
                         Ok(n) => n,
-                        Err(_) => break,
+                        Err(_) => break 'cap_session,
                     };
                     if pkt_frames == 0 {
                         thread::sleep(Duration::from_millis(4));
@@ -1503,7 +1577,7 @@ fn run_capture(
                             .GetBuffer(&mut ptr, &mut frames, &mut flags, None, None)
                             .is_err()
                         {
-                            break;
+                            break 'cap_session;
                         }
                         if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || ptr.is_null() {
                             accum.resize(accum.len() + frames as usize, 0.0);
@@ -1561,7 +1635,10 @@ fn run_capture(
                                 pcm_20ms.clear();
                             }
                         }
-                        pkt_frames = capture.GetNextPacketSize().unwrap_or(0);
+                        pkt_frames = match capture.GetNextPacketSize() {
+                            Ok(n) => n,
+                            Err(_) => break 'cap_session,
+                        };
                     }
                 }
                 let _ = client.Stop();
@@ -1613,8 +1690,15 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
 
             let mut mix = [0.0f32; FRAME_20MS];
             let mut peer_buf = [0.0f32; FRAME_20MS];
+            let default_ren_changed = Arc::new(AtomicBool::new(false));
+            let _watcher = VoiceDeviceWatcherGuard::register(
+                &enumerator,
+                None,
+                Some(default_ren_changed.clone()),
+            );
 
             while running.load(Ordering::Relaxed) {
+                default_ren_changed.store(false, Ordering::Release);
                 let active_id = state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1673,6 +1757,7 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                         .prefs
                         .output_id
                         != active_id
+                        || (active_id.is_empty() && default_ren_changed.load(Ordering::Acquire))
                     {
                         break;
                     }
@@ -1700,6 +1785,16 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                                     }
                                 }
                             }
+                        }
+                        // Feed ONLY peer voice (not screen-share game/video audio) into the AEC
+                        // far-end reference so watching a loud stream never mutes the local mic.
+                        for chunk in mix.as_chunks::<FRAME_10MS>().0 {
+                            if s.far_ref.len() >= 8 {
+                                s.far_ref.pop_front();
+                            }
+                            s.far_ref.push_back(*chunk);
+                        }
+                        if !s.deafened {
                             for sa in s.screen_audio.values_mut() {
                                 if sa.pop_20ms(&mut peer_buf) {
                                     any = true;
@@ -1708,12 +1803,6 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                                     }
                                 }
                             }
-                        }
-                        for chunk in mix.as_chunks::<FRAME_10MS>().0 {
-                            if s.far_ref.len() >= 8 {
-                                s.far_ref.pop_front();
-                            }
-                            s.far_ref.push_back(*chunk);
                         }
                     }
 
@@ -1747,9 +1836,109 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
     }
 }
 
+#[windows::core::implement(windows::Win32::Media::Audio::IMMNotificationClient)]
+struct VoiceDeviceWatcher {
+    cap_changed: Option<Arc<AtomicBool>>,
+    ren_changed: Option<Arc<AtomicBool>>,
+}
+
+impl windows::Win32::Media::Audio::IMMNotificationClient_Impl for VoiceDeviceWatcher_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        _: &windows::core::PCWSTR,
+        _: windows::Win32::Media::Audio::DEVICE_STATE,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: windows::Win32::Media::Audio::EDataFlow,
+        role: windows::Win32::Media::Audio::ERole,
+        _: &windows::core::PCWSTR,
+    ) -> windows::core::Result<()> {
+        use windows::Win32::Media::Audio::{eCapture, eCommunications, eConsole, eRender};
+        if flow == eCapture
+            && (role == eCommunications || role == eConsole)
+            && let Some(ref f) = self.cap_changed
+        {
+            f.store(true, Ordering::Release);
+        }
+        if flow == eRender
+            && (role == eConsole || role == eCommunications)
+            && let Some(ref f) = self.ren_changed
+        {
+            f.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(
+        &self,
+        _: &windows::core::PCWSTR,
+        _: &windows::Win32::Foundation::PROPERTYKEY,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+struct VoiceDeviceWatcherGuard {
+    enumerator: windows::Win32::Media::Audio::IMMDeviceEnumerator,
+    client: windows::Win32::Media::Audio::IMMNotificationClient,
+    registered: bool,
+}
+
+impl VoiceDeviceWatcherGuard {
+    fn register(
+        enumerator: &windows::Win32::Media::Audio::IMMDeviceEnumerator,
+        cap_changed: Option<Arc<AtomicBool>>,
+        ren_changed: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let client: windows::Win32::Media::Audio::IMMNotificationClient = VoiceDeviceWatcher {
+            cap_changed,
+            ren_changed,
+        }
+        .into();
+        let registered = unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }.is_ok();
+        Self {
+            enumerator: enumerator.clone(),
+            client,
+            registered,
+        }
+    }
+}
+
+impl Drop for VoiceDeviceWatcherGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            unsafe {
+                let _ = self
+                    .enumerator
+                    .UnregisterEndpointNotificationCallback(&self.client);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_audio_drops_late_packets_without_zombie_keys() {
+        let mut pa = PeerAudio::new().expect("opus decoder");
+        pa.push(10, vec![1, 2, 3]);
+        pa.push(11, vec![4, 5, 6]);
+        let mut out = [0.0f32; FRAME_20MS];
+        let _ = pa.pop_20ms(&mut out); // advances next_seq to 11
+        pa.push(9, vec![9, 9, 9]); // late packet behind next_seq must be dropped
+        assert!(!pa.queue.contains_key(&9));
+        assert_eq!(pa.next_seq, Some(11));
+    }
 
     #[test]
     fn mic_processor_suppresses_stationary_noise_and_echo() {

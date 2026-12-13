@@ -261,41 +261,6 @@ fn installed_exe() -> Result<PathBuf> {
     .join("DuoLink.exe"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn installer_recovers_a_missing_copy_and_keeps_an_equal_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("Programs/DuoLink/DuoLink.exe");
-        let source = std::env::current_exe().unwrap();
-        let version = file_version(&source).expect("test executable has a Windows version resource");
-        prepare_installed_copy(&source, &target).unwrap();
-        assert_eq!(file_version(&target), Some(version));
-
-        let original = fs::metadata(&target).unwrap().len();
-        fs::OpenOptions::new().append(true).open(&target).unwrap().write_all(b"trailer").unwrap();
-        prepare_installed_copy(&source, &target).unwrap();
-        assert_eq!(fs::metadata(&target).unwrap().len(), original + 7);
-
-        fs::write(&target, b"incomplete").unwrap();
-        prepare_installed_copy(&source, &target).unwrap();
-        assert_eq!(file_version(&target), Some(version));
-        assert_eq!(fs::metadata(&target).unwrap().len(), original);
-    }
-
-    #[test]
-    #[ignore = "requires the DuoLink firewall rules on this Windows installation"]
-    fn finds_active_firewall_rules_by_internal_name() {
-        let powershell = system_tool("WindowsPowerShell\\v1.0\\powershell.exe").unwrap();
-        let program = installed_exe().unwrap();
-        assert!(matches!(firewall_state(&powershell, &program), Firewall::Ready));
-        assert!(matches!(firewall_state(&powershell, &program.with_file_name("other.exe")), Firewall::Missing));
-    }
-}
-
 fn same_path(a: &Path, b: &Path) -> bool {
     let normalize = |p: &Path| {
         fs::canonicalize(p)
@@ -471,4 +436,39 @@ pub fn uninstall() -> Result<()> {
         .stderr(Stdio::null())
         .spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn installer_recovers_a_missing_copy_and_keeps_an_equal_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Programs/DuoLink/DuoLink.exe");
+        let source = std::env::current_exe().unwrap();
+        let version = file_version(&source).expect("test executable has a Windows version resource");
+        prepare_installed_copy(&source, &target).unwrap();
+        assert_eq!(file_version(&target), Some(version));
+
+        let original = fs::metadata(&target).unwrap().len();
+        fs::OpenOptions::new().append(true).open(&target).unwrap().write_all(b"trailer").unwrap();
+        prepare_installed_copy(&source, &target).unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().len(), original + 7);
+
+        fs::write(&target, b"incomplete").unwrap();
+        prepare_installed_copy(&source, &target).unwrap();
+        assert_eq!(file_version(&target), Some(version));
+        assert_eq!(fs::metadata(&target).unwrap().len(), original);
+    }
+
+    #[test]
+    #[ignore = "requires the DuoLink firewall rules on this Windows installation"]
+    fn finds_active_firewall_rules_by_internal_name() {
+        let powershell = system_tool("WindowsPowerShell\\v1.0\\powershell.exe").unwrap();
+        let program = installed_exe().unwrap();
+        assert!(matches!(firewall_state(&powershell, &program), Firewall::Ready));
+        assert!(matches!(firewall_state(&powershell, &program.with_file_name("other.exe")), Firewall::Missing));
+    }
 }

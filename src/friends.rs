@@ -457,16 +457,22 @@ pub fn is_rate_limited(error: &anyhow::Error) -> bool {
 }
 
 fn post(topic: &str, body: &str) -> Result<()> {
+    let mut last_error: Option<anyhow::Error> = None;
     for attempt in 0..3 {
         if attempt > 0 {
             thread::sleep(Duration::from_secs(2 * attempt));
         }
-        match infra::post(topic, body, "10").unwrap_or(0) {
-            200..=299 => return Ok(()),
-            429 => bail!("Лимит отправки исчерпан: у публичного сигнального сервиса 250 сообщений в сутки на IP. Попробуйте позже."),
-            400..=499 => bail!("Сервис отклонил сообщение."),
-            _ => {}
+        match infra::post(topic, body, "10") {
+            Ok(200..=299) => return Ok(()),
+            Ok(429) => bail!("Лимит отправки исчерпан: у публичного сигнального сервиса 250 сообщений в сутки на IP. Попробуйте позже."),
+            Ok(400..=499) => bail!("Сервис отклонил сообщение."),
+            Ok(_) => {}
+            Err(error) if is_rate_limited(&error) => return Err(error),
+            Err(error) => last_error = Some(error),
         }
+    }
+    if let Some(error) = last_error {
+        return Err(error);
     }
     bail!("Не удалось отправить сообщение.")
 }
@@ -502,26 +508,26 @@ pub fn announce(name: &str, public: &[u8; 32]) -> Result<()> {
 pub fn publish_nickname(name: &str, public: &[u8; 32]) -> Result<()> {
     let topic = directory_topic(name, tag_for(name, public));
     let envelope = URL_SAFE_NO_PAD.encode(public);
-    let mut last_status = 0u16;
     for attempt in 0..3 {
         if attempt > 0 {
             thread::sleep(Duration::from_secs(2 * attempt));
         }
         match infra::post(&topic, &envelope, "5") {
             Ok(status) if (200..=299).contains(&status) => return Ok(()),
-            Ok(status) if (500..=599).contains(&status) || status == 429 => last_status = status,
+            Ok(429) => {
+                bail!("Лимит отправки исчерпан: у публичного сигнального сервиса 250 сообщений в сутки на IP. Попробуйте позже.");
+            }
+            Ok(status) if (500..=599).contains(&status) => {}
             Ok(0) => {
                 if attempt == 2 {
                     bail!("Превышено время ожидания соединения или DNS.");
                 }
             }
             Ok(status) => bail!("HTTP {status}"),
+            Err(error) if is_rate_limited(&error) => return Err(error),
             Err(error) if attempt == 2 => return Err(error),
             Err(_) => {}
         }
-    }
-    if last_status == 429 {
-        bail!("Лимит отправки исчерпан: у публичного сигнального сервиса 250 сообщений в сутки на IP. Попробуйте позже.");
     }
     bail!("Сервис временно недоступен. Попробуйте позже.")
 }
@@ -686,15 +692,25 @@ fn outbox_path(data: &Path) -> PathBuf {
 }
 
 impl Outbox {
+    fn entry_alive(entry: &PendingMail, now: u64) -> bool {
+        let origin = if entry.created > 0 { entry.created } else { entry.due };
+        now.saturating_sub(origin) <= OUTBOX_TTL
+    }
+
     pub fn load(data: &Path) -> Self {
         let path = outbox_path(data);
         let mut outbox: Self = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let now = now();
-        outbox.entries.retain(|entry| entry.due.saturating_sub(OUTBOX_TTL) <= now);
+        outbox.prune(now());
         outbox
+    }
+
+    pub fn prune(&mut self, now: u64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| Self::entry_alive(entry, now));
+        self.entries.len() != before
     }
 
     pub fn save(&self, data: &Path) -> Result<()> {
@@ -705,18 +721,21 @@ impl Outbox {
     }
 
     /// Queues an envelope, replacing any pending one for the same recipient.
+    /// Delays the first outbox retry by 30 s so the immediate delivery attempt
+    /// finishes first instead of double-sending.
     pub fn push(&mut self, key: &[u8; 32], envelope: &str) {
         let key = URL_SAFE_NO_PAD.encode(key);
         self.entries.retain(|entry| entry.key != key);
         if self.entries.len() >= OUTBOX_MAX {
             self.entries.remove(0);
         }
+        let ts = now();
         self.entries.push(PendingMail {
             key,
             envelope: envelope.to_owned(),
             tries: 0,
-            due: 0,
-            created: now(),
+            due: ts.saturating_add(30),
+            created: ts,
         });
     }
 
@@ -728,7 +747,9 @@ impl Outbox {
 
     /// Returns the next due entry index without removing it.
     pub fn next_due(&self, now: u64) -> Option<usize> {
-        self.entries.iter().position(|entry| entry.due <= now)
+        self.entries
+            .iter()
+            .position(|entry| entry.due <= now && Self::entry_alive(entry, now))
     }
 
     /// Reschedules an entry after a failed attempt. The first retries are quick,
@@ -901,6 +922,29 @@ mod tests {
         assert_eq!(Book::load(dir.path()).find(&[8u8; 32]).unwrap().name, "friend");
         book.remove(&key);
         assert_eq!(Book::load(dir.path()).entries.len(), 1);
+    }
+
+    #[test]
+    fn outbox_prunes_expired_entries_and_delays_initial_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [7u8; 32];
+        let mut outbox = Outbox::default();
+        outbox.push(&key, "fresh");
+        let ts = now();
+        assert!(outbox.next_due(ts).is_none());
+        assert_eq!(outbox.next_due(ts + 31), Some(0));
+
+        outbox.entries.push(PendingMail {
+            key: URL_SAFE_NO_PAD.encode([8u8; 32]),
+            envelope: "stale".into(),
+            tries: 5,
+            due: ts.saturating_sub(OUTBOX_TTL + 100),
+            created: ts.saturating_sub(OUTBOX_TTL + 100),
+        });
+        outbox.save(dir.path()).unwrap();
+        let reloaded = Outbox::load(dir.path());
+        assert_eq!(reloaded.entries.len(), 1);
+        assert_eq!(reloaded.entries[0].envelope, "fresh");
     }
 
     /// Two identities: directory lookup and friend requests through the VPS.

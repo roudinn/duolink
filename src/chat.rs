@@ -169,10 +169,60 @@ impl ChatStore {
         Ok(())
     }
 
+    fn remove_attachment_from_meta(&self, meta: Option<&str>) {
+        let Some(meta_str) = meta else { return };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(meta_str) else {
+            return;
+        };
+        let Some(file) = val.get("file").and_then(|v| v.as_str()) else {
+            return;
+        };
+        if !file.is_empty()
+            && !file.contains("..")
+            && file
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            let _ = fs::remove_file(self.attachments_dir.join(file));
+        }
+    }
+
     pub fn delete_group(&self, group_id: &str) -> Result<()> {
-        self.db.execute("DELETE FROM group_members WHERE group_id = ?1", [group_id])?;
-        self.db.execute("DELETE FROM groups WHERE id = ?1", [group_id])?;
-        Ok(())
+        let chat_id = format!("grp:{group_id}");
+        let metas: Vec<String> = self
+            .db
+            .prepare("SELECT meta FROM messages WHERE chat_id = ?1 AND meta IS NOT NULL")
+            .ok()
+            .map(|mut stmt| {
+                stmt.query_map([&chat_id], |row| row.get::<_, String>(0))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.db.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<()> {
+            self.db.execute(
+                "DELETE FROM reactions WHERE msg_id IN (SELECT id FROM messages WHERE chat_id = ?1)",
+                [&chat_id],
+            )?;
+            self.db.execute("DELETE FROM messages WHERE chat_id = ?1", [&chat_id])?;
+            self.db.execute("DELETE FROM read_state WHERE chat_id = ?1", [&chat_id])?;
+            self.db.execute("DELETE FROM group_members WHERE group_id = ?1", [group_id])?;
+            self.db.execute("DELETE FROM groups WHERE id = ?1", [group_id])?;
+            Ok(())
+        })();
+        if res.is_ok() {
+            self.db.execute_batch("COMMIT;")?;
+            for meta in metas {
+                self.remove_attachment_from_meta(Some(&meta));
+            }
+        } else {
+            let _ = self.db.execute_batch("ROLLBACK;");
+        }
+        res
     }
 
     pub fn groups(&self) -> Vec<Group> {
@@ -272,26 +322,73 @@ impl ChatStore {
         Ok(changed > 0)
     }
 
-    pub fn edit_message(&self, id: &str, sender: &str, new_body: &str) -> Result<bool> {
+    /// Inserts a synced message, and if it already exists with `edited = true`,
+    /// updates its text body when `chat_id` and `sender` match.
+    pub fn upsert_synced_message(&self, msg: &ChatMessage) -> Result<bool> {
+        if self.insert_message(msg)? {
+            return Ok(true);
+        }
+        if msg.edited && msg.kind == "text" {
+            return self.edit_message(&msg.chat_id, &msg.id, &msg.sender, &msg.body);
+        }
+        Ok(false)
+    }
+
+    pub fn edit_message(
+        &self,
+        chat_id: &str,
+        id: &str,
+        sender: &str,
+        new_body: &str,
+    ) -> Result<bool> {
         let changed = self.db.execute(
-            "UPDATE messages SET body = ?1, edited = 1 WHERE id = ?2 AND sender = ?3 AND kind = 'text'",
-            params![new_body, id, sender],
+            "UPDATE messages SET body = ?1, edited = 1
+             WHERE id = ?2 AND chat_id = ?3 AND sender = ?4 AND kind = 'text'",
+            params![new_body, id, chat_id, sender],
         )?;
         Ok(changed > 0)
     }
 
-    pub fn delete_message(&self, id: &str, sender: &str) -> Result<bool> {
+    pub fn delete_message(&self, chat_id: &str, id: &str, sender: &str) -> Result<bool> {
+        let meta: Option<String> = self
+            .db
+            .query_row(
+                "SELECT meta FROM messages WHERE id = ?1 AND chat_id = ?2 AND sender = ?3",
+                params![id, chat_id, sender],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
         let changed = self.db.execute(
-            "DELETE FROM messages WHERE id = ?1 AND sender = ?2",
-            params![id, sender],
+            "DELETE FROM messages WHERE id = ?1 AND chat_id = ?2 AND sender = ?3",
+            params![id, chat_id, sender],
         )?;
         if changed > 0 {
             let _ = self.db.execute("DELETE FROM reactions WHERE msg_id = ?1", [id]);
+            self.remove_attachment_from_meta(meta.as_deref());
         }
         Ok(changed > 0)
     }
 
-    pub fn set_reaction(&self, msg_id: &str, sender: &str, emoji: &str, on: bool) -> Result<bool> {
+    pub fn set_reaction(
+        &self,
+        chat_id: &str,
+        msg_id: &str,
+        sender: &str,
+        emoji: &str,
+        on: bool,
+    ) -> Result<bool> {
+        let exists: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND chat_id = ?2)",
+                params![msg_id, chat_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !exists {
+            return Ok(false);
+        }
         let changed = if on {
             self.db.execute(
                 "INSERT OR IGNORE INTO reactions (msg_id, sender, emoji) VALUES (?1, ?2, ?3)",
@@ -306,7 +403,13 @@ impl ChatStore {
         Ok(changed > 0)
     }
 
-    pub fn toggle_reaction(&self, msg_id: &str, sender: &str, emoji: &str) -> Result<bool> {
+    pub fn toggle_reaction(
+        &self,
+        chat_id: &str,
+        msg_id: &str,
+        sender: &str,
+        emoji: &str,
+    ) -> Result<bool> {
         let exists: bool = self
             .db
             .query_row(
@@ -316,29 +419,52 @@ impl ChatStore {
             )
             .unwrap_or(false);
         let on = !exists;
-        self.set_reaction(msg_id, sender, emoji, on)?;
+        self.set_reaction(chat_id, msg_id, sender, emoji, on)?;
         Ok(on)
     }
 
-    fn reactions_for(&self, msg_id: &str, my_id: &str) -> Vec<ReactionGroup> {
-        let Ok(mut stmt) = self.db.prepare(
-            "SELECT emoji, COUNT(*), MAX(CASE WHEN sender = ?2 THEN 1 ELSE 0 END)
-             FROM reactions WHERE msg_id = ?1 GROUP BY emoji ORDER BY MIN(rowid) ASC",
-        ) else {
-            return Vec::new();
-        };
-        stmt.query_map(params![msg_id, my_id], |row| {
-            Ok(ReactionGroup {
-                emoji: row.get(0)?,
-                count: row.get::<_, i64>(1)?.max(0) as usize,
-                me: row.get::<_, i64>(2)? != 0,
-            })
-        })
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .collect()
+    fn reactions_for_batch(
+        &self,
+        msg_ids: &[&str],
+        my_id: &str,
+    ) -> HashMap<String, Vec<ReactionGroup>> {
+        let mut map: HashMap<String, Vec<ReactionGroup>> = HashMap::new();
+        if msg_ids.is_empty() {
+            return map;
+        }
+        for chunk in msg_ids.chunks(250) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT msg_id, emoji, COUNT(*), MAX(CASE WHEN sender = ?1 THEN 1 ELSE 0 END)
+                 FROM reactions WHERE msg_id IN ({placeholders})
+                 GROUP BY msg_id, emoji ORDER BY MIN(rowid) ASC"
+            );
+            let Ok(mut stmt) = self.db.prepare(&sql) else {
+                continue;
+            };
+            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
+            bound.push(&my_id);
+            for id in chunk {
+                bound.push(id);
+            }
+            if let Ok(rows) = stmt.query_map(bound.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    ReactionGroup {
+                        emoji: row.get(1)?,
+                        count: row.get::<_, i64>(2)?.max(0) as usize,
+                        me: row.get::<_, i64>(3)? != 0,
+                    },
+                ))
+            }) {
+                for (msg_id, grp) in rows.flatten() {
+                    map.entry(msg_id).or_default().push(grp);
+                }
+            }
+        }
+        map
     }
 
     pub fn messages(&self, chat_id: &str, limit: usize) -> Vec<ChatMessage> {
@@ -375,8 +501,12 @@ impl ChatStore {
             .flatten()
             .flatten()
             .collect();
+        let ids: Vec<&str> = out.iter().map(|m| m.id.as_str()).collect();
+        let mut reactions = self.reactions_for_batch(&ids, my_id);
         for msg in &mut out {
-            msg.reactions = self.reactions_for(&msg.id, my_id);
+            if let Some(list) = reactions.remove(&msg.id) {
+                msg.reactions = list;
+            }
         }
         out
     }
@@ -579,11 +709,14 @@ mod tests {
         assert!(store.insert_message(&m1).unwrap());
         assert!(store.insert_message(&m2).unwrap());
 
-        // Only the author can edit or delete.
-        assert!(!store.edit_message("m1", "peer", "hacked").unwrap());
-        assert!(store.edit_message("m1", "me", "hello edited").unwrap());
-        assert!(store.toggle_reaction("m1", "me", "👍").unwrap());
-        assert!(store.set_reaction("m1", "peer", "👍", true).unwrap());
+        // Only the author in the matching chat can edit, react, or delete.
+        assert!(!store.edit_message("dm:other", "m1", "me", "cross-chat").unwrap());
+        assert!(!store.edit_message(chat, "m1", "peer", "hacked").unwrap());
+        assert!(store.edit_message(chat, "m1", "me", "hello edited").unwrap());
+        assert!(!store.set_reaction("dm:other", "m1", "peer", "👍", true).unwrap());
+        assert!(!store.set_reaction(chat, "nonexistent", "peer", "👍", true).unwrap());
+        assert!(store.toggle_reaction(chat, "m1", "me", "👍").unwrap());
+        assert!(store.set_reaction(chat, "m1", "peer", "👍", true).unwrap());
 
         let msgs = store.messages_for_user(chat, 50, "me");
         assert_eq!(msgs.len(), 2);
@@ -596,14 +729,15 @@ mod tests {
         assert_eq!(msgs[1].reply_to.as_deref(), Some("m1"));
 
         // Toggle off own reaction.
-        assert!(!store.toggle_reaction("m1", "me", "👍").unwrap());
+        assert!(!store.toggle_reaction(chat, "m1", "me", "👍").unwrap());
         let msgs = store.messages_for_user(chat, 50, "me");
         assert_eq!(msgs[0].reactions[0].count, 1);
         assert!(!msgs[0].reactions[0].me);
 
-        // Delete removes message and cascades reactions.
-        assert!(!store.delete_message("m1", "peer").unwrap());
-        assert!(store.delete_message("m1", "me").unwrap());
+        // Delete removes message and cascades reactions (scoped by chat_id).
+        assert!(!store.delete_message("dm:other", "m1", "me").unwrap());
+        assert!(!store.delete_message(chat, "m1", "peer").unwrap());
+        assert!(store.delete_message(chat, "m1", "me").unwrap());
         let msgs = store.messages_for_user(chat, 50, "me");
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].id, "m2");

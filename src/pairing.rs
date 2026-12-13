@@ -164,7 +164,7 @@ impl Pairing {
         hash.update(cert_signature(client)?);
         hash.update(client_secret);
         let secret = self.exchange(
-            &uid,
+            uid,
             "serverchallengeresp",
             crypt(&cipher, &hash.finalize(), true),
         )?;
@@ -197,7 +197,7 @@ impl Pairing {
             )
             .map_err(|_| anyhow::anyhow!("Could not sign guest pairing challenge"))?;
         let response = read_response(self.start_exchange(
-            &uid,
+            uid,
             &format!("clientpairingsecret={}", hex::encode(signed)),
         )?)?;
         ensure!(
@@ -299,7 +299,7 @@ fn cert_signature(identity: &Identity) -> Result<&[u8]> {
 
 fn crypt(cipher: &Aes128, input: &[u8], encrypt: bool) -> Vec<u8> {
     let mut output = input.to_vec();
-    for bytes in output.chunks_exact_mut(16) {
+    for bytes in output.as_chunks_mut::<16>().0 {
         let block = aes::Block::from_mut_slice(bytes);
         if encrypt {
             cipher.encrypt_block(block);
@@ -369,10 +369,10 @@ fn read_response(socket: impl Read) -> Result<String> {
         ensure!(length as u64 <= LIMIT, "Sunshine HTTP response too large");
         body.resize(length, 0);
         reader.read_exact(&mut body)?;
-    } else if let Err(error) = reader.read_to_end(&mut body) {
-        if error.kind() != io::ErrorKind::UnexpectedEof || body.is_empty() {
-            return Err(error.into());
-        }
+    } else if let Err(error) = reader.read_to_end(&mut body)
+        && (error.kind() != io::ErrorKind::UnexpectedEof || body.is_empty())
+    {
+        return Err(error.into());
     }
     Ok(String::from_utf8(body)?)
 }

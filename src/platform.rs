@@ -210,7 +210,7 @@ pub fn restore_display_refresh(width: u32, height: u32, target_hz: u32) {
     mode.dmDisplayFrequency = target_hz;
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
     unsafe {
-        let _ = ChangeDisplaySettingsW(&mut mode, 0);
+        let _ = ChangeDisplaySettingsW(&mode, 0);
     }
 }
 
@@ -760,10 +760,10 @@ static SHOW_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// Starts the `SHOW` event listener as soon as this process wins the
 /// single-instance lock, buffering any early request that arrives before
 /// WebView2 / the event loop finishes initializing.
-fn start_show_listener() {
+fn start_show_listener(event_name: &str) {
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-    let name: Vec<u16> = SHOW.encode_utf16().chain(Some(0)).collect();
+    let name: Vec<u16> = event_name.encode_utf16().chain(Some(0)).collect();
     let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
     if event.is_null() {
         return;
@@ -791,23 +791,21 @@ fn start_show_listener() {
 pub fn single_instance(after_update: bool) -> Option<ProcessLock> {
     use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
     let custom_dir = std::env::var_os("DUOLINK_DATA_DIR");
-    let mutex_name = if let Some(dir) = &custom_dir {
+    let (mutex_name, show_name) = if let Some(dir) = &custom_dir {
         use sha2::{Digest, Sha256};
         let hash = Sha256::digest(dir.to_string_lossy().as_bytes());
-        format!("{INSTANCE}.{:x}", hash)
+        (format!("{INSTANCE}.{:x}", hash), format!("{SHOW}.{:x}", hash))
     } else {
-        INSTANCE.to_owned()
+        (INSTANCE.to_owned(), SHOW.to_owned())
     };
     let by = std::time::Instant::now() + std::time::Duration::from_secs(if after_update { 8 } else { 0 });
     loop {
         if let Ok(Some(lock)) = ProcessLock::try_acquire(&mutex_name) {
-            if custom_dir.is_none() {
-                start_show_listener();
-            }
+            start_show_listener(&show_name);
             return Some(lock);
         }
         if std::time::Instant::now() >= by {
-            let name: Vec<u16> = SHOW.encode_utf16().chain(Some(0)).collect();
+            let name: Vec<u16> = show_name.encode_utf16().chain(Some(0)).collect();
             unsafe {
                 let event = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
                 if !event.is_null() {

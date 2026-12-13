@@ -228,12 +228,16 @@ struct DeviceWatcher {
 
 impl IMMNotificationClient_Impl for DeviceWatcher_Impl {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
+        self.changed.store(true, Ordering::Release);
+        self.wake.signal();
         Ok(())
     }
     fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
         Ok(())
     }
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        self.changed.store(true, Ordering::Release);
+        self.wake.signal();
         Ok(())
     }
     fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> windows::core::Result<()> {
@@ -245,6 +249,16 @@ impl IMMNotificationClient_Impl for DeviceWatcher_Impl {
     }
     fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> {
         Ok(())
+    }
+}
+
+struct ClientStopGuard<'a>(&'a IAudioClient);
+
+impl Drop for ClientStopGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.Stop();
+        }
     }
 }
 
@@ -322,8 +336,10 @@ fn capture(
     stop: &AtomicBool,
     stop_event: &Event,
 ) -> Result<()> {
-    let client = loopback_client(exclude, Some(stop_event))?;
+    // Declare `ready` BEFORE `client` so `client` is always stopped & dropped
+    // before the event HANDLE registered via SetEventHandle is closed.
     let ready = Event::new(false)?;
+    let client = loopback_client(exclude, Some(stop_event))?;
     unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
@@ -340,6 +356,7 @@ fn capture(
     }
     let reader: IAudioCaptureClient = unsafe { client.GetService()? };
     unsafe { client.Start()? };
+    let _stop_guard = ClientStopGuard(&client);
     let mut pending: Vec<i16> = Vec::with_capacity(SAMPLES * 8);
     let mut pending_pos = 0usize;
     let mut targets = Vec::new();
@@ -379,7 +396,7 @@ fn capture(
             let samples = &pending[pending_pos..pending_pos + SAMPLES];
             if send_pcm {
                 pcm[..4].copy_from_slice(&stamp);
-                for (bytes, sample) in pcm[4..].chunks_exact_mut(2).zip(samples) {
+                for (bytes, sample) in pcm[4..].as_chunks_mut::<2>().0.iter_mut().zip(samples) {
                     bytes.copy_from_slice(&sample.to_le_bytes());
                 }
             }
@@ -552,8 +569,8 @@ impl Jitter {
             let drop_samples = extra - extra % CHANNELS;
             let fade_frames = 96.min(drop_samples / CHANNELS).min((self.samples.len() - drop_samples) / CHANNELS);
             let mut old_tail = [0i16; 96 * CHANNELS];
-            for i in 0..fade_frames * CHANNELS {
-                old_tail[i] = self.samples[i];
+            for (i, slot) in old_tail.iter_mut().enumerate().take(fade_frames * CHANNELS) {
+                *slot = self.samples[i];
             }
             self.samples.drain(..drop_samples);
             for frame in 0..fade_frames {
@@ -584,8 +601,8 @@ impl Jitter {
         let mut produced = 0usize;
         if (step - 1.0).abs() < f64::EPSILON && self.frac == 0.0 {
             let take = frames.min(avail_frames);
-            for i in 0..take * CHANNELS {
-                out[i] = self.samples.pop_front().unwrap();
+            for slot in out.iter_mut().take(take * CHANNELS) {
+                *slot = self.samples.pop_front().unwrap();
             }
             if take > 0 {
                 self.last_frame = [out[(take - 1) * CHANNELS], out[(take - 1) * CHANNELS + 1]];
@@ -743,11 +760,9 @@ fn init_render(client: &IAudioClient, ready: &Event) -> Result<(u32, u32, bool)>
             .is_ok()
         {
             let target = min_period.clamp(128, 240).min(max_period).max(min_period);
-            let period = if fundamental > 0 {
-                let steps = (target.saturating_sub(min_period)) / fundamental;
-                (min_period + steps * fundamental).min(max_period)
-            } else {
-                target
+            let period = match target.saturating_sub(min_period).checked_div(fundamental) {
+                Some(steps) => (min_period + steps * fundamental).min(max_period),
+                None => target,
             };
             unsafe {
                 client3.InitializeSharedAudioStream(
@@ -822,16 +837,18 @@ fn play(queue: &Mutex<Jitter>, stop: &AtomicBool, stop_event: &Event) -> Result<
             }
         }
         unsafe { client.Start()? };
+        let _stop_guard = ClientStopGuard(&client);
         let mut primed = false;
         let mut scratch = vec![0i16; size as usize * CHANNELS];
         while !stop.load(Ordering::Relaxed) && !device_changed.load(Ordering::Acquire) {
-            if !ready.wait_or_stop(stop_event, 100) {
-                continue;
-            }
+            let signaled = ready.wait_or_stop(stop_event, 100);
             if stop.load(Ordering::Relaxed) || device_changed.load(Ordering::Acquire) {
                 break;
             }
             let padding = unsafe { client.GetCurrentPadding()? };
+            if !signaled {
+                continue;
+            }
             let free = size.saturating_sub(padding);
             // Cap each write to one engine period so padding never grows past
             // 1-2 periods even right after startup or an underrun.
@@ -943,7 +960,7 @@ impl GuestAudio {
                                     }
                                     if !silent {
                                         queue.lock().unwrap().push(
-                                            payload.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])),
+                                            payload.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)),
                                         );
                                     }
                                 }
@@ -999,6 +1016,37 @@ impl Drop for GuestAudio {
             let _ = task.join();
         }
     }
+}
+
+/// The invite sound, shipped inside the exe.
+const INVITE_SOUND: &[u8] = include_bytes!("../assets/invite.mp3");
+
+/// Plays the invite sound without blocking. Windows' own MCI player decodes
+/// the MP3, so no codec ships with DuoLink.
+pub fn play_chime() {
+    use windows::{Win32::Media::Multimedia::mciSendStringW, core::PCWSTR};
+    static PLAYING: Mutex<()> = Mutex::new(());
+    thread::spawn(|| {
+        let Ok(_one_at_a_time) = PLAYING.lock() else { return };
+        let path = std::env::temp_dir().join("duolink-invite.mp3");
+        if std::fs::metadata(&path).map_or(true, |m| m.len() != INVITE_SOUND.len() as u64)
+            && std::fs::write(&path, INVITE_SOUND).is_err()
+        {
+            return;
+        }
+        let run = |command: String| {
+            let wide: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
+            unsafe { mciSendStringW(PCWSTR(wide.as_ptr()), None, None) }
+        };
+        let _ = run("close duolink_invite".into());
+        if run(format!("open \"{}\" type mpegvideo alias duolink_invite", path.display())) != 0 {
+            return;
+        }
+        let _ = run("setaudio duolink_invite volume to 700".into());
+        // `wait` holds the device until the sound ends, then it is closed.
+        let _ = run("play duolink_invite wait".into());
+        let _ = run("close duolink_invite".into());
+    });
 }
 
 #[cfg(test)]
@@ -1087,35 +1135,4 @@ mod tests {
         loopback_client(unsafe { GetCurrentProcessId() }, None).unwrap();
         eprintln!("voice app: {:?}", voice_app());
     }
-}
-
-/// The invite sound, shipped inside the exe.
-const INVITE_SOUND: &[u8] = include_bytes!("../assets/invite.mp3");
-
-/// Plays the invite sound without blocking. Windows' own MCI player decodes
-/// the MP3, so no codec ships with DuoLink.
-pub fn play_chime() {
-    use windows::{Win32::Media::Multimedia::mciSendStringW, core::PCWSTR};
-    static PLAYING: Mutex<()> = Mutex::new(());
-    thread::spawn(|| {
-        let Ok(_one_at_a_time) = PLAYING.lock() else { return };
-        let path = std::env::temp_dir().join("duolink-invite.mp3");
-        if std::fs::metadata(&path).map_or(true, |m| m.len() != INVITE_SOUND.len() as u64)
-            && std::fs::write(&path, INVITE_SOUND).is_err()
-        {
-            return;
-        }
-        let run = |command: String| {
-            let wide: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
-            unsafe { mciSendStringW(PCWSTR(wide.as_ptr()), None, None) }
-        };
-        let _ = run("close duolink_invite".into());
-        if run(format!("open \"{}\" type mpegvideo alias duolink_invite", path.display())) != 0 {
-            return;
-        }
-        let _ = run("setaudio duolink_invite volume to 700".into());
-        // `wait` holds the device until the sound ends, then it is closed.
-        let _ = run("play duolink_invite wait".into());
-        let _ = run("close duolink_invite".into());
-    });
 }
