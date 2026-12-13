@@ -950,7 +950,7 @@ function renderCall(next) {
       if (typeof rtt === "number") {
         const cls = rtt < 80 ? "good" : rtt < 180 ? "fair" : "poor";
         sig.classList.add(cls);
-        sig.title = `P2P · ${Math.round(rtt)} ${pick("мс", "ms")}`;
+        sig.title = `${Math.round(rtt)} ${pick("мс", "ms")}`;
       } else {
         sig.title = pick("Подключение…", "Connecting…");
       }
@@ -1224,8 +1224,8 @@ function renderChat(next) {
   avatar($("chat-avatar"), title, friend?.id);
   text("chat-title", title);
   text("chat-sub", friend
-    ? (friend.online ? tr("В сети · P2P") : tr("Офлайн · доставка через почту"))
-    : group ? pick(`${group.memberCount} участн. · P2P`, `${group.memberCount} members · P2P`) : "");
+    ? (friend.online ? tr("В сети") : tr("Офлайн"))
+    : group ? pick(`${group.memberCount} участн.`, `${group.memberCount} members`) : "");
   const inThisCall = Boolean(next.call && next.call.chatId === cid);
   show("chat-call-btn", !inThisCall);
   show("chat-game-btn", Boolean(friend));

@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.41">
-  <script src="/i18n.js?v=1.16.41" defer></script>
-  <script src="/sounds.js?v=1.16.41" defer></script>
-  <script src="/app.js?v=1.16.41" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.42">
+  <script src="/i18n.js?v=1.16.42" defer></script>
+  <script src="/sounds.js?v=1.16.42" defer></script>
+  <script src="/app.js?v=1.16.42" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -89,7 +89,7 @@
         <div id="call-dock" class="call-dock" hidden>
           <button type="button" class="call-dock-info" data-action="focus_call_chat" title="Перейти в звонок">
             <span class="call-dock-status">
-              <span id="call-signal" class="sig-bars" title="P2P"><i class="b1"></i><i class="b2"></i><i class="b3"></i></span>
+              <span id="call-signal" class="sig-bars" title="Качество связи"><i class="b1"></i><i class="b2"></i><i class="b3"></i></span>
               <span>Голосовая связь</span>
             </span>
             <span id="call-dock-title" class="call-dock-title"></span>
@@ -184,7 +184,7 @@
 
         <form id="chat-composer" class="chat-composer">
           <input id="chat-file" type="file" hidden>
-          <button type="button" class="round small" data-action="pick_file" title="Отправить файл или картинку (P2P)" aria-label="Прикрепить файл"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
+          <button type="button" class="round small" data-action="pick_file" title="Отправить файл или картинку" aria-label="Прикрепить файл"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
           <input id="chat-input" class="chat-input" placeholder="Сообщение…" autocomplete="off" maxlength="4000">
           <button type="submit" id="chat-send" class="round small primary-icon" title="Отправить" aria-label="Отправить"><svg aria-hidden="true"><use href="#i-send"/></svg></button>
         </form>
