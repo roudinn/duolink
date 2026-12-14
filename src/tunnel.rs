@@ -1349,8 +1349,8 @@ pub(crate) fn direct_bypass_ip() -> Option<Ipv4Addr> {
 /// on the real Ethernet/Wi-Fi adapter whenever direct internet is reachable, and falls back
 /// transparently to `0.0.0.0` if no VPN is active or a strict WFP kill-switch blocks bypass.
 pub(crate) fn bind_direct_udp(preferred_port: u16) -> Result<StdUdpSocket> {
-    let (physical, vpn_up) = inspect_adapters();
-    if vpn_up && !physical.is_empty() {
+    let (physical, _vpn_up) = inspect_adapters();
+    if !physical.is_empty() {
         let probe_servers: Vec<SocketAddr> = infra::STUN.map(SocketAddr::V4).into();
         for (if_index, phys_ip) in physical {
             let bound = StdUdpSocket::bind((phys_ip, preferred_port))
