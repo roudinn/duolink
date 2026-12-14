@@ -334,6 +334,7 @@ enum Action {
     CallScreenVolume { #[serde(default)] id: Option<String>, volume: f32 },
     SetVoicePrefs { prefs: VoicePrefs },
     SetHotkeys { hotkeys: HotkeyMap },
+    SetCloudUrl { url: String },
     OpenUrl { url: String },
     ToggleMicTest,
     StopMicTest,
@@ -1003,6 +1004,8 @@ struct App {
     discord: Option<bool>,
     sounds: bool,
     dnd: bool,
+    cloud_url: String,
+    cloud_connected: bool,
     avatars: HashMap<String, String>,
     autostart: bool,
     network: Option<&'static str>,
@@ -1169,6 +1172,11 @@ impl App {
         let chat = ChatStore::open(&data)?;
         let voice_prefs = load_voice_prefs(&data);
         let peer_audio_prefs = load_peer_audio_prefs(&data);
+        let saved_cloud_url = cloud_url_pref(&data);
+        if !saved_cloud_url.is_empty() {
+            crate::infra::set_cloud_url(Some(saved_cloud_url.clone()));
+        }
+        let active_cloud_url = crate::infra::cloud_url().unwrap_or_default();
         hotkey_shared.ptt_enabled.store(voice_prefs.ptt, Ordering::Relaxed);
         let (audio_inputs, audio_outputs) = crate::voice::list_devices();
         let mesh = PeerMesh::start(identity.secret_bytes(), identity.public, wake.clone())
@@ -1196,6 +1204,12 @@ impl App {
                 }
             }
             m.set_allowed_peers(allowed);
+            let mut topics = vec![friends::inbox_topic(&identity.public)];
+            for s in chat.servers() {
+                topics.push(friends::server_cloud_topic(&s.key));
+            }
+            m.set_cloud_topics(topics);
+            m.set_cloud_url(crate::infra::cloud_url());
         }
         let screen_bridge = ScreenBridge::start().ok().map(Arc::new);
         let presence = Presence::start();
@@ -1209,6 +1223,8 @@ impl App {
             discord: presence.as_ref().map(|_| discord_pref(&data)),
             sounds: sounds_pref(&data),
             dnd: dnd_pref(&data),
+            cloud_url: active_cloud_url,
+            cloud_connected: false,
             avatars: load_avatar_index(&data),
             autostart: crate::platform::autostart_enabled(),
             network: None,
@@ -1412,6 +1428,44 @@ impl App {
                 }
             }
             mesh.set_allowed_peers(allowed);
+            // Build candidate 1-hop E2E relay helpers from shared groups, servers, and active calls.
+            let mut helpers: HashMap<[u8; 32], Vec<[u8; 32]>> = HashMap::new();
+            let mut link_cluster = |keys: &[[u8; 32]]| {
+                for &a in keys {
+                    if a == self.identity.public {
+                        continue;
+                    }
+                    let entry = helpers.entry(a).or_default();
+                    for &b in keys {
+                        if b != a && b != self.identity.public && !entry.contains(&b) {
+                            entry.push(b);
+                        }
+                    }
+                }
+            };
+            for g in &groups_now {
+                link_cluster(&g.member_keys());
+            }
+            for s in &servers_now {
+                link_cluster(&s.member_keys());
+            }
+            if let Some(call) = &self.active_call {
+                let mut participants: Vec<[u8; 32]> = call.peers.keys().copied().collect();
+                for &r in &call.ringing_peers {
+                    if !participants.contains(&r) {
+                        participants.push(r);
+                    }
+                }
+                link_cluster(&participants);
+            }
+            mesh.set_relay_helpers(helpers);
+
+            let mut topics = vec![friends::inbox_topic(&self.identity.public)];
+            for s in &servers_now {
+                topics.push(friends::server_cloud_topic(&s.key));
+            }
+            mesh.set_cloud_topics(topics);
+            self.cloud_connected = mesh.is_cloud_connected();
         }
         let online = self
             .mesh
@@ -1948,6 +2002,186 @@ impl App {
         });
     }
 
+    fn apply_server_cloud_events(
+        &mut self,
+        view: &WebView,
+        server_id: &str,
+        events: Vec<(u64, ServerCloudEvent)>,
+        refresh_snapshot: bool,
+    ) -> bool {
+        let Some(mut srv) = self.chat.server(server_id) else {
+            return false;
+        };
+        let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+        let mut srv_dirty = false;
+        let mut changed = false;
+        let mut newest_snap_ts = 0u64;
+        let mut newest_snap_rev = 0u64;
+        let mut kicked_self = false;
+        for (ev_ts, ev) in events {
+            match ev {
+                ServerCloudEvent::Snapshot {
+                    server_id: sid,
+                    name,
+                    owner,
+                    rev,
+                    channels,
+                    members,
+                    at,
+                } if sid == server_id && owner == srv.owner => {
+                    newest_snap_ts = newest_snap_ts.max(at.max(ev_ts));
+                    newest_snap_rev = newest_snap_rev.max(rev);
+                    let clean_name = name.trim();
+                    if clean_name.is_empty() || clean_name.chars().count() > 40 {
+                        continue;
+                    }
+                    let clean_channels = sanitize_server_channels(channels);
+                    let clean_members = sanitize_server_members(members);
+                    if rev > srv.rev {
+                        if !clean_members.iter().any(|m| m.pubkey == me_b64) && srv.rev > 0 {
+                            kicked_self = true;
+                            break;
+                        }
+                        srv.name = clean_name.to_owned();
+                        if !clean_channels.is_empty() {
+                            srv.channels = clean_channels;
+                        }
+                        srv.members = clean_members;
+                        if !srv.members.iter().any(|m| m.pubkey == me_b64) {
+                            srv.members.push(ServerMember {
+                                pubkey: me_b64.clone(),
+                                name: self.identity.name.clone(),
+                            });
+                        }
+                        srv.rev = rev;
+                        srv_dirty = true;
+                    } else if rev == srv.rev {
+                        for m in clean_members {
+                            if !srv.members.iter().any(|em| em.pubkey == m.pubkey) {
+                                srv.members.push(m);
+                                srv_dirty = true;
+                            }
+                        }
+                    }
+                }
+                ServerCloudEvent::Join { server_id: sid, pubkey, name, .. } if sid == server_id => {
+                    if let Some(pk) = friends::parse_public(&pubkey) {
+                        let canonical = URL_SAFE_NO_PAD.encode(pk);
+                        let clean: String = name.trim().chars().take(32).collect();
+                        if !srv.members.iter().any(|m| m.pubkey == canonical)
+                            && srv.members.len() < 128
+                        {
+                            srv.members.push(ServerMember {
+                                pubkey: canonical,
+                                name: if clean.is_empty() {
+                                    friends::short_id(&pk)
+                                } else {
+                                    clean
+                                },
+                            });
+                            srv_dirty = true;
+                        }
+                    }
+                }
+                ServerCloudEvent::Leave { server_id: sid, pubkey, .. }
+                    if sid == server_id && pubkey != me_b64 && pubkey != srv.owner =>
+                {
+                    let before = srv.members.len();
+                    srv.members.retain(|m| m.pubkey != pubkey);
+                    if srv.members.len() != before {
+                        srv_dirty = true;
+                    }
+                }
+                ServerCloudEvent::Kick { server_id: sid, target, by, .. }
+                    if sid == server_id && by == srv.owner =>
+                {
+                    if target == me_b64 {
+                        kicked_self = true;
+                        break;
+                    }
+                    let before = srv.members.len();
+                    srv.members.retain(|m| m.pubkey != target);
+                    if srv.members.len() != before {
+                        srv_dirty = true;
+                    }
+                }
+                ServerCloudEvent::Msg {
+                    server_id: sid,
+                    channel_id,
+                    id,
+                    sender_pubkey,
+                    sender_name,
+                    body,
+                    at,
+                    reply_to,
+                } if sid == server_id => {
+                    if let Some(pk) = friends::parse_public(&sender_pubkey)
+                        && srv.has_channel(&channel_id)
+                        && !body.trim().is_empty()
+                        && body.chars().count() <= 4000
+                    {
+                        let cid = server_channel_chat_id(server_id, &channel_id);
+                        let msg = ChatMessage {
+                            id,
+                            chat_id: cid.clone(),
+                            sender: friends::short_id(&pk),
+                            sender_name: sender_name.chars().take(32).collect(),
+                            ts: at.min(friends::now().saturating_add(300)),
+                            kind: "text".into(),
+                            body,
+                            meta: None,
+                            reply_to: reply_to.filter(|r| !r.is_empty() && r.len() <= 64),
+                            ..Default::default()
+                        };
+                        if self.chat.insert_message(&msg).unwrap_or(false) {
+                            self.message_arrived(&cid, msg.ts);
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if kicked_self {
+            let _ = self.chat.delete_server(server_id);
+            self.apply_server_icon_bytes(server_id, None);
+            self.voice_presence.retain(|(sid, _), _| sid != server_id);
+            if self.active_server.as_deref() == Some(server_id) {
+                self.active_server = None;
+            }
+            return true;
+        }
+        if srv_dirty {
+            let _ = self.chat.upsert_server(&srv);
+            for peer in srv.member_keys() {
+                if peer != self.identity.public {
+                    self.knock_peer(peer, None, None);
+                }
+            }
+            changed = true;
+        }
+        if refresh_snapshot {
+            let now_s = friends::now();
+            if srv.rev > 0
+                && (newest_snap_rev < srv.rev || now_s.saturating_sub(newest_snap_ts) >= 6 * 3600)
+            {
+                self.publish_server_snapshot(&srv);
+            }
+        }
+        if let Some((p_sid, p_vc)) = self.pending_voice_join.clone()
+            && p_sid == server_id
+            && srv.channel(&p_vc).is_some_and(|c| c.kind == "voice")
+        {
+            self.pending_voice_join = None;
+            let cid = server_channel_chat_id(&p_sid, &p_vc);
+            self.active_server = Some(p_sid);
+            self.active_chat = Some(cid.clone());
+            let _ = self.start_call(cid, None, true, view);
+            changed = true;
+        }
+        changed
+    }
+
     fn broadcast_voice_presence(&self) {
         let Some(mesh) = &self.mesh else { return };
         let Some(call) = &self.active_call else { return };
@@ -2166,7 +2400,8 @@ impl App {
         let is_voice_channel = chat_id.starts_with("srv:");
         let recipients = self.chat_recipients(&chat_id);
         for &peer in &recipients {
-            if mesh.is_online(&peer) {
+            let direct = mesh.is_direct(&peer);
+            if mesh.is_online(&peer) || is_voice_channel {
                 mesh.send_packet(
                     peer,
                     MeshPacket::CallJoin {
@@ -2174,13 +2409,16 @@ impl App {
                         chat_id: chat_id.clone(),
                     },
                 );
-            } else if is_voice_channel {
-                // Server voice channel: never ring offline members, just gently wake P2P mesh.
-                self.knock_peer(peer, None, None);
-            } else {
-                // Peer is not yet on QUIC: send an immediate unthrottled call knock
-                // with our UDP candidates so both sides punch NAT simultaneously.
-                self.knock_peer_urgent(peer, Some(call_id.clone()), Some(chat_id.clone()), true);
+            }
+            if !direct {
+                if is_voice_channel {
+                    // Server voice channel: never ring offline members, just wake direct QUIC P2P.
+                    self.knock_peer(peer, None, None);
+                } else {
+                    // Peer is not yet on direct QUIC: send an immediate unthrottled call knock
+                    // with our UDP candidates so both sides punch NAT simultaneously.
+                    self.knock_peer_urgent(peer, Some(call_id.clone()), Some(chat_id.clone()), true);
+                }
             }
         }
         // Do not stream live mic audio until peers explicitly join via CallJoin.
@@ -3209,20 +3447,47 @@ impl App {
                 if !on && let Some(presence) = &self.presence {
                     presence.set(PresenceStatus::Off);
                 }
-                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd).is_err() {
+                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, &self.cloud_url).is_err() {
                     toast(view, "Не удалось сохранить настройку Discord.")?;
                 }
             }
             Action::SetSounds { on } => {
                 self.sounds = on;
-                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd).is_err() {
+                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, &self.cloud_url).is_err() {
                     toast(view, "Не удалось сохранить настройку звуков.")?;
                 }
             }
             Action::SetDnd { on } => {
                 self.dnd = on;
-                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd).is_err() {
+                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, &self.cloud_url).is_err() {
                     toast(view, "Не удалось сохранить статус.")?;
+                }
+            }
+            Action::SetCloudUrl { url } => {
+                let trimmed = url.trim().trim_end_matches('/').to_owned();
+                if !trimmed.is_empty()
+                    && !trimmed.starts_with("https://")
+                    && !trimmed.starts_with("http://")
+                {
+                    toast(view, "Укажите адрес с https:// (например https://duolink-cloud.xxx.workers.dev)")?;
+                    return Ok(());
+                }
+                let opt = (!trimmed.is_empty()).then_some(trimmed.clone());
+                crate::infra::set_cloud_url(opt.clone());
+                self.cloud_url = trimmed;
+                if let Some(mesh) = &self.mesh {
+                    mesh.set_cloud_url(crate::infra::cloud_url());
+                    self.cloud_connected = mesh.is_cloud_connected();
+                }
+                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, &self.cloud_url).is_err() {
+                    toast(view, "Не удалось сохранить адрес облачного узла.")?;
+                } else if self.cloud_url.is_empty() {
+                    toast(view, "Используются публичные зеркала синхронизации.")?;
+                } else {
+                    for s in self.chat.servers() {
+                        self.fetch_server_cloud(&s, true);
+                    }
+                    toast(view, "Облачный узел сохранён и подключается.")?;
                 }
             }
             Action::SetAvatar { data_b64, thumb_b64 } => {
@@ -5189,179 +5454,8 @@ impl App {
                     self.share_sources = sources;
                 }
                 Job::ServerCloudFetched { server_id, events } => {
-                    let Some(mut srv) = self.chat.server(&server_id) else {
-                        continue;
-                    };
-                    let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
-                    let mut srv_dirty = false;
-                    let mut newest_snap_ts = 0u64;
-                    let mut newest_snap_rev = 0u64;
-                    let mut kicked_self = false;
-                    for (ev_ts, ev) in events {
-                        match ev {
-                            ServerCloudEvent::Snapshot {
-                                server_id: sid,
-                                name,
-                                owner,
-                                rev,
-                                channels,
-                                members,
-                                at,
-                            } if sid == server_id && owner == srv.owner => {
-                                newest_snap_ts = newest_snap_ts.max(at.max(ev_ts));
-                                newest_snap_rev = newest_snap_rev.max(rev);
-                                let clean_name = name.trim();
-                                if clean_name.is_empty() || clean_name.chars().count() > 40 {
-                                    continue;
-                                }
-                                let clean_channels = sanitize_server_channels(channels);
-                                let clean_members = sanitize_server_members(members);
-                                if rev > srv.rev {
-                                    if !clean_members.iter().any(|m| m.pubkey == me_b64) && srv.rev > 0 {
-                                        kicked_self = true;
-                                        break;
-                                    }
-                                    srv.name = clean_name.to_owned();
-                                    if !clean_channels.is_empty() {
-                                        srv.channels = clean_channels;
-                                    }
-                                    srv.members = clean_members;
-                                    if !srv.members.iter().any(|m| m.pubkey == me_b64) {
-                                        srv.members.push(ServerMember {
-                                            pubkey: me_b64.clone(),
-                                            name: self.identity.name.clone(),
-                                        });
-                                    }
-                                    srv.rev = rev;
-                                    srv_dirty = true;
-                                } else if rev == srv.rev {
-                                    for m in clean_members {
-                                        if !srv.members.iter().any(|em| em.pubkey == m.pubkey) {
-                                            srv.members.push(m);
-                                            srv_dirty = true;
-                                        }
-                                    }
-                                }
-                            }
-                            ServerCloudEvent::Join { server_id: sid, pubkey, name, .. }
-                                if sid == server_id =>
-                            {
-                                if let Some(pk) = friends::parse_public(&pubkey) {
-                                    let canonical = URL_SAFE_NO_PAD.encode(pk);
-                                    let clean: String = name.trim().chars().take(32).collect();
-                                    if !srv.members.iter().any(|m| m.pubkey == canonical)
-                                        && srv.members.len() < 128
-                                    {
-                                        srv.members.push(ServerMember {
-                                            pubkey: canonical,
-                                            name: if clean.is_empty() {
-                                                friends::short_id(&pk)
-                                            } else {
-                                                clean
-                                            },
-                                        });
-                                        srv_dirty = true;
-                                    }
-                                }
-                            }
-                            ServerCloudEvent::Leave { server_id: sid, pubkey, .. }
-                                if sid == server_id && pubkey != me_b64 && pubkey != srv.owner =>
-                            {
-                                let before = srv.members.len();
-                                srv.members.retain(|m| m.pubkey != pubkey);
-                                if srv.members.len() != before {
-                                    srv_dirty = true;
-                                }
-                            }
-                            ServerCloudEvent::Kick { server_id: sid, target, by, .. }
-                                if sid == server_id && by == srv.owner =>
-                            {
-                                if target == me_b64 {
-                                    kicked_self = true;
-                                    break;
-                                }
-                                let before = srv.members.len();
-                                srv.members.retain(|m| m.pubkey != target);
-                                if srv.members.len() != before {
-                                    srv_dirty = true;
-                                }
-                            }
-                            ServerCloudEvent::Msg {
-                                server_id: sid,
-                                channel_id,
-                                id,
-                                sender_pubkey,
-                                sender_name,
-                                body,
-                                at,
-                                reply_to,
-                            } if sid == server_id => {
-                                if let Some(pk) = friends::parse_public(&sender_pubkey)
-                                    && srv.has_channel(&channel_id)
-                                    && !body.trim().is_empty()
-                                    && body.chars().count() <= 4000
-                                {
-                                    let cid = server_channel_chat_id(&server_id, &channel_id);
-                                    let msg = ChatMessage {
-                                        id,
-                                        chat_id: cid.clone(),
-                                        sender: friends::short_id(&pk),
-                                        sender_name: sender_name.chars().take(32).collect(),
-                                        ts: at.min(friends::now().saturating_add(300)),
-                                        kind: "text".into(),
-                                        body,
-                                        meta: None,
-                                        reply_to: reply_to.filter(|r| !r.is_empty() && r.len() <= 64),
-                                        ..Default::default()
-                                    };
-                                    if self.chat.insert_message(&msg).unwrap_or(false) {
-                                        self.message_arrived(&cid, msg.ts);
-                                        friends_dirty = true;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if kicked_self {
-                        let _ = self.chat.delete_server(&server_id);
-                        self.apply_server_icon_bytes(&server_id, None);
-                        self.voice_presence.retain(|(sid, _), _| sid != &server_id);
-                        if self.active_server.as_deref() == Some(server_id.as_str()) {
-                            self.active_server = None;
-                        }
+                    if self.apply_server_cloud_events(view, &server_id, events, true) {
                         friends_dirty = true;
-                    } else {
-                        if srv_dirty {
-                            let _ = self.chat.upsert_server(&srv);
-                            for peer in srv.member_keys() {
-                                if peer != self.identity.public {
-                                    self.knock_peer(peer, None, None);
-                                }
-                            }
-                            friends_dirty = true;
-                        }
-                        // Keep the free cloud mirror permanently warm: if no snapshot exists,
-                        // or it's behind our revision, or older than 6 hours, refresh 1 snapshot.
-                        let now_s = friends::now();
-                        if srv.rev > 0
-                            && (newest_snap_rev < srv.rev
-                                || now_s.saturating_sub(newest_snap_ts) >= 6 * 3600)
-                        {
-                            self.publish_server_snapshot(&srv);
-                        }
-                        // Complete deferred direct voice-channel link join once channel list arrives.
-                        if let Some((p_sid, p_vc)) = self.pending_voice_join.clone()
-                            && p_sid == server_id
-                            && srv.channel(&p_vc).is_some_and(|c| c.kind == "voice")
-                        {
-                            self.pending_voice_join = None;
-                            let cid = server_channel_chat_id(&p_sid, &p_vc);
-                            self.active_server = Some(p_sid);
-                            self.active_chat = Some(cid.clone());
-                            let _ = self.start_call(cid, None, true, view);
-                            friends_dirty = true;
-                        }
                     }
                 }
             }
@@ -5468,6 +5562,35 @@ impl App {
                                 && let Some(bridge) = &self.screen_bridge
                             {
                                 bridge.remove_stream(stream_id_for(&peer));
+                            }
+                        }
+                    }
+                    MeshEvent::CloudStatus(connected) => {
+                        self.cloud_connected = connected;
+                        structural = true;
+                    }
+                    MeshEvent::CloudEvent { topic, time, message } => {
+                        if topic == friends::inbox_topic(&self.identity.public) {
+                            if let Some((from, msg)) = self.identity.open(&message)
+                                && self.mail_history.remember(time, &message)
+                            {
+                                let _ = self.handle_mail(view, from, msg, time, false);
+                                let _ = self.mail_history.save(&self.data);
+                                friends_dirty = true;
+                                structural = true;
+                            }
+                        } else {
+                            let matched_srv = self
+                                .chat
+                                .servers()
+                                .into_iter()
+                                .find(|s| friends::server_cloud_topic(&s.key) == topic);
+                            if let Some(srv) = matched_srv
+                                && let Some(ev) = friends::open_server_event(&srv.key, &message)
+                                && self.apply_server_cloud_events(view, &srv.id, vec![(time, ev)], false)
+                            {
+                                friends_dirty = true;
+                                structural = true;
                             }
                         }
                     }
@@ -6257,8 +6380,9 @@ impl App {
                     continue;
                 }
                 let online = self.mesh.as_ref().is_some_and(|m| m.is_online(&peer));
+                let direct = self.mesh.as_ref().is_some_and(|m| m.is_direct(&peer));
                 if is_voice_channel {
-                    if online && let Some(mesh) = &self.mesh {
+                    if let Some(mesh) = &self.mesh {
                         mesh.send_packet(
                             peer,
                             MeshPacket::CallJoin {
@@ -6269,7 +6393,10 @@ impl App {
                     }
                     continue;
                 }
-                if online {
+                // After 2 s of direct P2P hole-punching, also try hybrid send_packet
+                // (1-hop Peer Relay or E2E Cloud WSS Relay) so cross-country / dual-strict-NAT
+                // calls ALWAYS connect while still trying to upgrade to direct P2P!
+                if online || elapsed >= Duration::from_secs(2) {
                     if let Some(mesh) = &self.mesh {
                         mesh.send_packet(
                             peer,
@@ -6279,9 +6406,7 @@ impl App {
                             },
                         );
                     }
-                    // If QUIC claims online for > 4 s without any CallJoin ack, send a fresh
-                    // knock too in case the old QUIC path went stale after a peer restart/NAT change.
-                    if elapsed >= Duration::from_secs(4) {
+                    if !direct || elapsed >= Duration::from_secs(4) {
                         self.knock_peer_urgent(
                             peer,
                             Some(call_id.clone()),
@@ -6593,9 +6718,25 @@ fn dnd_pref(data: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn save_prefs(data: &Path, discord: bool, sounds: bool, dnd: bool) -> Result<()> {
+fn cloud_url_pref(data: &Path) -> String {
+    fs::read(data.join("prefs.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value["cloudUrl"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn save_prefs(data: &Path, discord: bool, sounds: bool, dnd: bool, cloud_url: &str) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(data)?;
-    serde_json::to_writer(&mut file, &serde_json::json!({ "discord": discord, "sounds": sounds, "dnd": dnd }))?;
+    serde_json::to_writer(
+        &mut file,
+        &serde_json::json!({
+            "discord": discord,
+            "sounds": sounds,
+            "dnd": dnd,
+            "cloudUrl": cloud_url,
+        }),
+    )?;
     file.persist(data.join("prefs.json"))?;
     Ok(())
 }

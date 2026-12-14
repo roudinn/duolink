@@ -2771,6 +2771,19 @@ function renderSettings(next) {
   setIfIdle($("ui-sounds"), "checked", next.sounds !== false);
   setIfIdle($("pref-dnd"), "checked", Boolean(next.dnd));
   setIfIdle($("autostart"), "checked", next.autostart);
+  if ($("cloud-url-input") && document.activeElement !== $("cloud-url-input")) {
+    $("cloud-url-input").value = next.cloudUrl || "";
+  }
+  if ($("cloud-status-note")) {
+    const hasCloud = Boolean(next.cloudUrl && next.cloudUrl.trim());
+    const note = !hasCloud
+      ? pick("Публичные зеркала", "Public mirrors")
+      : next.cloudConnected
+        ? pick("Подключён · мгновенная доставка и резерв", "Connected · instant delivery & fallback")
+        : pick("Подключение…", "Connecting…");
+    text("cloud-status-note", note);
+    $("cloud-status-note").style.color = hasCloud && next.cloudConnected ? "var(--good)" : "";
+  }
   const u = next.update;
   const busy = sessionBusy(next);
   const ready = u.state === "ready";
@@ -4676,6 +4689,10 @@ $("discord").addEventListener("change", (e) => send("set_discord", { on: e.targe
 $("ui-sounds").addEventListener("change", (e) => send("set_sounds", { on: e.target.checked }));
 $("pref-dnd").addEventListener("change", (e) => send("set_dnd", { on: e.target.checked }));
 $("autostart").addEventListener("change", (e) => send("set_autostart", { on: e.target.checked }));
+$("cloud-url-form")?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  send("set_cloud_url", { url: ($("cloud-url-input")?.value || "").trim() });
+});
 $("screen-picker").addEventListener("click", (e) => { if (e.target === $("screen-picker")) closeDialogAnimated($("screen-picker")); });
 $("add-to-call-modal").addEventListener("click", (e) => { if (e.target === $("add-to-call-modal")) closeDialogAnimated($("add-to-call-modal")); });
 $("server-modal")?.addEventListener("click", (e) => { if (e.target === $("server-modal")) closeDialogAnimated($("server-modal")); });

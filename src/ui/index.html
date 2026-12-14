@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.60">
-  <script src="/i18n.js?v=1.16.60" defer></script>
-  <script src="/sounds.js?v=1.16.60" defer></script>
-  <script src="/app.js?v=1.16.60" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.61">
+  <script src="/i18n.js?v=1.16.61" defer></script>
+  <script src="/sounds.js?v=1.16.61" defer></script>
+  <script src="/app.js?v=1.16.61" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -587,6 +587,11 @@
           <label id="discord-row" class="row" hidden><span class="row-text"><span class="label">Статус в Discord</span><small>Только число игроков, без имён</small></span><input id="discord" type="checkbox" role="switch"></label>
           <label class="row"><span class="label">Запускать с Windows</span><input id="autostart" type="checkbox" role="switch"></label>
           <div class="row"><span class="row-text"><span class="label">Обновления</span><small id="update-note"></small></span><button type="button" id="update-check" class="btn small" data-action="check_update">Проверить</button></div>
+          <form id="cloud-url-form" class="row">
+            <span class="row-text"><label for="cloud-url-input" class="label">Облачный узел</label><small id="cloud-status-note">Публичные зеркала</small></span>
+            <input id="cloud-url-input" class="inline" placeholder="https://…workers.dev" autocomplete="off" spellcheck="false">
+            <button type="submit" class="btn small">Сохранить</button>
+          </form>
           <div class="row"><span class="label">Журналы</span><button type="button" class="btn small" data-action="logs" aria-label="Открыть журналы">Открыть</button></div>
         </div>
       </div>

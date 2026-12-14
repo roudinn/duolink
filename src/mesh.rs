@@ -15,26 +15,78 @@ use std::{
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
 use quinn::{
     ClientConfig, Connection, Endpoint, EndpointConfig, ServerConfig, TransportConfig, VarInt,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::protocol::Pin;
 
 const MAX_CONTROL_FRAME: usize = 24 * 1024 * 1024;
 const MAX_VIDEO_FRAME: usize = 4 * 1024 * 1024;
+const MAX_PEER_RELAY_FRAME: usize = 512 * 1024;
+const MAX_CLOUD_CTRL_FRAME: usize = 60 * 1024;
+const RELAY_PEER_TTL: Duration = Duration::from_secs(20);
 /// Per-peer video queue: absorbs large 3D-motion I-frames & camera pans without false drops
 /// while still bounding latency tightly (< 260 ms at 60 FPS).
 const VIDEO_QUEUE_CAP: usize = 16;
 
 const TAG_VOICE: u8 = 0x01;
 const TAG_SCREEN_AUDIO: u8 = 0x02;
+const TAG_RELAY_VOICE_OUT: u8 = 0x04;
+const TAG_RELAY_VOICE_IN: u8 = 0x05;
 const TAG_VIDEO_STREAM: u8 = 0x10;
+
+const CLOUD_KIND_CTRL: u8 = 0x01;
+const CLOUD_KIND_VOICE: u8 = 0x02;
+
+fn derive_relay_key(my_secret: &[u8; 32], peer_pub: &[u8; 32]) -> Option<LessSafeKey> {
+    let secret = StaticSecret::from(*my_secret);
+    let shared = secret.diffie_hellman(&PublicKey::from(*peer_pub));
+    if !shared.was_contributory() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(b"duolink/relay-aead/v1");
+    h.update(shared.as_bytes());
+    let key_bytes: [u8; 32] = h.finalize().into();
+    let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes).ok()?;
+    Some(LessSafeKey::new(unbound))
+}
+
+/// Pairwise E2E encryption (`X25519 + AES-256-GCM`) for 1-hop Peer Relay and Cloud WSS Relay.
+/// Neither intermediate peers nor the cloud relay can read control packets or Opus voice frames.
+pub(crate) fn relay_seal(my_secret: &[u8; 32], peer_pub: &[u8; 32], plain: &[u8]) -> Option<Vec<u8>> {
+    let key = derive_relay_key(my_secret, peer_pub)?;
+    let nonce_bytes: [u8; 12] = rand::random();
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut out = Vec::with_capacity(12 + plain.len() + 16);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(plain);
+    let tag = key.seal_in_place_separate_tag(nonce, Aad::empty(), &mut out[12..]).ok()?;
+    out.extend_from_slice(tag.as_ref());
+    Some(out)
+}
+
+pub(crate) fn relay_open(my_secret: &[u8; 32], peer_pub: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
+    if sealed.len() < 12 + 16 {
+        return None;
+    }
+    let key = derive_relay_key(my_secret, peer_pub)?;
+    let nonce_bytes: [u8; 12] = sealed[..12].try_into().ok()?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut buf = sealed[12..].to_vec();
+    let plain_len = key.open_in_place(nonce, Aad::empty(), &mut buf).ok()?.len();
+    buf.truncate(plain_len);
+    Some(buf)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -169,6 +221,13 @@ pub enum MeshEvent {
     PeerConnected([u8; 32]),
     PeerDisconnected([u8; 32]),
     Packet { from: [u8; 32], packet: MeshPacket },
+    CloudEvent { topic: String, time: u64, message: String },
+    CloudStatus(bool),
+}
+
+enum CloudOut {
+    Binary(Vec<u8>),
+    Text(String),
 }
 
 pub type VoiceSink = Arc<dyn Fn([u8; 32], bool, u32, u32, &[u8]) + Send + Sync>;
@@ -204,6 +263,13 @@ struct Shared {
     cert_fp: [u8; 32],
     peers: Mutex<HashMap<[u8; 32], PeerEntry>>,
     allowed_peers: RwLock<HashSet<[u8; 32]>>,
+    relay_helpers: Mutex<HashMap<[u8; 32], Vec<[u8; 32]>>>,
+    relayed_peers: Mutex<HashMap<[u8; 32], Instant>>,
+    cloud_url: Mutex<Option<String>>,
+    cloud_connected: AtomicBool,
+    cloud_tx: Mutex<Option<tokio::sync::mpsc::Sender<CloudOut>>>,
+    cloud_topics: Mutex<Vec<String>>,
+    cloud_task: Mutex<Option<tokio::task::AbortHandle>>,
     dialing: Mutex<HashMap<[u8; 32], DialSlot>>,
     dial_gen: AtomicU64,
     candidates: Mutex<Vec<String>>,
@@ -220,6 +286,41 @@ impl Shared {
         if self.events_tx.send(event).is_ok() {
             (self.wake)();
         }
+    }
+
+    fn note_relayed(&self, peer: [u8; 32]) {
+        self.relayed_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer, Instant::now());
+    }
+
+    fn is_allowed(&self, peer: &[u8; 32]) -> bool {
+        self.allowed_peers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(peer)
+    }
+
+    fn pick_relay_helper(&self, target: &[u8; 32]) -> Option<Connection> {
+        let helpers = self
+            .relay_helpers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(target)
+            .cloned()?;
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        for h in helpers {
+            if h == *target || h == self.my_public {
+                continue;
+            }
+            if let Some(entry) = peers.get(&h)
+                && entry.conn.close_reason().is_none()
+            {
+                return Some(entry.conn.clone());
+            }
+        }
+        None
     }
 
     fn auth_proof(&self, peer_pub: &[u8; 32], target_cert_fp: &[u8; 32]) -> Option<[u8; 32]> {
@@ -299,6 +400,13 @@ impl PeerMesh {
             cert_fp,
             peers: Mutex::new(HashMap::new()),
             allowed_peers: RwLock::new(HashSet::new()),
+            relay_helpers: Mutex::new(HashMap::new()),
+            relayed_peers: Mutex::new(HashMap::new()),
+            cloud_url: Mutex::new(None),
+            cloud_connected: AtomicBool::new(false),
+            cloud_tx: Mutex::new(None),
+            cloud_topics: Mutex::new(Vec::new()),
+            cloud_task: Mutex::new(None),
             dialing: Mutex::new(HashMap::new()),
             dial_gen: AtomicU64::new(0),
             candidates: Mutex::new(initial_candidates),
@@ -409,6 +517,86 @@ impl PeerMesh {
             .unwrap_or_else(|e| e.into_inner()) = allowed;
     }
 
+    /// Configures candidate 1-hop relay helpers per target peer (e.g. mutual members of
+    /// shared groups/servers). Direct QUIC P2P is always tried first; helpers are only used
+    /// when a direct UDP path to `target` is unavailable.
+    pub fn set_relay_helpers(&self, helpers: HashMap<[u8; 32], Vec<[u8; 32]>>) {
+        *self
+            .shared
+            .relay_helpers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = helpers;
+    }
+
+    pub fn is_cloud_connected(&self) -> bool {
+        self.shared.cloud_connected.load(Ordering::Relaxed)
+    }
+
+    /// Connects (or disconnects if `None`) the persistent DuoLink Cloud WebSocket for
+    /// 50ms push delivery + zero-knowledge E2E voice/control fallback relay.
+    pub fn set_cloud_url(&self, url: Option<String>) {
+        let clean = url
+            .as_deref()
+            .map(str::trim)
+            .map(|s| s.trim_end_matches('/').to_owned())
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+        {
+            let mut cur = self.shared.cloud_url.lock().unwrap_or_else(|e| e.into_inner());
+            if *cur == clean {
+                return;
+            }
+            *cur = clean.clone();
+        }
+        if let Some(prev) = self
+            .shared
+            .cloud_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            prev.abort();
+        }
+        *self.shared.cloud_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if self.shared.cloud_connected.swap(false, Ordering::Relaxed) {
+            self.shared.emit(MeshEvent::CloudStatus(false));
+        }
+
+        let Some(base) = clean else { return };
+        let my_b64 = URL_SAFE_NO_PAD.encode(self.shared.my_public);
+        let Some(ws_url) = crate::infra::cloud_ws_url(&base, &my_b64) else {
+            return;
+        };
+        let Some(rt) = &self.runtime else { return };
+        let shared = self.shared.clone();
+        let handle = rt.spawn(run_cloud_ws_loop(shared, ws_url));
+        *self.shared.cloud_task.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(handle.abort_handle());
+    }
+
+    /// Subscribes the Cloud WebSocket to inbox & server topics for instant push notifications.
+    pub fn set_cloud_topics(&self, mut topics: Vec<String>) {
+        topics.sort();
+        topics.dedup();
+        topics.truncate(64);
+        {
+            let mut cur = self.shared.cloud_topics.lock().unwrap_or_else(|e| e.into_inner());
+            if *cur == topics {
+                return;
+            }
+            *cur = topics.clone();
+        }
+        if let Some(tx) = self
+            .shared
+            .cloud_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            && let Ok(txt) = serde_json::to_string(&serde_json::json!({ "t": "sub", "topics": topics }))
+        {
+            let _ = tx.try_send(CloudOut::Text(txt));
+        }
+    }
+
     pub fn set_voice_sink(&self, sink: Option<VoiceSink>) {
         *self
             .shared
@@ -425,7 +613,7 @@ impl PeerMesh {
             .unwrap_or_else(|e| e.into_inner()) = sink;
     }
 
-    pub fn is_online(&self, peer: &[u8; 32]) -> bool {
+    pub fn is_direct(&self, peer: &[u8; 32]) -> bool {
         self.shared
             .peers
             .lock()
@@ -434,15 +622,39 @@ impl PeerMesh {
             .is_some_and(|entry| entry.conn.close_reason().is_none())
     }
 
-    pub fn online_peers(&self) -> HashSet<[u8; 32]> {
+    pub fn is_relayed(&self, peer: &[u8; 32]) -> bool {
+        if self.is_direct(peer) {
+            return false;
+        }
         self.shared
+            .relayed_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer)
+            .is_some_and(|ts| ts.elapsed() < RELAY_PEER_TTL)
+    }
+
+    pub fn is_online(&self, peer: &[u8; 32]) -> bool {
+        self.is_direct(peer) || self.is_relayed(peer)
+    }
+
+    pub fn online_peers(&self) -> HashSet<[u8; 32]> {
+        let mut set: HashSet<[u8; 32]> = self
+            .shared
             .peers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|(_, entry)| entry.conn.close_reason().is_none())
             .map(|(k, _)| *k)
-            .collect()
+            .collect();
+        let relayed = self.shared.relayed_peers.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, ts) in relayed.iter() {
+            if ts.elapsed() < RELAY_PEER_TTL {
+                set.insert(*k);
+            }
+        }
+        set
     }
 
     pub fn peer_rtt_ms(&self, peer: &[u8; 32]) -> Option<f64> {
@@ -611,17 +823,13 @@ impl PeerMesh {
         }
     }
 
-    /// Sends a control/chat/file/call packet over an active P2P QUIC link.
-    /// Returns `true` if the peer is online and queued for delivery.
+    /// Sends a control/chat/file/call packet using the 3-tier hybrid transport:
+    /// 1. Direct P2P QUIC link (Priority #1, always preferred).
+    /// 2. 1-hop E2E Peer Relay through an online mutual peer (Fallback #1, 0 RUB).
+    /// 3. Zero-knowledge E2E Cloud WebSocket Relay over HTTPS/443 (Fallback #2).
+    ///
+    /// Returns `true` if queued over any available transport.
     pub fn send_packet(&self, peer: [u8; 32], packet: MeshPacket) -> bool {
-        let conn = {
-            let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
-            peers
-                .get(&peer)
-                .filter(|e| e.conn.close_reason().is_none())
-                .map(|e| e.conn.clone())
-        };
-        let Some(conn) = conn else { return false };
         let Some(rt) = &self.runtime else { return false };
         let Ok(payload) = serde_json::to_vec(&packet) else {
             return false;
@@ -629,24 +837,60 @@ impl PeerMesh {
         if payload.len() > MAX_CONTROL_FRAME {
             return false;
         }
-        rt.spawn(async move {
-            let res: Result<(), ()> = async {
-                let (mut send, _) = conn.open_bi().await.map_err(|_| ())?;
-                let len = (payload.len() as u32).to_be_bytes();
-                send.write_all(&len).await.map_err(|_| ())?;
-                send.write_all(&payload).await.map_err(|_| ())?;
-                let _ = send.finish();
-                Ok(())
+
+        // Tier 1: Direct P2P QUIC connection (Priority #1)
+        let direct_conn = {
+            let peers = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+            peers
+                .get(&peer)
+                .filter(|e| e.conn.close_reason().is_none())
+                .map(|e| e.conn.clone())
+        };
+        if let Some(conn) = direct_conn {
+            spawn_bi_send(rt, conn, payload);
+            return true;
+        }
+
+        // Tier 2: 1-Hop E2E Peer Relay (for control/chat/call packets <= 512 KB)
+        if !matches!(packet, MeshPacket::Relay { .. })
+            && payload.len() <= MAX_PEER_RELAY_FRAME
+            && let Some(helper_conn) = self.shared.pick_relay_helper(&peer)
+            && let Some(sealed) = relay_seal(&self.shared.my_secret, &peer, &payload)
+        {
+            let wrapped = MeshPacket::Relay {
+                to: URL_SAFE_NO_PAD.encode(peer),
+                from: URL_SAFE_NO_PAD.encode(self.shared.my_public),
+                payload: URL_SAFE_NO_PAD.encode(sealed),
+            };
+            if let Ok(wrapped_bytes) = serde_json::to_vec(&wrapped) {
+                spawn_bi_send(rt, helper_conn, wrapped_bytes);
+                return true;
             }
-            .await;
-            if res.is_err() {
-                conn.close(VarInt::from_u32(2), b"write-err");
-            }
-        });
-        true
+        }
+
+        // Tier 3: Zero-knowledge E2E Cloud WebSocket Relay (passes any NAT / firewall / country)
+        if !matches!(packet, MeshPacket::Relay { .. })
+            && payload.len() <= MAX_CLOUD_CTRL_FRAME
+            && let Some(tx) = self
+                .shared
+                .cloud_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            && let Some(sealed) = relay_seal(&self.shared.my_secret, &peer, &payload)
+        {
+            let mut frame = Vec::with_capacity(1 + 32 + sealed.len());
+            frame.push(CLOUD_KIND_CTRL);
+            frame.extend_from_slice(&peer);
+            frame.extend_from_slice(&sealed);
+            return tx.try_send(CloudOut::Binary(frame)).is_ok();
+        }
+
+        false
     }
 
-    /// Sends a 20 ms Opus voice packet as an unreliable QUIC datagram to all call peers.
+    /// Sends a 20 ms Opus voice packet as an unreliable QUIC datagram to all call peers,
+    /// falling back transparently to 1-hop E2E Peer Relay or E2E Cloud WSS Relay when direct UDP is absent.
     pub fn send_voice(&self, peers: &[[u8; 32]], call_hash: u32, seq: u32, opus: &[u8]) {
         self.send_audio_datagram(TAG_VOICE, peers, call_hash, seq, opus);
     }
@@ -675,12 +919,51 @@ impl PeerMesh {
         buf.extend_from_slice(opus);
         let bytes = Bytes::from(buf);
 
-        let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
-        for peer in peers {
-            if let Some(entry) = guard.get(peer)
-                && entry.conn.close_reason().is_none()
-            {
-                let _ = entry.conn.send_datagram(bytes.clone());
+        let mut need_fallback: Vec<[u8; 32]> = Vec::new();
+        {
+            let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+            for peer in peers {
+                if let Some(entry) = guard.get(peer)
+                    && entry.conn.close_reason().is_none()
+                {
+                    let _ = entry.conn.send_datagram(bytes.clone());
+                } else if tag == TAG_VOICE {
+                    need_fallback.push(*peer);
+                }
+            }
+        }
+
+        if need_fallback.is_empty() {
+            return;
+        }
+
+        let cloud_tx = self
+            .shared
+            .cloud_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        for peer in need_fallback {
+            let Some(sealed) = relay_seal(&self.shared.my_secret, &peer, &bytes) else {
+                continue;
+            };
+            // Fallback #1: 1-hop E2E UDP Peer Relay through an online mutual peer
+            if let Some(helper) = self.shared.pick_relay_helper(&peer) {
+                let mut dg = Vec::with_capacity(1 + 32 + sealed.len());
+                dg.push(TAG_RELAY_VOICE_OUT);
+                dg.extend_from_slice(&peer);
+                dg.extend_from_slice(&sealed);
+                let _ = helper.send_datagram(Bytes::from(dg));
+                continue;
+            }
+            // Fallback #2: Zero-knowledge E2E Cloud WebSocket Relay over HTTPS/443
+            if let Some(ref tx) = cloud_tx {
+                let mut frame = Vec::with_capacity(1 + 32 + sealed.len());
+                frame.push(CLOUD_KIND_VOICE);
+                frame.extend_from_slice(&peer);
+                frame.extend_from_slice(&sealed);
+                let _ = tx.try_send(CloudOut::Binary(frame));
             }
         }
     }
@@ -988,25 +1271,51 @@ async fn register_and_pump(
                     return;
                 };
                 if let Ok(packet) = serde_json::from_slice::<MeshPacket>(&body) {
-                    // Handle 1-hop Peer-Relay forwarding transparently (only between authenticated peers).
-                    if let MeshPacket::Relay { ref to, .. } = packet
-                        && let Ok(to_vec) = URL_SAFE_NO_PAD.decode(to)
-                        && let Ok(to_key) = <[u8; 32]>::try_from(to_vec.as_slice())
-                        && to_key != s.my_public
-                    {
-                        let target = s
-                            .peers
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&to_key)
-                            .filter(|e| e.conn.close_reason().is_none())
-                            .map(|e| e.conn.clone());
-                        if let Some(target_conn) = target
-                            && let Ok((mut send, _)) = target_conn.open_bi().await
+                    // Handle 1-hop E2E Peer-Relay (both forwarding as helper & decrypting as recipient).
+                    if let MeshPacket::Relay { ref to, ref from, ref payload } = packet {
+                        let Ok(to_vec) = URL_SAFE_NO_PAD.decode(to) else { return };
+                        let Ok(to_key) = <[u8; 32]>::try_from(to_vec.as_slice()) else { return };
+                        if to_key != s.my_public {
+                            // Forward to target peer, stamping the authenticated sender `peer` so `from` cannot be spoofed.
+                            let target = s
+                                .peers
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&to_key)
+                                .filter(|e| e.conn.close_reason().is_none())
+                                .map(|e| e.conn.clone());
+                            if let Some(target_conn) = target {
+                                let stamped = MeshPacket::Relay {
+                                    to: to.clone(),
+                                    from: URL_SAFE_NO_PAD.encode(peer),
+                                    payload: payload.clone(),
+                                };
+                                if let Ok(out_bytes) = serde_json::to_vec(&stamped)
+                                    && out_bytes.len() <= MAX_PEER_RELAY_FRAME + 1024
+                                    && let Ok((mut send, _)) = target_conn.open_bi().await
+                                {
+                                    let _ = send.write_all(&(out_bytes.len() as u32).to_be_bytes()).await;
+                                    let _ = send.write_all(&out_bytes).await;
+                                    let _ = send.finish();
+                                }
+                            }
+                            return;
+                        }
+                        // Destined for us: decrypt pairwise E2E payload from `from`.
+                        let Ok(from_vec) = URL_SAFE_NO_PAD.decode(from) else { return };
+                        let Ok(from_key) = <[u8; 32]>::try_from(from_vec.as_slice()) else { return };
+                        if from_key == s.my_public || !s.is_allowed(&from_key) {
+                            return;
+                        }
+                        let Ok(sealed) = URL_SAFE_NO_PAD.decode(payload) else { return };
+                        let Some(plain) = relay_open(&s.my_secret, &from_key, &sealed) else {
+                            return;
+                        };
+                        if let Ok(inner) = serde_json::from_slice::<MeshPacket>(&plain)
+                            && !matches!(inner, MeshPacket::Relay { .. })
                         {
-                            let _ = send.write_all(&len_buf).await;
-                            let _ = send.write_all(&body).await;
-                            let _ = send.finish();
+                            s.note_relayed(from_key);
+                            s.emit(MeshEvent::Packet { from: from_key, packet: inner });
                         }
                         return;
                     }
@@ -1020,22 +1329,67 @@ async fn register_and_pump(
     let c_dg = conn.clone();
     let dg_task = tokio::spawn(async move {
         while let Ok(datagram) = c_dg.read_datagram().await {
-            if datagram.len() <= 9 {
+            if datagram.is_empty() {
                 continue;
             }
             let tag = datagram[0];
-            if tag != TAG_VOICE && tag != TAG_SCREEN_AUDIO {
-                continue;
-            }
-            let call_hash = u32::from_be_bytes(datagram[1..5].try_into().unwrap());
-            let seq = u32::from_be_bytes(datagram[5..9].try_into().unwrap());
-            let sink = s_dg
-                .voice_sink
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if let Some(sink) = sink {
-                sink(peer, tag == TAG_SCREEN_AUDIO, call_hash, seq, &datagram[9..]);
+            if tag == TAG_VOICE || tag == TAG_SCREEN_AUDIO {
+                if datagram.len() <= 9 {
+                    continue;
+                }
+                let call_hash = u32::from_be_bytes(datagram[1..5].try_into().unwrap());
+                let seq = u32::from_be_bytes(datagram[5..9].try_into().unwrap());
+                let sink = s_dg
+                    .voice_sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(sink) = sink {
+                    sink(peer, tag == TAG_SCREEN_AUDIO, call_hash, seq, &datagram[9..]);
+                }
+            } else if tag == TAG_RELAY_VOICE_OUT && datagram.len() > 1 + 32 + 28 {
+                // Helper forwards E2E voice datagram to target peer, stamping authenticated `peer` as source.
+                let dest: [u8; 32] = datagram[1..33].try_into().unwrap();
+                if dest == s_dg.my_public {
+                    continue;
+                }
+                let target = s_dg
+                    .peers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&dest)
+                    .filter(|e| e.conn.close_reason().is_none())
+                    .map(|e| e.conn.clone());
+                if let Some(target_conn) = target {
+                    let mut fwd = Vec::with_capacity(datagram.len());
+                    fwd.push(TAG_RELAY_VOICE_IN);
+                    fwd.extend_from_slice(&peer);
+                    fwd.extend_from_slice(&datagram[33..]);
+                    let _ = target_conn.send_datagram(Bytes::from(fwd));
+                }
+            } else if tag == TAG_RELAY_VOICE_IN && datagram.len() > 1 + 32 + 28 {
+                // Recipient decrypts pairwise E2E voice datagram forwarded by a mutual peer.
+                let src: [u8; 32] = datagram[1..33].try_into().unwrap();
+                if src == s_dg.my_public || !s_dg.is_allowed(&src) {
+                    continue;
+                }
+                let Some(plain) = relay_open(&s_dg.my_secret, &src, &datagram[33..]) else {
+                    continue;
+                };
+                if plain.len() <= 9 || (plain[0] != TAG_VOICE && plain[0] != TAG_SCREEN_AUDIO) {
+                    continue;
+                }
+                s_dg.note_relayed(src);
+                let call_hash = u32::from_be_bytes(plain[1..5].try_into().unwrap());
+                let seq = u32::from_be_bytes(plain[5..9].try_into().unwrap());
+                let sink = s_dg
+                    .voice_sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(sink) = sink {
+                    sink(src, plain[0] == TAG_SCREEN_AUDIO, call_hash, seq, &plain[9..]);
+                }
             }
         }
     });
@@ -1163,6 +1517,165 @@ async fn register_and_pump(
     }
 }
 
+fn spawn_bi_send(rt: &tokio::runtime::Runtime, conn: Connection, payload: Vec<u8>) {
+    rt.spawn(async move {
+        let res: Result<(), ()> = async {
+            let (mut send, _) = conn.open_bi().await.map_err(|_| ())?;
+            let len = (payload.len() as u32).to_be_bytes();
+            send.write_all(&len).await.map_err(|_| ())?;
+            send.write_all(&payload).await.map_err(|_| ())?;
+            let _ = send.finish();
+            Ok(())
+        }
+        .await;
+        if res.is_err() {
+            conn.close(VarInt::from_u32(2), b"write-err");
+        }
+    });
+}
+
+#[derive(Deserialize)]
+struct CloudPushMsg {
+    t: String,
+    #[serde(default)]
+    topic: String,
+    #[serde(default)]
+    time: u64,
+    #[serde(default)]
+    message: String,
+}
+
+async fn run_cloud_ws_loop(shared: Arc<Shared>, ws_url: String) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut backoff_secs = 1u64;
+    loop {
+        let connect_res = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(&ws_url),
+        )
+        .await;
+        if let Ok(Ok((ws_stream, _))) = connect_res {
+            backoff_secs = 1;
+            let (mut ws_write, mut ws_read) = ws_stream.split();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<CloudOut>(256);
+            *shared.cloud_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+            shared.cloud_connected.store(true, Ordering::Relaxed);
+            shared.emit(MeshEvent::CloudStatus(true));
+
+            // Immediately subscribe to all current inbox + server topics.
+            let initial_topics = shared
+                .cloud_topics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if !initial_topics.is_empty()
+                && let Ok(sub_txt) =
+                    serde_json::to_string(&serde_json::json!({ "t": "sub", "topics": initial_topics }))
+            {
+                let _ = ws_write.send(WsMessage::Text(sub_txt.into())).await;
+            }
+
+            let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
+            ping_iv.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = ping_iv.tick() => {
+                        if ws_write.send(WsMessage::Text("{\"t\":\"ping\"}".into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    out = rx.recv() => {
+                        match out {
+                            Some(CloudOut::Binary(bin)) => {
+                                if ws_write.send(WsMessage::Binary(bin.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(CloudOut::Text(txt)) => {
+                                if ws_write.send(WsMessage::Text(txt.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    incoming = ws_read.next() => {
+                        match incoming {
+                            Some(Ok(WsMessage::Binary(data))) => {
+                                handle_cloud_binary(&shared, &data);
+                            }
+                            Some(Ok(WsMessage::Text(txt))) => {
+                                if let Ok(ev) = serde_json::from_str::<CloudPushMsg>(txt.as_str())
+                                    && ev.t == "ev"
+                                    && !ev.topic.is_empty()
+                                    && !ev.message.is_empty()
+                                {
+                                    shared.emit(MeshEvent::CloudEvent {
+                                        topic: ev.topic,
+                                        time: ev.time,
+                                        message: ev.message,
+                                    });
+                                }
+                            }
+                            Some(Ok(WsMessage::Ping(p))) => {
+                                let _ = ws_write.send(WsMessage::Pong(p)).await;
+                            }
+                            Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            *shared.cloud_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if shared.cloud_connected.swap(false, Ordering::Relaxed) {
+                shared.emit(MeshEvent::CloudStatus(false));
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(15);
+    }
+}
+
+fn handle_cloud_binary(shared: &Shared, data: &[u8]) {
+    if data.len() < 1 + 32 + 28 {
+        return;
+    }
+    let kind = data[0];
+    let Ok(src) = <[u8; 32]>::try_from(&data[1..33]) else {
+        return;
+    };
+    if src == shared.my_public || !shared.is_allowed(&src) {
+        return;
+    }
+    let Some(plain) = relay_open(&shared.my_secret, &src, &data[33..]) else {
+        return;
+    };
+    shared.note_relayed(src);
+    if kind == CLOUD_KIND_CTRL {
+        if let Ok(packet) = serde_json::from_slice::<MeshPacket>(&plain)
+            && !matches!(packet, MeshPacket::Relay { .. })
+        {
+            shared.emit(MeshEvent::Packet { from: src, packet });
+        }
+    } else if kind == CLOUD_KIND_VOICE
+        && plain.len() > 9
+        && (plain[0] == TAG_VOICE || plain[0] == TAG_SCREEN_AUDIO)
+    {
+        let call_hash = u32::from_be_bytes(plain[1..5].try_into().unwrap());
+        let seq = u32::from_be_bytes(plain[5..9].try_into().unwrap());
+        let sink = shared
+            .voice_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            sink(src, plain[0] == TAG_SCREEN_AUDIO, call_hash, seq, &plain[9..]);
+        }
+    }
+}
+
 pub fn call_id_hash(call_id: &str) -> u32 {
     let h = Sha256::digest(call_id.as_bytes());
     u32::from_be_bytes(h[..4].try_into().unwrap())
@@ -1173,6 +1686,101 @@ mod tests {
     use super::*;
     use rand::rngs::OsRng;
     use std::thread;
+
+    #[test]
+    fn relay_crypto_roundtrip_rejects_wrong_key() {
+        let sa = StaticSecret::random_from_rng(OsRng);
+        let pa = PublicKey::from(&sa).to_bytes();
+        let sb = StaticSecret::random_from_rng(OsRng);
+        let pb = PublicKey::from(&sb).to_bytes();
+        let sc = StaticSecret::random_from_rng(OsRng);
+
+        let sealed = relay_seal(&sa.to_bytes(), &pb, b"secret voice frame").unwrap();
+        assert_ne!(&sealed[12..], b"secret voice frame");
+        assert_eq!(
+            relay_open(&sb.to_bytes(), &pa, &sealed).unwrap(),
+            b"secret voice frame"
+        );
+        // Intermediate helper C cannot decrypt traffic between A and B.
+        assert!(relay_open(&sc.to_bytes(), &pa, &sealed).is_none());
+    }
+
+    #[test]
+    fn one_hop_peer_relay_delivers_chat_and_voice_between_unconnected_peers() {
+        let sa = StaticSecret::random_from_rng(OsRng);
+        let pa = PublicKey::from(&sa).to_bytes();
+        let sb = StaticSecret::random_from_rng(OsRng);
+        let pb = PublicKey::from(&sb).to_bytes();
+        let sc = StaticSecret::random_from_rng(OsRng);
+        let pc = PublicKey::from(&sc).to_bytes();
+
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let ma = PeerMesh::start(sa.to_bytes(), pa, wake.clone()).unwrap();
+        let mb = PeerMesh::start(sb.to_bytes(), pb, wake.clone()).unwrap();
+        let mc = PeerMesh::start(sc.to_bytes(), pc, wake).unwrap();
+
+        // A <-> C and B <-> C are connected directly; A <-> B have NO direct link.
+        ma.set_allowed_peers([pb, pc].into());
+        mb.set_allowed_peers([pa, pc].into());
+        mc.set_allowed_peers([pa, pb].into());
+
+        let (addrs_c, fp_c) = mc.local_candidates();
+        ma.connect(pc, addrs_c.clone(), fp_c.clone());
+        mb.connect(pc, addrs_c, fp_c);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ma.is_direct(&pc) || !mb.is_direct(&pc) || !mc.is_direct(&pa) || !mc.is_direct(&pb) {
+            assert!(std::time::Instant::now() < deadline, "peers did not connect to helper C");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!ma.is_direct(&pb));
+
+        ma.set_relay_helpers([(pb, vec![pc])].into());
+        mb.set_relay_helpers([(pa, vec![pc])].into());
+
+        let voice_got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let v_clone = voice_got.clone();
+        mb.set_voice_sink(Some(Arc::new(move |from, is_screen, _hash, seq, data| {
+            if from == pa && !is_screen && seq == 11 {
+                *v_clone.lock().unwrap() = data.to_vec();
+            }
+        })));
+
+        assert!(ma.send_packet(
+            pb,
+            MeshPacket::Chat {
+                id: "relayed-1".into(),
+                chat_id: "srv:test".into(),
+                body: "через релей".into(),
+                ts: 777,
+                reply_to: None,
+            }
+        ));
+        ma.send_voice(&[pb], 55, 11, b"relayed-opus");
+
+        let mut got_chat = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            for ev in mb.drain_events() {
+                if let MeshEvent::Packet {
+                    from,
+                    packet: MeshPacket::Chat { body, .. },
+                } = ev
+                {
+                    assert_eq!(from, pa);
+                    assert_eq!(body, "через релей");
+                    got_chat = true;
+                }
+            }
+            if got_chat && voice_got.lock().unwrap().as_slice() == b"relayed-opus" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got_chat, "relayed chat packet not delivered via 1-hop helper C");
+        assert_eq!(voice_got.lock().unwrap().as_slice(), b"relayed-opus");
+        assert!(mb.is_relayed(&pa));
+    }
 
     #[test]
     fn two_peers_authenticate_exchange_chat_voice_and_video() {

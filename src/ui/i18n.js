@@ -118,6 +118,12 @@ const EN = Object.freeze({
   "Исходящие запросы": "Sent requests",
   "Проверяем…": "Checking…",
   "Завершите сессию для обновления": "End the session to update",
+  "Облачный узел": "Cloud node",
+  "Публичные зеркала": "Public mirrors",
+  "Облачный узел сохранён и подключается.": "Cloud node saved and connecting.",
+  "Используются публичные зеркала синхронизации.": "Using public sync mirrors.",
+  "Не удалось сохранить адрес облачного узла.": "Could not save cloud node address.",
+  "Укажите адрес с https:// (например https://duolink-cloud.xxx.workers.dev)": "Enter an https:// URL (e.g. https://duolink-cloud.xxx.workers.dev)",
   "Не удалось обновить. Проверьте ещё раз.": "Couldn't update. Check again.",
 
   "Проверяем драйвер и брандмауэр…": "Checking the controller driver and firewall…",

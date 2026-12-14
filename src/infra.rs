@@ -49,16 +49,61 @@ pub(crate) const STUN: [SocketAddrV4; 2] = [
     SocketAddrV4::new(std::net::Ipv4Addr::new(162, 159, 192, 9), 3478),
 ];
 
-fn curl() -> Result<Command> {
+static CLOUD_URL: Mutex<Option<String>> = Mutex::new(None);
+
+fn normalize_cloud_url(raw: &str) -> Option<String> {
+    let url = raw.trim().trim_end_matches('/');
+    if url.starts_with("https://") || url.starts_with("http://") {
+        Some(url.to_owned())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn set_cloud_url(url: Option<String>) {
+    let clean = url.as_deref().and_then(normalize_cloud_url);
+    *CLOUD_URL.lock().unwrap_or_else(|e| e.into_inner()) = clean;
+}
+
+/// Configured always-on DuoLink Cloud URL (user setting > DUOLINK_CLOUD_URL env > compile-time default).
+pub(crate) fn cloud_url() -> Option<String> {
+    if let Some(url) = CLOUD_URL.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Some(url);
+    }
+    if let Ok(url) = std::env::var("DUOLINK_CLOUD_URL")
+        && let Some(clean) = normalize_cloud_url(&url)
+    {
+        return Some(clean);
+    }
+    option_env!("DUOLINK_CLOUD_URL").and_then(normalize_cloud_url)
+}
+
+pub(crate) fn cloud_ws_url(base: &str, my_pubkey_b64: &str) -> Option<String> {
+    let clean = normalize_cloud_url(base)?;
+    let ws_base = if let Some(rest) = clean.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else {
+        let rest = clean.strip_prefix("http://")?;
+        format!("ws://{rest}")
+    };
+    Some(format!("{ws_base}/ws?id={my_pubkey_b64}"))
+}
+
+fn curl_for(origin: &str) -> Result<Command> {
     let mut command = Command::new(system_tool("curl.exe")?);
-    command.args(["-q", "--silent", "--proto", "=https"])
+    let proto = if origin.starts_with("http://") { "=http,https" } else { "=https" };
+    command.args(["-q", "--silent", "--proto", proto])
         .creation_flags(CREATE_NO_WINDOW);
     Ok(command)
 }
 
-/// Every signalling origin to use, best first. `DUOLINK_SIGNAL_URL` replaces the
-/// public list with a self-hosted instance.
-fn origins() -> Vec<String> {
+fn curl() -> Result<Command> {
+    curl_for("https://")
+}
+
+/// Public signalling origins (used directly or as fallback behind DuoLink Cloud).
+/// `DUOLINK_SIGNAL_URL` replaces the public list with a self-hosted instance.
+fn public_origins() -> Vec<String> {
     if let Ok(url) = std::env::var("DUOLINK_SIGNAL_URL") {
         let url = url.trim().trim_end_matches('/').to_owned();
         if url.starts_with("https://") || url.starts_with("http://") {
@@ -112,8 +157,8 @@ impl PostBudget {
 
 static POST_BUDGET: Mutex<Option<PostBudget>> = Mutex::new(None);
 
-fn signal_curl(direct: bool) -> Result<Command> {
-    let mut command = curl()?;
+fn signal_curl(origin: &str, direct: bool) -> Result<Command> {
+    let mut command = curl_for(origin)?;
     command.args(["--connect-timeout", "3"]);
     if direct {
         command.args(["--noproxy", "*"]);
@@ -137,10 +182,46 @@ pub(crate) struct SignalEvent {
 }
 
 pub(crate) fn post(topic: &str, body: &str, timeout: &str) -> Result<u16> {
-    // A public ntfy instance allows only 250 messages per day per IP, and every
-    // DuoLink user behind the same NAT shares it. A local token bucket stops a
-    // retry storm from burning it, and a rate-limited instance is skipped in
-    // favour of another public one so friends and calls keep working.
+    // 1. If a dedicated DuoLink Cloud node is configured, write to its permanent D1
+    //    database first (zero 250/day ntfy cap + instant 50ms WebSocket push).
+    if let Some(cloud) = cloud_url()
+        && let Ok(status) = post_to(&cloud, topic, body, timeout)
+        && (200..300).contains(&status)
+    {
+        // Best-effort background mirror to a public ntfy origin for peers without the
+        // cloud URL configured yet (only when plenty of daily ntfy budget remains).
+        let can_mirror = {
+            let mut guard = POST_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+            let budget = guard.get_or_insert_with(PostBudget::new);
+            budget.prune();
+            if budget.sent_today < DAILY_POST_LIMIT.saturating_sub(40) {
+                budget.sent_today = budget.sent_today.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if can_mirror {
+            let topic_bg = topic.to_owned();
+            let body_bg = body.to_owned();
+            let timeout_bg = timeout.to_owned();
+            thread::spawn(move || {
+                for origin in public_origins() {
+                    if is_blocked(&origin) {
+                        continue;
+                    }
+                    match post_to(&origin, &topic_bg, &body_bg, &timeout_bg) {
+                        Ok(s) if (200..300).contains(&s) => break,
+                        Ok(429) => block(&origin),
+                        _ => {}
+                    }
+                }
+            });
+        }
+        return Ok(status);
+    }
+
+    // 2. Fallback to public ntfy mirrors with local token-bucket rate protection.
     let sleep_for = {
         let mut guard = POST_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
         let budget = guard.get_or_insert_with(PostBudget::new);
@@ -161,7 +242,7 @@ pub(crate) fn post(topic: &str, body: &str, timeout: &str) -> Result<u16> {
     }
     let mut blocked_by_limit = false;
     let mut last_error: Option<anyhow::Error> = None;
-    for origin in origins() {
+    for origin in public_origins() {
         if is_blocked(&origin) {
             blocked_by_limit = true;
             continue;
@@ -184,7 +265,7 @@ pub(crate) fn post(topic: &str, body: &str, timeout: &str) -> Result<u16> {
 
 fn post_to(origin: &str, topic: &str, body: &str, timeout: &str) -> Result<u16> {
     let run = |direct: bool| -> Result<u16> {
-        let mut child = signal_curl(direct)?
+        let mut child = signal_curl(origin, direct)?
             .args(["--max-time", timeout, "--data-binary", "@-",
                 "--output", "NUL", "--write-out", "%{http_code}"])
             .arg(format!("{origin}/{topic}"))
@@ -219,7 +300,12 @@ pub(crate) fn history(topic: &str, timeout: &str) -> Result<Vec<SignalEvent>> {
     let mut events = Vec::new();
     let mut any_ok = false;
     let mut last_error: Option<anyhow::Error> = None;
-    for origin in origins() {
+    let mut all_origins = Vec::new();
+    if let Some(cloud) = cloud_url() {
+        all_origins.push(cloud);
+    }
+    all_origins.extend(public_origins());
+    for origin in all_origins {
         match history_from(&origin, topic, timeout) {
             Ok(mut found) => {
                 any_ok = true;
@@ -236,7 +322,7 @@ pub(crate) fn history(topic: &str, timeout: &str) -> Result<Vec<SignalEvent>> {
 
 fn history_from(origin: &str, topic: &str, timeout: &str) -> Result<Vec<SignalEvent>> {
     let request = |direct: bool| {
-        signal_curl(direct)?
+        signal_curl(origin, direct)?
             .args(["--fail", "--max-time", timeout, "--write-out", "\n%{http_code}"])
             .arg(format!("{origin}/{topic}/json?poll=1&since=all"))
             .stdin(Stdio::null())
@@ -285,7 +371,7 @@ impl Subscription {
         let children = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let receive = Arc::new(Mutex::new(receive));
-        for origin in origins() {
+        for origin in public_origins() {
             let origin = origin.clone();
             let topic = topic.clone();
             let children = children.clone();
@@ -311,7 +397,7 @@ fn listen(
     let mut direct = true;
     while !stop.load(Ordering::Relaxed) {
         let spawn = |use_direct: bool| -> Option<Child> {
-            signal_curl(use_direct)
+            signal_curl(origin, use_direct)
                 .ok()?
                 .args([
                     "--fail", "--no-buffer", "--max-time", "1800",

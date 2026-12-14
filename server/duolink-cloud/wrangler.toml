@@ -1,0 +1,19 @@
+name = "duolink-cloud"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+# Free-tier SQLite database (5 GB storage, 5M reads/day, 100k writes/day, no card required).
+# Run .\deploy.ps1 to create the D1 database and fill in database_id automatically.
+[[d1_databases]]
+binding = "DB"
+database_name = "duolink-cloud"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# Free-tier SQLite-backed Durable Object with WebSocket Hibernation (100k req/day free).
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "RelayHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayHub"]
