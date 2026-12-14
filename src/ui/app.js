@@ -182,7 +182,7 @@ function applyCardTint(card, peerId, ver) {
     try { color = extractImageTint(img); } catch {}
     const resolved = color || fallbackTintForId(peerId);
     tileTintCache.set(key, resolved);
-    for (const el of document.querySelectorAll(`.call-card[data-peer-id="${peerId}"]`)) {
+    for (const el of document.querySelectorAll(`.call-card[data-peer-id="${peerId}"], .profile-banner[data-peer-id="${peerId}"]`)) {
       if (el.dataset.tintKey === key) {
         el.style.setProperty("--card-bg", resolved);
       }
@@ -2889,6 +2889,65 @@ function switchSettingsTab(tab) {
   renderHotkeys();
 }
 
+let profileTarget = null;
+
+function openUserProfile(peerId, triggerEl = null) {
+  if (!state || !peerId) return;
+  const isSelf = peerId === state.me?.id;
+  const friend = !isSelf ? (state.friends || []).find((f) => f.id === peerId) : null;
+  let srvMember = null;
+  if (!isSelf && !friend) {
+    for (const s of state.servers || []) {
+      const m = (s.members || []).find((x) => x.id === peerId);
+      if (m) { srvMember = m; break; }
+    }
+  }
+  const msgSender = !isSelf && !friend && !srvMember
+    ? (state.messages || []).find((m) => m.sender === peerId)
+    : null;
+  const name = isSelf ? state.me.name : (friend?.name || srvMember?.name || msgSender?.senderName || peerId);
+  const tag = isSelf ? state.me.tag : (friend?.tag || "");
+  const online = isSelf ? !state.dnd : Boolean(friend?.online || srvMember?.online);
+  const inCall = Boolean(state.call?.participants?.some((p) => p.id === peerId));
+  profileTarget = { id: peerId, name, tag, isSelf, friend, online, inCall };
+
+  const banner = $("profile-banner");
+  if (banner) {
+    banner.dataset.peerId = peerId;
+    banner.dataset.tintKey = "";
+    applyCardTint(banner, peerId, state.avatars?.[peerId]);
+  }
+  avatar($("profile-avatar"), name, peerId);
+  const dot = $("profile-dot");
+  if (dot) {
+    dot.className = `dot${isSelf && state.dnd ? " dnd" : online ? " live" : ""}`;
+  }
+  text("profile-name", name);
+  const tagBtn = $("profile-tag");
+  if (tagBtn) {
+    const handle = tag ? `${name}#${tag}` : "";
+    tagBtn.hidden = !handle;
+    text("profile-tag-text", handle);
+  }
+  const statusTxt = isSelf
+    ? (state.dnd ? pick("Не беспокоить", "Do not disturb") : inCall ? pick("В звонке", "In a call") : pick("В сети · Вы", "Online · You"))
+    : inCall
+      ? pick("В звонке", "In a call")
+      : online
+        ? pick("В сети", "Online")
+        : pick("Не в сети", "Offline");
+  text("profile-status", statusTxt);
+  show("profile-actions-self", isSelf);
+  show("profile-actions-peer", !isSelf && Boolean(friend));
+  show("profile-game-btn", Boolean(friend && state.host?.phase === "live"));
+  const avBtn = $("profile-avatar-btn");
+  if (avBtn) {
+    const hasImg = Boolean(state.avatars?.[peerId]);
+    avBtn.title = hasImg ? pick("Открыть аватар на весь экран", "View full-size avatar") : name;
+  }
+  openDialogFrom($("profile-modal"), triggerEl);
+}
+
 let msgMenuTarget = null;
 
 function closeMsgMenu() {
@@ -2947,10 +3006,11 @@ function openFriendMenu(friend, x, y) {
   text("friend-menu-sub", friend.online ? tr("В сети") : tr("Офлайн"));
   const pinned = pinnedChats.has(friend.chatId);
   text("friend-menu-pin", pinned ? pick("Открепить", "Unpin") : pick("Закрепить", "Pin"));
+  show("friend-menu-profile", true);
   show("friend-menu-game", true);
   show("friend-menu-copy", true);
   text("friend-menu-remove", tr("Удалить из друзей"));
-  positionContextMenu($("friend-menu"), x, y, 224);
+  positionContextMenu($("friend-menu"), x, y, 250);
 }
 
 function openGroupMenu(group, x, y) {
@@ -2960,6 +3020,7 @@ function openGroupMenu(group, x, y) {
   text("friend-menu-sub", pick(`${group.memberCount} участн.`, `${group.memberCount} members`));
   const pinned = pinnedChats.has(group.chatId);
   text("friend-menu-pin", pinned ? pick("Открепить", "Unpin") : pick("Закрепить", "Pin"));
+  show("friend-menu-profile", false);
   show("friend-menu-game", false);
   show("friend-menu-copy", false);
   text("friend-menu-remove", tr("Выйти из группы"));
@@ -2992,6 +3053,7 @@ function openQuickSwitcher() {
     || $("server-invite-modal")?.open
     || $("channel-modal")?.open
     || $("server-settings-modal")?.open
+    || $("profile-modal")?.open
   ) return;
   const dlg = $("quick-switcher");
   if (!dlg) return;
@@ -3782,6 +3844,77 @@ document.addEventListener("click", (e) => {
       case "clear_avatar":
         send("set_avatar", { data_b64: "" });
         break;
+      case "open_my_profile":
+        if (state?.me?.id) openUserProfile(state.me.id, b);
+        break;
+      case "close_profile":
+        closeDialogAnimated($("profile-modal"));
+        break;
+      case "zoom_profile_avatar": {
+        const p = profileTarget;
+        if (!p) break;
+        const ver = state?.avatars?.[p.id];
+        if (!ver) {
+          if (p.isSelf) $("avatar-file").click();
+          break;
+        }
+        const dlg = $("profile-modal");
+        const srcEl = $("profile-avatar");
+        if (dlg?.open) {
+          dlg.classList.remove("is-open", "is-closing");
+          dlg.close();
+          cancelAnims(dlg);
+        }
+        openLightbox(`/avatar/${encodeURIComponent(p.id)}.img?v=${encodeURIComponent(ver)}`, p.name, null, srcEl);
+        break;
+      }
+      case "copy_profile_handle": {
+        const p = profileTarget;
+        if (p?.tag) {
+          navigator.clipboard?.writeText(`${p.name}#${p.tag}`).then(() => toast(tr("Ник скопирован")), () => {});
+        }
+        break;
+      }
+      case "profile_dm": {
+        const f = profileTarget?.friend;
+        closeDialogAnimated($("profile-modal"));
+        if (f?.chatId) {
+          send("select_server", { server_id: null });
+          send("open_chat", { chat_id: f.chatId });
+          if (!wide()) go("play");
+        }
+        break;
+      }
+      case "profile_call": {
+        const f = profileTarget?.friend;
+        closeDialogAnimated($("profile-modal"));
+        if (f?.chatId) send("call_start", { chat_id: f.chatId });
+        break;
+      }
+      case "profile_game": {
+        const f = profileTarget?.friend;
+        closeDialogAnimated($("profile-modal"));
+        if (f?.id) send("invite", { id: f.id });
+        break;
+      }
+      case "profile_settings":
+        closeDialogAnimated($("profile-modal"));
+        send("refresh_devices");
+        switchSettingsTab("general");
+        openDialogFrom(settings, $("me-settings-btn"));
+        break;
+      case "friend_menu_profile": {
+        const t = friendMenuTarget;
+        closeFriendMenu();
+        if (t?.kind === "friend" && t.id) openUserProfile(t.id);
+        break;
+      }
+      case "peer_menu_profile": {
+        const pid = peerMenuId;
+        closePeerMenu();
+        if (pid) openUserProfile(pid);
+        break;
+      }
       case "msg_menu_react": {
         const t = msgMenuTarget;
         const emoji = b.dataset.emoji;
@@ -4159,6 +4292,21 @@ document.addEventListener("click", (e) => {
     return;
   }
   if (!e.target.closest("#peer-menu")) closePeerMenu();
+  const msgSenderClick = e.target.closest(".msg[data-msg-id] .msg-gutter .avatar, .msg[data-msg-id] .msg-meta b");
+  if (msgSenderClick) {
+    const row = msgSenderClick.closest(".msg[data-msg-id]");
+    const inDrawer = Boolean(row?.closest("#voice-drawer"));
+    const pool = inDrawer ? (state?.drawerMessages || []) : (state?.messages || []);
+    const m = pool.find((x) => x.id === row?.dataset.msgId);
+    if (m?.sender) openUserProfile(m.sender, msgSenderClick);
+    return;
+  }
+  const chatAv = e.target.closest("#chat-avatar");
+  if (chatAv && state?.activeChat?.startsWith("dm:")) {
+    const f = (state.friends || []).find((x) => x.chatId === state.activeChat);
+    if (f) openUserProfile(f.id, chatAv);
+    return;
+  }
   if (!e.target.closest("#friend-menu")) closeFriendMenu();
   if (!e.target.closest("#msg-menu")) closeMsgMenu();
   const liveCard = e.target.closest(".call-card[data-sharing='1']");
@@ -4787,6 +4935,7 @@ $("cloud-url-form")?.addEventListener("submit", (e) => {
   e.preventDefault();
   send("set_cloud_url", { url: ($("cloud-url-input")?.value || "").trim() });
 });
+$("profile-modal")?.addEventListener("click", (e) => { if (e.target === $("profile-modal")) closeDialogAnimated($("profile-modal")); });
 $("screen-picker").addEventListener("click", (e) => { if (e.target === $("screen-picker")) closeDialogAnimated($("screen-picker")); });
 $("add-to-call-modal").addEventListener("click", (e) => { if (e.target === $("add-to-call-modal")) closeDialogAnimated($("add-to-call-modal")); });
 $("server-modal")?.addEventListener("click", (e) => { if (e.target === $("server-modal")) closeDialogAnimated($("server-modal")); });

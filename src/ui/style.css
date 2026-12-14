@@ -218,26 +218,26 @@ main > #play { margin-block: auto; width: 100%; }
 .call-card-caption small:not([hidden])::before { content: "· "; }
 
 .call-controls {
-  position: absolute;
-  left: 50%;
-  bottom: 14px;
+  position: relative;
   z-index: 14;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
+  align-self: center;
+  flex: none;
   opacity: 0;
   pointer-events: none;
-  transform: translate(-50%, 8px) scale(.97);
+  transform: translateY(5px) scale(.98);
   transition: opacity 220ms var(--ease-fluid), transform 260ms var(--ease-fluid);
 }
 .call-stage:hover .call-controls {
   opacity: 1;
   pointer-events: auto;
-  transform: translate(-50%, 0) scale(1);
+  transform: none;
 }
 @media (hover: none) {
-  .call-controls { opacity: 1; pointer-events: auto; transform: translate(-50%, 0) scale(1); }
+  .call-controls { opacity: 1; pointer-events: auto; transform: none; }
 }
 .call-controls-pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px; border-radius: var(--pill); background: rgb(18 18 22 / .9); backdrop-filter: blur(12px); border: 1px solid var(--rim); box-shadow: 0 8px 24px rgb(0 0 0 / .45); }
 .call-controls-pill .round { width: 42px; height: 42px; }
@@ -283,6 +283,103 @@ button svg { pointer-events: none; }
 .msg-menu-emoji { width: 32px; height: 32px; border: 0; border-radius: 8px; background: transparent; font-size: 17px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; transition: background-color 140ms, transform 180ms var(--ease-fluid); }
 .msg-menu-emoji:hover { background: var(--hover); transform: scale(1.14); }
 .msg-menu-emoji:active { transform: scale(.96); }
+
+/* User Profile Card Modal */
+dialog.profile-modal { width: min(390px, calc(100vw - 28px)); }
+.profile-card { padding: 0; overflow: hidden; }
+.profile-banner {
+  position: relative;
+  height: 98px;
+  background: linear-gradient(155deg, var(--card-bg, #27272a) 0%, #141418 100%);
+  border-bottom: 1px solid var(--sep);
+}
+.profile-banner::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 22% 18%, rgb(255 255 255 / .12), transparent 62%);
+  pointer-events: none;
+}
+.profile-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
+  width: 32px;
+  height: 32px;
+  background: rgb(0 0 0 / .36);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgb(255 255 255 / .1);
+  color: #f4f4f5;
+}
+.profile-close:hover { background: rgb(0 0 0 / .58); }
+.profile-body {
+  padding: 0 22px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.profile-avatar-btn {
+  position: relative;
+  align-self: flex-start;
+  margin-top: -48px;
+  padding: 0;
+  border: 4px solid var(--bg);
+  border-radius: 50%;
+  background: var(--bg);
+  cursor: pointer;
+  transition: transform 200ms var(--ease-fluid);
+}
+.profile-avatar-btn:hover { transform: scale(1.03); }
+.profile-avatar-btn:active { transform: scale(.98); }
+.profile-avatar-btn .profile-avatar {
+  width: 92px;
+  height: 92px;
+  font-size: 36px;
+}
+.profile-avatar-btn .dot {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 18px;
+  height: 18px;
+  border: 3px solid var(--bg);
+}
+.profile-identity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+.profile-identity h2 { font-size: 22px; font-weight: 700; margin: 0; }
+.profile-tag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--sep);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background-color 150ms, color 150ms;
+}
+.profile-tag-pill:hover { background: var(--hover); color: var(--text); }
+.profile-tag-pill svg { width: 12px; height: 12px; }
+.profile-status { font-size: 13.5px; margin: -2px 0 4px; }
+.profile-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+.profile-actions .btn { flex: 1; height: 38px; font-size: 13.5px; }
+.msg-gutter .avatar,
+.msg-meta b,
+#chat-avatar.is-clickable { cursor: pointer; }
+.msg-meta b:hover { text-decoration: underline; }
 .msg-img { align-self: flex-start; width: auto; height: auto; max-width: min(400px, 100%); max-height: 360px; object-fit: contain; border-radius: var(--r-md); margin-top: 4px; border: 1px solid var(--sep); cursor: pointer; display: block; }
 .msg-card { display: inline-flex; align-items: center; gap: 10px; margin-top: 4px; padding: 8px 14px; border-radius: var(--r-md); background: var(--raised); border: 1px solid var(--sep); align-self: flex-start; font-size: 13px; }
 .chat-empty { margin: auto; color: var(--faint); font-size: 14px; text-align: center; padding: 24px; }
@@ -1180,7 +1277,7 @@ body.is-fs-panning .screen-tile canvas {
   overflow: visible;
 }
 .call-strip-wrap.is-collapsed .strip-toggle {
-  top: -88px;
+  top: -34px;
 }
 /* Invisible hover bridge between collapsed pill and call-controls so hover never drops */
 .call-stage.is-strip-collapsed:has(.call-controls:hover) .call-strip-wrap.is-collapsed::after,

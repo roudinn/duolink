@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.67">
-  <script src="/i18n.js?v=1.16.67" defer></script>
-  <script src="/sounds.js?v=1.16.67" defer></script>
-  <script src="/app.js?v=1.16.67" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.68">
+  <script src="/i18n.js?v=1.16.68" defer></script>
+  <script src="/sounds.js?v=1.16.68" defer></script>
+  <script src="/app.js?v=1.16.68" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -163,10 +163,9 @@
             <button type="submit" id="add-button" class="round add-btn" title="Добавить друга" aria-label="Добавить друга"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
           </form>
           <div class="me-row">
-            <button type="button" id="me-chip" class="me-chip" data-action="copy_handle" title="Скопировать свой ник">
+            <button type="button" id="me-chip" class="me-chip" data-action="open_my_profile" title="Открыть свой профиль">
               <span class="avatar-wrap"><span id="me-avatar" class="avatar small" aria-hidden="true"></span><span id="me-dot" class="dot live"></span></span>
               <span class="me-name"><b id="me-name"></b><span id="me-tag" class="tag"></span></span>
-              <svg aria-hidden="true"><use href="#i-copy"/></svg>
             </button>
             <button type="button" id="me-dnd-btn" class="round me-dnd-btn me-action-btn" data-action="toggle_dnd" title="Не беспокоить" aria-label="Не беспокоить" aria-pressed="false">
               <svg aria-hidden="true"><use href="#i-moon"/></svg>
@@ -721,6 +720,7 @@
     </div>
     <button type="button" id="peer-menu-mute" class="peer-menu-btn" data-action="peer_menu_mute">Замутить для себя</button>
     <button type="button" id="peer-menu-watch" class="peer-menu-btn" data-action="peer_menu_watch" hidden>Смотреть экран</button>
+    <button type="button" class="peer-menu-btn" data-action="peer_menu_profile">Профиль</button>
   </div>
 
   <div id="friend-menu" class="peer-menu" hidden>
@@ -728,6 +728,7 @@
       <b id="friend-menu-name"></b>
       <small id="friend-menu-sub"></small>
     </div>
+    <button type="button" id="friend-menu-profile" class="peer-menu-btn" data-action="friend_menu_profile">Профиль</button>
     <button type="button" class="peer-menu-btn" data-action="friend_menu_call">Позвонить</button>
     <button type="button" id="friend-menu-game" class="peer-menu-btn" data-action="friend_menu_game">Позвать в игру</button>
     <button type="button" id="friend-menu-pin" class="peer-menu-btn" data-action="friend_menu_pin">Закрепить</button>
@@ -749,6 +750,37 @@
     <button type="button" id="msg-menu-edit" class="peer-menu-btn" data-action="msg_menu_edit" hidden>Изменить</button>
     <button type="button" id="msg-menu-delete" class="peer-menu-btn is-danger" data-action="msg_menu_delete" hidden>Удалить</button>
   </div>
+
+  <dialog id="profile-modal" class="profile-modal" aria-labelledby="profile-name">
+    <div class="settings-panel profile-card">
+      <div id="profile-banner" class="profile-banner">
+        <button type="button" class="round profile-close" data-action="close_profile" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+      </div>
+      <div class="profile-body">
+        <button type="button" id="profile-avatar-btn" class="profile-avatar-btn" data-action="zoom_profile_avatar" title="Открыть аватар">
+          <span id="profile-avatar" class="avatar profile-avatar"></span>
+          <span id="profile-dot" class="dot"></span>
+        </button>
+        <div class="profile-identity">
+          <h2 id="profile-name"></h2>
+          <button type="button" id="profile-tag" class="profile-tag-pill" data-action="copy_profile_handle" title="Скопировать ник">
+            <span id="profile-tag-text"></span>
+            <svg aria-hidden="true"><use href="#i-copy"/></svg>
+          </button>
+        </div>
+        <p id="profile-status" class="profile-status muted"></p>
+        <div id="profile-actions-peer" class="profile-actions">
+          <button type="button" class="btn primary" data-action="profile_dm">Написать</button>
+          <button type="button" class="btn" data-action="profile_call">Позвонить</button>
+          <button type="button" id="profile-game-btn" class="btn" data-action="profile_game">В игру</button>
+        </div>
+        <div id="profile-actions-self" class="profile-actions" hidden>
+          <button type="button" class="btn primary" data-action="pick_avatar">Сменить аватар</button>
+          <button type="button" class="btn" data-action="profile_settings">Настройки</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
 
   <dialog id="quick-switcher" class="quick-switcher" aria-label="Быстрый переход">
     <div class="qs-panel">
