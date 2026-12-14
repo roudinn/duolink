@@ -34,9 +34,9 @@
   --card: var(--r-lg);
   --group: var(--r-lg);
   --control: var(--pill);
-  --ease-out: cubic-bezier(.16, 1, .3, 1);
-  --ease-fluid: cubic-bezier(.22, 1, .36, 1);
-  --ease-exit: cubic-bezier(.4, 0, .7, 1);
+  --ease-out: cubic-bezier(.32, .72, 0, 1);
+  --ease-fluid: cubic-bezier(.32, .72, 0, 1);
+  --ease-exit: cubic-bezier(.32, 0, .67, 0);
   view-transition-name: none;
   font: 15px/1.4 "Inter", system-ui, sans-serif;
   font-feature-settings: "cv11", "ss03";
@@ -235,12 +235,12 @@ main > #play { margin-block: auto; width: 100%; }
 }
 .call-hangup-btn:active { background: #dc2626; border-color: #dc2626; color: #fff; }
 .call-controls .round svg,
-.call-dock-actions .round svg { transition: transform 110ms var(--ease-out); }
+.call-dock-actions .round svg { transition: transform 180ms var(--ease-fluid); }
 /* Animate only the icon on press — never shrink the button hitbox out from under the cursor */
 .call-controls .round:not(:disabled):active,
 .call-dock-actions .round:not(:disabled):active { scale: none; }
 .call-controls .round:not(:disabled):active svg,
-.call-dock-actions .round:not(:disabled):active svg { transform: scale(.88); }
+.call-dock-actions .round:not(:disabled):active svg { transform: scale(.93); }
 
 .chat-messages { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 4px; scrollbar-width: thin; scrollbar-color: #3f3f46 transparent; }
 .msg { position: relative; display: flex; gap: 12px; padding: 5px 8px; border-radius: var(--r-md); transition: background 120ms; }
@@ -287,7 +287,7 @@ main > #play { margin-block: auto; width: 100%; }
   opacity: 0;
   pointer-events: none;
   will-change: transform, height, opacity;
-  transition: transform 210ms var(--ease-fluid), height 210ms var(--ease-fluid), opacity 150ms ease;
+  transition: transform 280ms var(--ease-fluid), height 280ms var(--ease-fluid), opacity 200ms var(--ease-fluid);
 }
 .rail-active-pill.is-visible { opacity: 1; }
 .rail-active-pill.no-anim { transition: none; }
@@ -365,14 +365,14 @@ dialog::backdrop { background: rgb(0 0 0 / .68); backdrop-filter: blur(6px); }
 
 /* views */
 main, .sheet { scrollbar-width: thin; scrollbar-color: #555 transparent; }
-.view { max-width: 400px; margin-inline: auto; display: flex; flex-direction: column; gap: 14px; animation: enter 220ms var(--ease-out); }
-@keyframes enter { from { opacity: 0; transform: translateY(6px); } }
+.view { max-width: 400px; margin-inline: auto; display: flex; flex-direction: column; gap: 14px; animation: enter 280ms var(--ease-fluid); }
+@keyframes enter { from { opacity: 0; transform: translateY(4px); } }
 ::view-transition { pointer-events: none; }
-::view-transition-group(work-area) { animation-duration: 200ms; animation-timing-function: var(--ease-out); }
-::view-transition-old(work-area) { animation: screen-out 140ms var(--ease-out) both; }
-::view-transition-new(work-area) { animation: screen-in 200ms var(--ease-out) both; }
-@keyframes screen-out { to { opacity: 0; transform: translateY(-6px); } }
-@keyframes screen-in { from { opacity: 0; transform: translateY(8px); } }
+::view-transition-group(work-area) { animation-duration: 280ms; animation-timing-function: var(--ease-fluid); }
+::view-transition-old(work-area) { animation: screen-out 180ms var(--ease-exit) both; }
+::view-transition-new(work-area) { animation: screen-in 260ms var(--ease-fluid) both; }
+@keyframes screen-out { to { opacity: 0; transform: translateY(-2px); } }
+@keyframes screen-in { from { opacity: 0; transform: translateY(4px); } }
 .title { font-size: 32px; font-weight: 700; letter-spacing: -.03em; margin: 4px 0 6px; }
 .title:focus, .session h1:focus, #video-title:focus { outline: none; }
 .stack { display: flex; flex-direction: column; gap: 12px; }
@@ -544,9 +544,9 @@ kbd { padding: 2px 8px; border-radius: var(--r-sm); background: var(--raised); c
 /* settings sheet & origin-anchored dialogs */
 dialog { width: min(440px, calc(100vw - 28px)); max-height: calc(100vh - 40px); padding: 0; border: 0; background: transparent; color: var(--text); overflow: visible; }
 dialog[open] { display: flex; flex-direction: column; }
-dialog::backdrop { background: rgb(0 0 0 / .68); backdrop-filter: blur(6px); opacity: 0; transition: opacity 200ms ease; }
+dialog::backdrop { background: rgb(0 0 0 / .62); backdrop-filter: blur(10px); opacity: 0; transition: opacity 280ms var(--ease-fluid); }
 dialog[open].is-open::backdrop { opacity: 1; }
-dialog.is-closing::backdrop { opacity: 0; transition-duration: 150ms; }
+dialog.is-closing::backdrop { opacity: 0; transition: opacity 200ms var(--ease-exit); }
 .settings-panel, .settings-foot { border: 1px solid var(--sep); border-top-color: var(--rim); border-radius: var(--r-modal); background: var(--bg); }
 .settings-panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .settings-panel > header { display: flex; flex: none; align-items: center; justify-content: space-between; padding: 10px 16px 0 24px; }
@@ -563,18 +563,18 @@ dialog h2 { font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
 .dialog-feedback { padding: 12px 24px; border-top: 1px solid var(--sep); color: var(--muted); font-size: 14px; }
 .sheet > *, .view > *, .stack > * { flex-shrink: 0; }
 
-#toast { position: fixed; z-index: 120; left: 50%; bottom: 24px; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 48px); padding: 12px 20px; border-radius: var(--group); text-align: center; background: var(--press); box-shadow: 0 10px 30px rgb(0 0 0 / .5); font-size: 14px; font-weight: 500; animation: toast 180ms var(--ease-out); transition: opacity 140ms ease, transform 140ms var(--ease-out); }
-#toast.is-leaving { opacity: 0; transform: translate(-50%, 6px); pointer-events: none; }
-@keyframes toast { from { opacity: 0; transform: translate(-50%, 8px); } }
+#toast { position: fixed; z-index: 120; left: 50%; bottom: 24px; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 48px); padding: 12px 20px; border-radius: var(--group); text-align: center; background: var(--press); box-shadow: 0 10px 30px rgb(0 0 0 / .5); font-size: 14px; font-weight: 500; animation: toast 260ms var(--ease-fluid); transition: opacity 200ms var(--ease-exit), transform 200ms var(--ease-exit); }
+#toast.is-leaving { opacity: 0; transform: translate(-50%, 4px); pointer-events: none; }
+@keyframes toast { from { opacity: 0; transform: translate(-50%, 6px) scale(.97); } }
 
 /* Feedback for controls and panels that change state in place. */
 .btn, .round, .inner {
-  transition: background-color 150ms, border-color 150ms, color 150ms, opacity 150ms, scale 160ms var(--ease-out);
+  transition: background-color 180ms var(--ease-fluid), border-color 180ms var(--ease-fluid), color 180ms var(--ease-fluid), opacity 180ms var(--ease-fluid), scale 200ms var(--ease-fluid);
 }
-:is(.btn, .round, .inner):not(:disabled):active { scale: .97; }
-.field, .inline { transition: border-color 150ms, outline-color 150ms, background-color 150ms; }
-input[role="switch"]::after { transition: transform 180ms var(--ease-out); }
-input[role="switch"]:active::after { scale: 1.08 .94; }
+:is(.btn, .round, .inner):not(:disabled):active { scale: .98; }
+.field, .inline { transition: border-color 180ms, outline-color 180ms, background-color 180ms; }
+input[role="switch"]::after { transition: transform 240ms var(--ease-fluid); }
+input[role="switch"]:active::after { scale: 1.05 .98; }
 
 button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-check) { position: relative; }
 .is-copied::after {
@@ -587,7 +587,7 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   animation: copy-confirm 200ms var(--ease-out) both;
   opacity: .35;
 }
-@keyframes copy-confirm { from { opacity: 0; scale: .96; } }
+@keyframes copy-confirm { from { opacity: 0; scale: .98; } }
 
 #update-check:is([data-update-state="checking"], [data-update-state="downloading"])::before {
   content: "";
@@ -610,7 +610,7 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   rotate: -45deg;
   animation: control-confirm 180ms var(--ease-out) both;
 }
-@keyframes control-confirm { from { opacity: 0; scale: .6; } }
+@keyframes control-confirm { from { opacity: 0; scale: .88; } }
 
 @media (prefers-reduced-motion: reduce) {
   input[role="switch"]:active::after, :is(.btn, .round, .inner):active { scale: none !important; }
@@ -1390,7 +1390,7 @@ body.is-stage-fullscreen .stage-corner-btn { display: none !important; }
   background: var(--press);
   box-shadow: 0 1px 4px rgb(0 0 0 / .35);
   transform: translateX(calc(var(--tab-idx, 0) * 100%));
-  transition: transform 220ms cubic-bezier(.22, 1, .36, 1);
+  transition: transform 280ms var(--ease-fluid);
   pointer-events: none;
 }
 .settings-tabs .picker-tab {
@@ -1621,11 +1621,11 @@ body.is-stage-fullscreen .stage-corner-btn { display: none !important; }
   border-radius: 50%;
   background: #fff;
   box-shadow: 0 1px 4px rgb(0 0 0 / .6);
-  transition: transform 120ms var(--ease-out);
+  transition: transform 180ms var(--ease-fluid);
 }
 .slider:hover::-webkit-slider-thumb,
 .tile-vol:hover::-webkit-slider-thumb {
-  transform: scale(1.18);
+  transform: scale(1.1);
 }
 .meter-wrap { flex: 1; max-width: 200px; }
 .meter { position: relative; }
@@ -1683,16 +1683,16 @@ main:has(> #chat:not([hidden])) > #invites {
   flex: none;
   opacity: 0;
   pointer-events: none;
-  transition: grid-template-rows 220ms var(--ease-fluid), opacity 170ms ease;
+  transition: grid-template-rows 280ms var(--ease-fluid), opacity 220ms var(--ease-fluid);
 }
 .collapse-wrap > .collapse-inner {
   min-height: 0;
   overflow: hidden;
   transform: translateY(0);
-  transition: transform 220ms var(--ease-fluid);
+  transition: transform 280ms var(--ease-fluid);
 }
 .collapse-wrap.collapse-from-bottom:not(.is-open) > .collapse-inner {
-  transform: translateY(10px);
+  transform: translateY(5px);
 }
 .collapse-wrap.collapse-from-top:not(.is-open) > .collapse-inner {
   transform: translateY(-10px);
@@ -1708,28 +1708,28 @@ main:has(> #chat:not([hidden])) > #invites {
 
 /* Spatial continuity motion system (GPU-only, interruptible, respects prefers-reduced-motion) */
 @keyframes fade-in { from { opacity: 0; } }
-@keyframes msg-in { from { opacity: 0; transform: translateY(10px); } }
-@keyframes chat-swap { from { opacity: 0; transform: translateY(6px); } }
-@keyframes tab-in { from { opacity: 0; transform: translateY(3px); } }
-@keyframes banner-in { from { opacity: 0; transform: translateY(4px); } }
-@keyframes badge-pop { from { opacity: 0; scale: .76; } }
-@keyframes react-pop { from { opacity: 0; scale: .84; } }
+@keyframes msg-in { from { opacity: 0; transform: translateY(5px); } }
+@keyframes chat-swap { from { opacity: 0; transform: translateY(3px); } }
+@keyframes tab-in { from { opacity: 0; } }
+@keyframes banner-in { from { opacity: 0; transform: translateY(3px); } }
+@keyframes badge-pop { from { opacity: 0; scale: .95; } }
+@keyframes react-pop { from { opacity: 0; scale: .94; } }
 
-.msg.is-new { animation: msg-in 180ms var(--ease-fluid); }
-.chat-messages.is-chat-swap { animation: chat-swap 170ms var(--ease-fluid); }
-.react-pill.is-new { animation: react-pop 160ms var(--ease-fluid); }
-.stage-note:not([hidden]) { animation: banner-in 160ms var(--ease-fluid); }
-.chat-typing:not([hidden]) { animation: banner-in 140ms var(--ease-fluid); }
-.notice:not([hidden]) { animation: banner-in 170ms var(--ease-fluid); }
+.msg.is-new { animation: msg-in 240ms var(--ease-fluid); }
+.chat-messages.is-chat-swap { animation: chat-swap 220ms var(--ease-fluid); }
+.react-pill.is-new { animation: react-pop 220ms var(--ease-fluid); }
+.stage-note:not([hidden]) { animation: banner-in 240ms var(--ease-fluid); }
+.chat-typing:not([hidden]) { animation: banner-in 200ms var(--ease-fluid); }
+.notice:not([hidden]) { animation: banner-in 240ms var(--ease-fluid); }
 .status-badge:not([hidden]),
 .share-flag:not([hidden]),
 #update-ready-pill:not([hidden]),
 #rail-update-pill:not([hidden]),
-.call-live-btn { animation: badge-pop 150ms var(--ease-fluid); }
-.chat-welcome { animation: chat-swap 190ms var(--ease-fluid); }
-#settings .sheet:not([hidden]) { animation: fade-in 120ms ease-out; }
-#picker-list.is-tab-swap { animation: tab-in 140ms var(--ease-fluid); }
-:is(.picker-tab, .react-pill, .tile-btn, .pill, .call-live-btn):active { scale: .96; }
+.call-live-btn { animation: badge-pop 220ms var(--ease-fluid); }
+.chat-welcome { animation: chat-swap 240ms var(--ease-fluid); }
+#settings .sheet:not([hidden]) { animation: fade-in 180ms var(--ease-fluid); }
+#picker-list.is-tab-swap { animation: tab-in 180ms var(--ease-fluid); }
+:is(.picker-tab, .react-pill, .tile-btn, .pill, .call-live-btn):active { scale: .98; }
 
 @media (hover: none) {
   .screen-tile .screen-bar { opacity: 1; }
@@ -2214,7 +2214,7 @@ body.is-stage-fullscreen .screen-tile.is-fs .tile-vol { width: 96px; opacity: 1;
   background: var(--hover);
   color: var(--text);
 }
-.msg-act-btn:active { scale: .92; }
+.msg-act-btn:active { scale: .95; }
 .msg-act-btn svg { width: 14px; height: 14px; }
 .msg-act-btn.is-danger:hover {
   color: var(--danger);
@@ -2439,9 +2439,9 @@ body.is-stage-fullscreen .screen-tile.is-fs .tile-vol { width: 96px; opacity: 1;
   color: var(--text);
   box-shadow: 0 6px 20px rgb(0 0 0 / .48);
   opacity: 0;
-  transform: translateY(8px) scale(.92);
+  transform: translateY(4px) scale(.96);
   pointer-events: none;
-  transition: opacity 150ms ease, transform 160ms var(--ease-out), background-color 130ms, border-color 130ms;
+  transition: opacity 220ms var(--ease-fluid), transform 240ms var(--ease-fluid), background-color 160ms, border-color 160ms;
 }
 .scroll-bottom-btn.is-visible {
   opacity: 1;
@@ -2976,7 +2976,7 @@ dialog.quick-switcher {
   flex-direction: column;
   border-left: 1px solid var(--sep);
   background: var(--inset);
-  animation: drawerSlideIn 190ms var(--ease-fluid);
+  animation: drawerSlideIn 280ms var(--ease-fluid);
 }
 .chat-body-split:has(> .voice-drawer:not([hidden])) .call-stage:not(.has-streams) .call-grid {
   grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), min(320px, calc(50% - 8px))));
@@ -3102,7 +3102,7 @@ dialog.quick-switcher {
   transition: background-color 120ms ease, border-color 120ms ease, transform 100ms ease;
 }
 .stream-add-btn:hover { background: rgb(38 38 42 / .94); border-color: rgb(255 255 255 / .4); }
-.stream-add-btn:active { transform: scale(.96); }
+.stream-add-btn:active { transform: scale(.98); }
 
 .channel-link-btn {
   display: grid;

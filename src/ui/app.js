@@ -698,8 +698,8 @@ function renderInvites(next) {
 
 /* ---------------- spatial continuity & FLIP motion engine ---------------- */
 
-const EASE_FLUID = "cubic-bezier(.22, 1, .36, 1)";
-const EASE_EXIT = "cubic-bezier(.4, 0, .7, 1)";
+const EASE_FLUID = "cubic-bezier(.32, .72, 0, 1)";
+const EASE_EXIT = "cubic-bezier(.32, 0, .67, 0)";
 const activeAnims = new WeakMap();
 const collapseTimers = new WeakMap();
 let railPillInitialized = false;
@@ -762,7 +762,7 @@ function setCollapseOpen(wrapId, open) {
   }
 }
 
-function flipElement(el, fromRect, duration = 235) {
+function flipElement(el, fromRect, duration = 300) {
   if (!el || !fromRect || !canAnimate()) return;
   const toRect = el.getBoundingClientRect();
   if (fromRect.width < 2 || fromRect.height < 2 || toRect.width < 2 || toRect.height < 2) return;
@@ -810,7 +810,7 @@ function captureCallStageSnapshot(streamIdHint = null) {
   return snap;
 }
 
-function animateCallStageFromSnapshot(snap, duration = 240) {
+function animateCallStageFromSnapshot(snap, duration = 300) {
   if (!snap || !canAnimate() || stageResizing) return;
   if (snap.streamRect && snap.streamId) {
     const nextTile = document.querySelector(`#screen-grid .screen-tile[data-stream-id="${snap.streamId}"]`);
@@ -863,8 +863,8 @@ function setCallStageVisible(visible) {
   }
   const anim = runAnim(stage, [
     { height: `${Math.round(fromH)}px`, minHeight: "0px", opacity: 1, transform: "none" },
-    { height: "0px", minHeight: "0px", paddingTop: "0px", paddingBottom: "0px", opacity: 0, transform: "translateY(-8px)" },
-  ], { duration: 185, easing: EASE_FLUID });
+    { height: "0px", minHeight: "0px", paddingTop: "0px", paddingBottom: "0px", opacity: 0, transform: "translateY(-4px)" },
+  ], { duration: 240, easing: EASE_FLUID });
   callStageLeaveAnim = anim;
   anim?.addEventListener("finish", () => {
     if (callStageLeaveAnim === anim) callStageLeaveAnim = null;
@@ -879,21 +879,9 @@ function animateCallStageOpen() {
   const targetH = stage.getBoundingClientRect().height;
   if (targetH < 2) return;
   runAnim(stage, [
-    { height: "0px", minHeight: "0px", paddingTop: "0px", paddingBottom: "0px", opacity: 0, transform: "translateY(-8px)" },
+    { height: "0px", minHeight: "0px", paddingTop: "0px", paddingBottom: "0px", opacity: 0, transform: "translateY(-4px)" },
     { height: `${Math.round(targetH)}px`, minHeight: "0px", opacity: 1, transform: "none" },
-  ], { duration: 225, easing: EASE_FLUID });
-}
-
-function dialogOriginDelta(dlg, triggerEl) {
-  if (!triggerEl || !triggerEl.isConnected) return { dx: 0, dy: 14 };
-  const t = triggerEl.getBoundingClientRect();
-  if (t.width < 1 && t.height < 1) return { dx: 0, dy: 14 };
-  const d = dlg.getBoundingClientRect();
-  const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v));
-  return {
-    dx: Math.round(clamp((t.left + t.width / 2) - (d.left + d.width / 2), 180)),
-    dy: Math.round(clamp((t.top + t.height / 2) - (d.top + d.height / 2), 160)),
-  };
+  ], { duration: 290, easing: EASE_FLUID });
 }
 
 function openDialogFrom(dlg, triggerEl = null) {
@@ -915,11 +903,11 @@ function openDialogFrom(dlg, triggerEl = null) {
     return;
   }
   requestAnimationFrame(() => dlg.classList.add("is-open"));
-  const { dx, dy } = dialogOriginDelta(dlg, dlg._originEl);
+  // Calm iOS/Telegram sheet settle: zero diagonal jump, critically-damped deceleration.
   runAnim(dlg, [
-    { opacity: 0, transform: `translate(${dx * 0.38}px, ${dy * 0.38}px) scale(.93)` },
+    { opacity: 0, transform: "translateY(8px) scale(.975)" },
     { opacity: 1, transform: "none" },
-  ], { duration: 220, easing: EASE_FLUID });
+  ], { duration: 300, easing: EASE_FLUID });
 }
 
 function closeDialogAnimated(dlg) {
@@ -932,7 +920,6 @@ function closeDialogAnimated(dlg) {
   dlg.dataset.closing = "1";
   dlg.classList.remove("is-open");
   dlg.classList.add("is-closing");
-  const { dx, dy } = dialogOriginDelta(dlg, dlg._originEl);
   const finish = () => {
     if (dlg._closeTimer) {
       clearTimeout(dlg._closeTimer);
@@ -946,10 +933,10 @@ function closeDialogAnimated(dlg) {
   };
   const anim = runAnim(dlg, [
     { opacity: 1, transform: "none" },
-    { opacity: 0, transform: `translate(${dx * 0.32}px, ${dy * 0.32}px) scale(.94)` },
-  ], { duration: 155, easing: EASE_EXIT, fill: "forwards" });
+    { opacity: 0, transform: "translateY(5px) scale(.98)" },
+  ], { duration: 200, easing: EASE_EXIT, fill: "forwards" });
   anim?.addEventListener("finish", finish);
-  dlg._closeTimer = setTimeout(finish, 195);
+  dlg._closeTimer = setTimeout(finish, 240);
 }
 
 for (const dlg of document.querySelectorAll("dialog")) {
@@ -970,8 +957,8 @@ function closeMenuAnimated(menu) {
   menu.style.pointerEvents = "none";
   const anim = runAnim(menu, [
     { opacity: 1, transform: "scale(1)" },
-    { opacity: 0, transform: "scale(.88)" },
-  ], { duration: 115, easing: EASE_EXIT, fill: "forwards" });
+    { opacity: 0, transform: "scale(.96)" },
+  ], { duration: 165, easing: EASE_EXIT, fill: "forwards" });
   const done = () => {
     if (menu.dataset.closing !== "1") return;
     menu.dataset.closing = "";
@@ -980,7 +967,7 @@ function closeMenuAnimated(menu) {
     cancelAnims(menu);
   };
   anim?.addEventListener("finish", done);
-  setTimeout(done, 150);
+  setTimeout(done, 200);
 }
 
 function syncRailActivePill() {
@@ -2922,9 +2909,9 @@ function positionContextMenu(menu, x, y, fallbackH = 190) {
   menu.style.top = `${top}px`;
   if (canAnimate()) {
     runAnim(menu, [
-      { opacity: 0, transform: "scale(.86)" },
+      { opacity: 0, transform: "scale(.94) translateY(-2px)" },
       { opacity: 1, transform: "scale(1)" },
-    ], { duration: 165, easing: EASE_FLUID });
+    ], { duration: 240, easing: EASE_FLUID });
   }
 }
 
@@ -4184,7 +4171,7 @@ function openLightbox(src, caption, file, sourceEl = null) {
   requestAnimationFrame(() => {
     lb.classList.add("is-open");
     if (fromRect && canAnimate()) {
-      const launchFlip = () => flipElement(img, fromRect, 240);
+      const launchFlip = () => flipElement(img, fromRect, 300);
       if (img.complete && img.naturalWidth > 0) launchFlip();
       else img.addEventListener("load", launchFlip, { once: true });
     }
@@ -4219,13 +4206,13 @@ function closeLightbox() {
     const sy = targetRect.height / curRect.height;
     anim = runAnim(img, [
       { transformOrigin: "top left", transform: "none", opacity: 1 },
-      { transformOrigin: "top left", transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`, opacity: 0.92 },
-    ], { duration: 185, easing: EASE_FLUID, fill: "forwards" });
+      { transformOrigin: "top left", transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`, opacity: 0.94 },
+    ], { duration: 240, easing: EASE_FLUID, fill: "forwards" });
   } else {
     anim = runAnim(img, [
       { transform: "scale(1)", opacity: 1 },
-      { transform: "scale(.92)", opacity: 0 },
-    ], { duration: 150, easing: EASE_EXIT, fill: "forwards" });
+      { transform: "scale(.96)", opacity: 0 },
+    ], { duration: 200, easing: EASE_EXIT, fill: "forwards" });
   }
   const finish = () => {
     if (lightboxCloseTimer) {
@@ -4235,8 +4222,7 @@ function closeLightbox() {
     if (!lb.classList.contains("is-closing")) return;
     lb.classList.remove("is-closing", "is-open");
     lb.hidden = true;
-    const prev = activeAnims.get(img);
-    if (prev) { try { prev.cancel(); } catch {} }
+    cancelAnims(img);
     img.src = "";
     lightboxSourceEl = null;
   };
