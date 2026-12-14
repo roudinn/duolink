@@ -6,13 +6,19 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.69">
+  <link rel="stylesheet" href="/style.css?v=1.16.70">
   <script src="/i18n.js?v=1.16.69" defer></script>
   <script src="/sounds.js?v=1.16.69" defer></script>
-  <script src="/app.js?v=1.16.69" defer></script>
+  <script src="/app.js?v=1.16.70" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
+    <defs>
+      <mask id="m-slash" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24">
+        <rect width="24" height="24" fill="#fff"/>
+        <path d="M3 21 21 3" fill="none" stroke="#000" stroke-width="5.2" stroke-linecap="round"/>
+      </mask>
+    </defs>
     <symbol id="i-people" viewBox="0 0 24 24"><g transform="translate(-0.3 0.3)"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 19.5c.8-3.3 3.4-5 6.5-5s5.7 1.7 6.5 5"/><circle cx="17" cy="9" r="2.6"/><path d="M16.5 14.6c2.6.1 4.4 1.6 5 4.4"/></g></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><g transform="translate(0.39 0.39)"><rect x="8.5" y="8.5" width="11" height="11" rx="3"/><path d="M15.5 8.5V7a2.5 2.5 0 0 0-2.5-2.5H7A2.5 2.5 0 0 0 4.5 7v6A2.5 2.5 0 0 0 7 15.5h1.5"/></g></symbol>
@@ -24,9 +30,9 @@
     <symbol id="i-phone" viewBox="0 0 24 24"><g transform="translate(1.23 -1.11)"><path d="M6.6 10.8a15 15 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.24 11.4 11.4 0 0 0 3.6.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1 11.4 11.4 0 0 0 .57 3.6 1 1 0 0 1-.25 1z"/></symbol>
     <symbol id="i-hangup" viewBox="0 0 24 24"><g transform="translate(0 -2.4)"><path d="M22 16.9v-1.8a2 2 0 0 0-1.1-1.8 18.6 18.6 0 0 0-17.8 0A2 2 0 0 0 2 15.1v1.8a1 1 0 0 0 1.2 1l3.6-.7a1 1 0 0 0 .8-1v-1.7a12.5 12.5 0 0 1 8.8 0v1.7a1 1 0 0 0 .8 1l3.6.7a1 1 0 0 0 1.2-1z"/></g></symbol>
     <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5 10.5a7 7 0 0 0 14 0M12 17.5v3.5m-3.5 0h7"/></symbol>
-    <symbol id="i-mic-off" viewBox="0 0 24 24"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5 10.5a7 7 0 0 0 14 0M12 17.5v3.5m-3.5 0h7M3 3l18 18"/></symbol>
+    <symbol id="i-mic-off" viewBox="0 0 24 24"><g mask="url(#m-slash)"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5 10.5a7 7 0 0 0 14 0M12 17.5v3.5m-3.5 0h7"/></g><path d="M3 21 21 3"/></symbol>
     <symbol id="i-headset" viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 16 0v5a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3M4 13h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></symbol>
-    <symbol id="i-headset-off" viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 16 0v5a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3M4 13h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM3 3l18 18"/></symbol>
+    <symbol id="i-headset-off" viewBox="0 0 24 24"><g mask="url(#m-slash)"><path d="M4 13a8 8 0 0 1 16 0v5a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3M4 13h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></g><path d="M3 21 21 3"/></symbol>
     <symbol id="i-screen" viewBox="0 0 24 24"><g transform="translate(0 0.4)"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8m-4-4v4"/></g></symbol>
     <symbol id="i-screen-off" viewBox="0 0 24 24"><g transform="translate(0 0.4)"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8m-4-4v4M9.5 7.5l5 5m0-5-5 5"/></g></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
@@ -36,7 +42,7 @@
     <symbol id="i-logout" viewBox="0 0 24 24"><g transform="translate(1.9 0)"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
     <symbol id="i-expand" viewBox="0 0 24 24"><path d="M15 4h5v5m0-5-6 6M9 20H4v-5m0 5 6-6"/></symbol>
     <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M14 5v5h5m1-6-6 6M10 19v-5H5m-1 6 6-6"/></symbol>
-    <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M10.6 5.1A9.9 9.9 0 0 1 12 5c5.4 0 9 4.7 9 7a11 11 0 0 1-2.4 3.4M6.3 6.4A11.6 11.6 0 0 0 3 12c0 2.3 3.6 7 9 7a9.7 9.7 0 0 0 4-.9M3 3l18 18M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+    <symbol id="i-eye-off" viewBox="0 0 24 24"><g mask="url(#m-slash)"><path d="M2.5 12s3.6-7 9.5-7 9.5 7 9.5 7-3.6 7-9.5 7-9.5-7-9.5-7z"/><circle cx="12" cy="12" r="3"/></g><path d="M3 21 21 3"/></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4zM15.5 8.5a5 5 0 0 1 0 7M19 5a9 9 0 0 1 0 14"/></symbol>
     <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4zM22 9l-6 6M16 9l6 6"/></symbol>
     <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
@@ -53,13 +59,12 @@
     <symbol id="i-hash" viewBox="0 0 24 24"><path d="M5 9h14M4 15h14M10 3 8 21M16 3l-2 18"/></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
     <symbol id="i-crown" viewBox="0 0 24 24"><path d="m3 18 2-10 4.5 4L12 6l2.5 6L19 8l2 10z"/></symbol>
-    <symbol id="i-cam" viewBox="0 0 24 24"><rect x="3" y="6.5" width="13.5" height="11" rx="2.5"/><path d="m16.5 10.5 4.5-2.5v8l-4.5-2.5"/></symbol>
-    <symbol id="i-cam-off" viewBox="0 0 24 24"><path d="M10.5 6.5H14a2.5 2.5 0 0 1 2.5 2.5v1.5l4.5-2.5v8l-2.8-1.55M3 8.5V15a2.5 2.5 0 0 0 2.5 2.5H14"/><path d="M3 21 21 3"/></symbol>
+    <symbol id="i-cam" viewBox="0 0 24 24"><rect x="2.5" y="6.5" width="13.5" height="11" rx="2.5"/><path d="m16 10.5 5.5-3v9l-5.5-3"/></symbol>
+    <symbol id="i-cam-off" viewBox="0 0 24 24"><g mask="url(#m-slash)"><rect x="2.5" y="6.5" width="13.5" height="11" rx="2.5"/><path d="m16 10.5 5.5-3v9l-5.5-3"/></g><path d="M3 21 21 3"/></symbol>
   </svg>
 
   <div id="titlebar" class="titlebar">
     <div id="titlebar-drag" class="titlebar-drag">
-      <span class="titlebar-dot" aria-hidden="true"></span>
       <span class="titlebar-title">DuoLink</span>
     </div>
     <div class="titlebar-controls">
@@ -242,7 +247,10 @@
         <div class="chat-body-split">
           <div class="chat-primary">
             <div id="call-stage" class="call-stage" hidden>
-              <button type="button" id="call-add-peer" class="round stage-corner-btn stage-corner-tl" data-action="open_add_to_call" title="Добавить друга в звонок" aria-label="Добавить друга в звонок"><svg aria-hidden="true"><use href="#i-user-plus"/></svg></button>
+              <div class="stage-corner-tl-group">
+                <button type="button" id="call-add-peer" class="round stage-corner-btn" data-action="open_add_to_call" title="Добавить друга в звонок" aria-label="Добавить друга в звонок"><svg aria-hidden="true"><use href="#i-user-plus"/></svg></button>
+                <button type="button" id="call-coop" class="round stage-corner-btn" data-action="call_host_game" title="Запустить игру для канала" aria-label="Запустить игру для канала"><svg aria-hidden="true"><use href="#i-gamepad"/></svg></button>
+              </div>
               <div id="call-lobby-banner" class="call-lobby-banner" hidden>
                 <span class="call-lobby-ico" aria-hidden="true"><svg aria-hidden="true"><use href="#i-gamepad"/></svg></span>
                 <span id="call-lobby-text" class="call-lobby-text"></span>
@@ -271,7 +279,6 @@
                   <button type="button" id="call-deafen" class="round" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
                   <button type="button" id="call-cam" class="round" data-action="call_toggle_camera" title="Камера" aria-label="Камера"><svg aria-hidden="true"><use href="#i-cam"/></svg></button>
                   <button type="button" id="call-screen" class="round" data-action="open_screen_picker" title="Демонстрация экрана" aria-label="Демонстрация экрана"><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
-                  <button type="button" id="call-coop" class="round" data-action="call_host_game" title="Запустить игру для канала" aria-label="Запустить игру для канала"><svg aria-hidden="true"><use href="#i-gamepad"/></svg></button>
                 </div>
                 <button type="button" class="round call-hangup-btn" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
               </div>
