@@ -308,8 +308,8 @@ main > #play { margin-block: auto; width: 100%; }
 @media (hover: none) {
   .call-controls { opacity: 1; pointer-events: auto; transform: none; }
 }
-.call-controls-pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px; border-radius: var(--pill); background: rgb(18 18 22 / .9); backdrop-filter: blur(12px); border: 1px solid var(--rim); box-shadow: 0 8px 24px rgb(0 0 0 / .45); }
-.call-controls-pill .round { width: 42px; height: 42px; }
+.call-controls-pill { display: inline-flex; align-items: center; gap: 2px; padding: 4px; border-radius: var(--pill); background: rgb(18 18 22 / .9); backdrop-filter: blur(12px); border: 1px solid var(--rim); box-shadow: 0 8px 24px rgb(0 0 0 / .45); }
+.call-controls-pill .round { width: 38px; height: 38px; }
 .call-controls-pill .round.cam-disabled,
 .call-controls-pill .round:disabled { color: var(--ink-3); opacity: .45; background: transparent; cursor: not-allowed; }
 .call-controls-pill .round.cam-disabled:hover,
@@ -1687,9 +1687,9 @@ body.is-stage-fullscreen .stage-corner-tl-group { display: none !important; }
   .call-stage.has-streams .call-card { width: 172px; }
   .call-stage.has-streams .call-card .avatar { width: 50px; height: 50px; font-size: 19px; }
   .call-controls { gap: 6px; }
-  .call-controls-pill { padding: 5px; gap: 8px; }
-  .call-controls-pill .round { width: 46px; height: 46px; }
-  .call-controls-pill .round svg { width: 21px; height: 21px; }
+  .call-controls-pill { padding: 4px; gap: 3px; }
+  .call-controls-pill .round { width: 42px; height: 42px; }
+  .call-controls-pill .round svg { width: 20px; height: 20px; }
   .call-hangup-btn { width: 58px; height: 58px; }
   .call-hangup-btn svg { width: 21px; height: 21px; }
   .btn { height: 40px; padding: 0 16px; font-size: 14.5px; }
@@ -1735,9 +1735,9 @@ body.is-stage-fullscreen .stage-corner-tl-group { display: none !important; }
   .call-stage.has-streams .call-card { width: 188px; }
   .call-stage.has-streams .call-card .avatar { width: 54px; height: 54px; font-size: 20px; }
   .call-controls { gap: 7px; }
-  .call-controls-pill { padding: 5px; gap: 10px; }
-  .call-controls-pill .round { width: 52px; height: 52px; }
-  .call-controls-pill .round svg { width: 23px; height: 23px; }
+  .call-controls-pill { padding: 4px; gap: 4px; }
+  .call-controls-pill .round { width: 44px; height: 44px; }
+  .call-controls-pill .round svg { width: 21px; height: 21px; }
   .call-hangup-btn { width: 64px; height: 64px; }
   .call-hangup-btn svg { width: 23px; height: 23px; }
   .btn { height: 42px; padding: 0 18px; font-size: 15px; }
