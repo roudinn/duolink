@@ -89,6 +89,80 @@ pub fn group_chat_id(group_id: &str) -> String {
     format!("grp:{group_id}")
 }
 
+pub fn server_channel_chat_id(server_id: &str, channel_id: &str) -> String {
+    format!("srv:{server_id}:{channel_id}")
+}
+
+pub fn parse_server_chat_id(chat_id: &str) -> Option<(&str, &str)> {
+    let rest = chat_id.strip_prefix("srv:")?;
+    let (sid, cid) = rest.split_once(':')?;
+    if sid.is_empty() || cid.is_empty() || cid.contains(':') {
+        return None;
+    }
+    Some((sid, cid))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerChannel {
+    pub id: String,
+    pub name: String,
+    /// `"text"` or `"voice"`.
+    pub kind: String,
+    pub position: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerMember {
+    /// Base64url-encoded 32-byte public key.
+    pub pubkey: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Server {
+    pub id: String,
+    pub name: String,
+    /// Base64url-encoded 32-byte public key of the server owner.
+    pub owner: String,
+    #[serde(skip)]
+    pub key: [u8; 32],
+    pub rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_b64: Option<String>,
+    pub channels: Vec<ServerChannel>,
+    pub members: Vec<ServerMember>,
+    pub created_at: u64,
+}
+
+impl Server {
+    pub fn key_b64(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.key)
+    }
+
+    pub fn owner_key(&self) -> Option<[u8; 32]> {
+        URL_SAFE_NO_PAD.decode(&self.owner).ok()?.try_into().ok()
+    }
+
+    pub fn member_keys(&self) -> Vec<[u8; 32]> {
+        self.members
+            .iter()
+            .filter_map(|m| URL_SAFE_NO_PAD.decode(&m.pubkey).ok()?.try_into().ok())
+            .collect()
+    }
+
+    pub fn has_channel(&self, channel_id: &str) -> bool {
+        self.channels.iter().any(|c| c.id == channel_id)
+    }
+
+    pub fn channel(&self, channel_id: &str) -> Option<&ServerChannel> {
+        self.channels.iter().find(|c| c.id == channel_id)
+    }
+}
+
 pub struct ChatStore {
     db: Connection,
     attachments_dir: PathBuf,
@@ -134,6 +208,29 @@ impl ChatStore {
                  sender TEXT NOT NULL,
                  emoji TEXT NOT NULL,
                  PRIMARY KEY (msg_id, sender, emoji)
+             );
+             CREATE TABLE IF NOT EXISTS servers (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 owner TEXT NOT NULL,
+                 key BLOB NOT NULL,
+                 rev INTEGER NOT NULL DEFAULT 1,
+                 icon_b64 TEXT,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS server_channels (
+                 server_id TEXT NOT NULL,
+                 id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 position INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (server_id, id)
+             );
+             CREATE TABLE IF NOT EXISTS server_members (
+                 server_id TEXT NOT NULL,
+                 pubkey TEXT NOT NULL,
+                 name TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY (server_id, pubkey)
              );",
         )?;
         // Safe idempotent migrations for existing chat.db files.
@@ -299,6 +396,311 @@ impl ChatStore {
             .flatten()
             .flatten()
             .collect()
+    }
+
+    pub fn upsert_server(&self, server: &Server) -> Result<()> {
+        let existing_rev: Option<u64> = self
+            .db
+            .query_row(
+                "SELECT rev FROM servers WHERE id = ?1",
+                [&server.id],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+            .map(|r| r.max(0) as u64);
+        let replace_structure = existing_rev.is_none_or(|r| server.rev >= r);
+        self.db.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<()> {
+            if replace_structure {
+                self.db.execute(
+                    "INSERT INTO servers (id, name, owner, key, rev, icon_b64, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(id) DO UPDATE SET
+                       name = excluded.name,
+                       rev = excluded.rev,
+                       icon_b64 = COALESCE(excluded.icon_b64, servers.icon_b64)",
+                    params![
+                        server.id,
+                        server.name,
+                        server.owner,
+                        server.key.as_slice(),
+                        server.rev as i64,
+                        server.icon_b64,
+                        server.created_at as i64
+                    ],
+                )?;
+                if !server.channels.is_empty() {
+                    self.db.execute(
+                        "DELETE FROM server_channels WHERE server_id = ?1",
+                        [&server.id],
+                    )?;
+                    for ch in &server.channels {
+                        self.db.execute(
+                            "INSERT OR REPLACE INTO server_channels (server_id, id, name, kind, position)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![server.id, ch.id, ch.name, ch.kind, ch.position],
+                        )?;
+                    }
+                }
+                if existing_rev.is_some_and(|r| server.rev > r) && !server.members.is_empty() {
+                    // Authoritative newer revision from owner replaces kicked members cleanly.
+                    self.db.execute(
+                        "DELETE FROM server_members WHERE server_id = ?1",
+                        [&server.id],
+                    )?;
+                }
+            }
+            for m in &server.members {
+                self.db.execute(
+                    "INSERT INTO server_members (server_id, pubkey, name) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(server_id, pubkey) DO UPDATE SET
+                       name = CASE WHEN excluded.name != '' THEN excluded.name ELSE server_members.name END",
+                    params![server.id, m.pubkey, m.name],
+                )?;
+            }
+            Ok(())
+        })();
+        if res.is_ok() {
+            self.db.execute_batch("COMMIT;")?;
+        } else {
+            let _ = self.db.execute_batch("ROLLBACK;");
+        }
+        res
+    }
+
+    pub fn set_server_icon(&self, server_id: &str, icon_b64: Option<&str>, rev: u64) -> Result<()> {
+        self.db.execute(
+            "UPDATE servers SET icon_b64 = ?1, rev = ?2 WHERE id = ?3",
+            params![icon_b64, rev as i64, server_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_server_member(&self, server_id: &str, pubkey: &str, name: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO server_members (server_id, pubkey, name) VALUES (?1, ?2, ?3)
+             ON CONFLICT(server_id, pubkey) DO UPDATE SET
+               name = CASE WHEN excluded.name != '' THEN excluded.name ELSE server_members.name END",
+            params![server_id, pubkey, name],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_server_member(&self, server_id: &str, pubkey: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM server_members WHERE server_id = ?1 AND pubkey = ?2",
+            params![server_id, pubkey],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_server_channel(&self, server_id: &str, channel_id: &str) -> Result<()> {
+        let cid = server_channel_chat_id(server_id, channel_id);
+        let metas: Vec<String> = self
+            .db
+            .prepare("SELECT meta FROM messages WHERE chat_id = ?1 AND meta IS NOT NULL")
+            .ok()
+            .map(|mut stmt| {
+                stmt.query_map([&cid], |row| row.get::<_, String>(0))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.db.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<()> {
+            self.db.execute(
+                "DELETE FROM reactions WHERE msg_id IN (SELECT id FROM messages WHERE chat_id = ?1)",
+                [&cid],
+            )?;
+            self.db.execute("DELETE FROM messages WHERE chat_id = ?1", [&cid])?;
+            self.db.execute("DELETE FROM read_state WHERE chat_id = ?1", [&cid])?;
+            self.db.execute(
+                "DELETE FROM server_channels WHERE server_id = ?1 AND id = ?2",
+                params![server_id, channel_id],
+            )?;
+            Ok(())
+        })();
+        if res.is_ok() {
+            self.db.execute_batch("COMMIT;")?;
+            for meta in metas {
+                self.remove_attachment_from_meta(Some(&meta));
+            }
+        } else {
+            let _ = self.db.execute_batch("ROLLBACK;");
+        }
+        res
+    }
+
+    pub fn delete_server(&self, server_id: &str) -> Result<()> {
+        let prefix = format!("srv:{server_id}:%");
+        let metas: Vec<String> = self
+            .db
+            .prepare("SELECT meta FROM messages WHERE chat_id LIKE ?1 AND meta IS NOT NULL")
+            .ok()
+            .map(|mut stmt| {
+                stmt.query_map([&prefix], |row| row.get::<_, String>(0))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.db.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<()> {
+            self.db.execute(
+                "DELETE FROM reactions WHERE msg_id IN (SELECT id FROM messages WHERE chat_id LIKE ?1)",
+                [&prefix],
+            )?;
+            self.db.execute("DELETE FROM messages WHERE chat_id LIKE ?1", [&prefix])?;
+            self.db.execute("DELETE FROM read_state WHERE chat_id LIKE ?1", [&prefix])?;
+            self.db.execute("DELETE FROM server_channels WHERE server_id = ?1", [server_id])?;
+            self.db.execute("DELETE FROM server_members WHERE server_id = ?1", [server_id])?;
+            self.db.execute("DELETE FROM servers WHERE id = ?1", [server_id])?;
+            Ok(())
+        })();
+        if res.is_ok() {
+            self.db.execute_batch("COMMIT;")?;
+            for meta in metas {
+                self.remove_attachment_from_meta(Some(&meta));
+            }
+        } else {
+            let _ = self.db.execute_batch("ROLLBACK;");
+        }
+        res
+    }
+
+    fn server_channels(&self, server_id: &str) -> Vec<ServerChannel> {
+        let Ok(mut stmt) = self.db.prepare(
+            "SELECT id, name, kind, position FROM server_channels
+             WHERE server_id = ?1 ORDER BY position ASC, id ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([server_id], |row| {
+            Ok(ServerChannel {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                position: row.get(3)?,
+            })
+        })
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
+    }
+
+    fn server_members(&self, server_id: &str) -> Vec<ServerMember> {
+        let Ok(mut stmt) = self.db.prepare(
+            "SELECT pubkey, name FROM server_members WHERE server_id = ?1 ORDER BY pubkey ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([server_id], |row| {
+            Ok(ServerMember {
+                pubkey: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
+    }
+
+    pub fn servers(&self) -> Vec<Server> {
+        let Ok(mut stmt) = self.db.prepare(
+            "SELECT id, name, owner, key, rev, icon_b64, created_at FROM servers ORDER BY created_at ASC",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })
+            .ok();
+        let mut out = Vec::new();
+        if let Some(rows) = rows {
+            for r in rows.flatten() {
+                let Ok(key) = <[u8; 32]>::try_from(r.3.as_slice()) else {
+                    continue;
+                };
+                let channels = self.server_channels(&r.0);
+                let members = self.server_members(&r.0);
+                out.push(Server {
+                    id: r.0,
+                    name: r.1,
+                    owner: r.2,
+                    key,
+                    rev: r.4.max(0) as u64,
+                    icon_b64: r.5,
+                    channels,
+                    members,
+                    created_at: r.6.max(0) as u64,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn server(&self, server_id: &str) -> Option<Server> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT id, name, owner, key, rev, icon_b64, created_at FROM servers WHERE id = ?1",
+            )
+            .ok()?;
+        let r = stmt
+            .query_row([server_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })
+            .ok()?;
+        let key: [u8; 32] = r.3.as_slice().try_into().ok()?;
+        let channels = self.server_channels(&r.0);
+        let members = self.server_members(&r.0);
+        Some(Server {
+            id: r.0,
+            name: r.1,
+            owner: r.2,
+            key,
+            rev: r.4.max(0) as u64,
+            icon_b64: r.5,
+            channels,
+            members,
+            created_at: r.6.max(0) as u64,
+        })
+    }
+
+    pub fn server_member_name(&self, pubkey_b64: &str) -> Option<String> {
+        self.db
+            .query_row(
+                "SELECT name FROM server_members WHERE pubkey = ?1 AND name != '' LIMIT 1",
+                [pubkey_b64],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
     }
 
     /// Inserts a message idempotently (by `id`). Returns `true` if it was newly added.
@@ -777,5 +1179,64 @@ mod tests {
         let msgs = store.messages_for_user(chat, 50, "me");
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].id, "m2");
+    }
+
+    #[test]
+    fn server_channels_revisions_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(dir.path()).unwrap();
+        let srv = Server {
+            id: "srv01".into(),
+            name: "Squad".into(),
+            owner: URL_SAFE_NO_PAD.encode([1u8; 32]),
+            key: [9u8; 32],
+            rev: 1,
+            icon_b64: None,
+            channels: vec![
+                ServerChannel { id: "general".into(), name: "общее".into(), kind: "text".into(), position: 0 },
+                ServerChannel { id: "voice1".into(), name: "фан".into(), kind: "voice".into(), position: 1 },
+            ],
+            members: vec![ServerMember { pubkey: URL_SAFE_NO_PAD.encode([1u8; 32]), name: "roud".into() }],
+            created_at: 100,
+        };
+        store.upsert_server(&srv).unwrap();
+        assert_eq!(store.servers().len(), 1);
+        assert_eq!(store.server("srv01").unwrap().channels.len(), 2);
+
+        // Stale rev=0 must not overwrite rev=1 name/channels, but still merges members.
+        let mut stale = srv.clone();
+        stale.name = "Old".into();
+        stale.rev = 0;
+        stale.members.push(ServerMember { pubkey: URL_SAFE_NO_PAD.encode([2u8; 32]), name: "alex".into() });
+        store.upsert_server(&stale).unwrap();
+        let cur = store.server("srv01").unwrap();
+        assert_eq!(cur.name, "Squad");
+        assert_eq!(cur.members.len(), 2);
+
+        // Newer rev=2 updates name and channel list.
+        let mut newer = cur.clone();
+        newer.name = "New Squad".into();
+        newer.rev = 2;
+        newer.channels.push(ServerChannel { id: "voice2".into(), name: "игра".into(), kind: "voice".into(), position: 2 });
+        store.upsert_server(&newer).unwrap();
+        assert_eq!(store.server("srv01").unwrap().name, "New Squad");
+        assert_eq!(store.server("srv01").unwrap().channels.len(), 3);
+
+        // Delete removes server and its channel messages.
+        let cid = server_channel_chat_id("srv01", "general");
+        assert_eq!(parse_server_chat_id(&cid), Some(("srv01", "general")));
+        store.insert_message(&ChatMessage {
+            id: "sm1".into(),
+            chat_id: cid.clone(),
+            sender: "me".into(),
+            sender_name: "roud".into(),
+            ts: 101,
+            kind: "text".into(),
+            body: "yo".into(),
+            ..Default::default()
+        }).unwrap();
+        store.delete_server("srv01").unwrap();
+        assert!(store.server("srv01").is_none());
+        assert!(store.messages_for_user(&cid, 10, "me").is_empty());
     }
 }

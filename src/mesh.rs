@@ -129,6 +129,27 @@ pub enum MeshPacket {
     ScreenKeyframeReq {
         call_id: String,
     },
+    /// Full structural sync for a P2P Discord-style server (name, icon, channels, members, rev).
+    ServerSync {
+        server_id: String,
+        name: String,
+        owner: String,
+        key: String,
+        rev: u64,
+        #[serde(default)]
+        icon_b64: Option<String>,
+        channels: Vec<crate::chat::ServerChannel>,
+        members: Vec<crate::chat::ServerMember>,
+    },
+    /// Live presence of which voice channel on `server_id` the sender is currently sitting in.
+    VoicePresence {
+        server_id: String,
+        channel_id: Option<String>,
+        muted: bool,
+        deafened: bool,
+        sharing: bool,
+        joined_at: u64,
+    },
     /// 1-hop E2E encrypted relay for two peers in a group with dual strict NAT.
     Relay {
         to: String,

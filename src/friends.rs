@@ -433,6 +433,36 @@ pub enum Message {
         #[serde(default)]
         chat_id: Option<String>,
     },
+    /// Invite to or offline structural sync of a Discord-style P2P server.
+    ServerInvite {
+        server_id: String,
+        name: String,
+        owner: String,
+        key: String,
+        rev: u64,
+        channels: Vec<crate::chat::ServerChannel>,
+        members: Vec<crate::chat::ServerMember>,
+    },
+    /// Request to join a server using a valid shareable invite code/link (proves knowledge of `key`).
+    ServerJoin {
+        server_id: String,
+        key: String,
+        name: String,
+    },
+    /// Member left a server voluntarily.
+    ServerLeave { server_id: String },
+    /// Owner removed `target` (base64url pubkey) from a server.
+    ServerKick { server_id: String, target: String },
+    /// Offline / fallback text message in a server channel.
+    ServerMsg {
+        server_id: String,
+        channel_id: String,
+        id: String,
+        body: String,
+        at: u64,
+        #[serde(default)]
+        reply_to: Option<String>,
+    },
 }
 
 fn topic(kind: &str, data: &[u8]) -> String {

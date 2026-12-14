@@ -255,22 +255,76 @@ function go(next) {
   $(target).focus();
 }
 
+function activeServerObj(next) {
+  if (!next?.activeServer) return null;
+  return (next.servers || []).find((s) => s.id === next.activeServer) || null;
+}
+
+function findServerChannel(next, chatId) {
+  if (!chatId || !chatId.startsWith("srv:")) return null;
+  const rest = chatId.slice(4);
+  const idx = rest.indexOf(":");
+  if (idx <= 0) return null;
+  const sid = rest.slice(0, idx);
+  const cid = rest.slice(idx + 1);
+  const server = (next?.servers || []).find((s) => s.id === sid);
+  const channel = server?.channels?.find((c) => c.id === cid);
+  return server && channel ? { server, channel } : null;
+}
+
+function serverMonogram(name) {
+  const parts = String(name || "?").trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return ([...parts[0]][0] + [...parts[1]][0]).toUpperCase();
+  }
+  const chars = [...(parts[0] || "?")];
+  return (chars[0] + (chars[1] || "")).toUpperCase();
+}
+
+function formatVoiceTimer(startedAtSec) {
+  if (!startedAtSec) return "";
+  const elapsed = Math.max(0, Math.floor(Date.now() / 1000) - Number(startedAtSec));
+  const h = Math.floor(elapsed / 3600);
+  const m = Math.floor((elapsed % 3600) / 60);
+  const s = elapsed % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+setInterval(() => {
+  if (document.visibilityState !== "visible") return;
+  for (const el of document.querySelectorAll(".voice-ch-timer[data-voice-since]")) {
+    const t = formatVoiceTimer(el.dataset.voiceSince);
+    if (el.textContent !== t) el.textContent = t;
+  }
+}, 1000);
+
 function renderViews(next) {
   const inChat = Boolean(next.activeChat) && next.me.chosen;
   const showPlay = !inChat && (wide() || view === "play");
   const showChat = inChat && (wide() || view === "play");
+  const showSidebar = wide() || view === "friends";
+  const srv = next.me.chosen ? activeServerObj(next) : null;
   show("play", showPlay);
   show("chat", showChat);
-  show("friends", wide() || view === "friends");
+  show("friends", showSidebar);
+  show("server-rail", next.me.chosen && showSidebar);
+  show("dm-rail-head", !srv);
+  show("server-head", Boolean(srv));
+  show("server-channels", Boolean(srv));
+  show("group-sections", !srv);
+  show("friend-sections", !srv);
+  show("add-form", !srv);
   show("nick-form", !next.me.chosen);
   show("friends-content", next.me.chosen);
   show("new-group-btn", next.me.chosen);
   show("rail-settings-btn", !next.me.chosen);
-  $("play-nav").classList.toggle("is-active", !inChat);
+  $("play-nav").classList.toggle("is-active", !inChat && !srv);
   $("nav-icon").setAttribute("href", view === "friends" ? "#i-back" : "#i-people");
   const requests = next.friends.filter((f) => f.status === "incoming").length;
   const unread = next.friends.reduce((n, f) => n + (f.unread || 0), 0)
-    + (next.groups || []).reduce((n, g) => n + (g.unread || 0), 0);
+    + (next.groups || []).reduce((n, g) => n + (g.unread || 0), 0)
+    + (next.servers || []).reduce((n, s) => n + (s.unread || 0), 0);
   const badge = requests + unread;
   text("nav-label", view === "friends" ? tr("К игре") : tr("Друзья") + (badge ? ` (${badge})` : ""));
 }
@@ -920,7 +974,9 @@ function syncRailActivePill() {
   const pill = $("rail-active-pill");
   const body = pill?.parentElement;
   if (!pill || !body) return;
-  const active = body.querySelector(".friend.is-active");
+  const active = !$("server-channels")?.hidden
+    ? body.querySelector("#server-channels .channel-row.is-active")
+    : body.querySelector(".friend.is-active");
   if (!active || $("friends-content")?.hidden) {
     pill.classList.remove("is-visible");
     body.classList.remove("has-active-pill");
@@ -1024,8 +1080,442 @@ function renderFriends(next) {
       return [label, group];
     }));
   }
-  show("friends-empty", next.friends.length === 0 && groups.length === 0);
+  show("friends-empty", !activeServerObj(next) && next.friends.length === 0 && groups.length === 0);
   requestAnimationFrame(syncRailActivePill);
+}
+
+let serverModalTab = "create";
+let channelModalKind = "text";
+let confirmLeaveServerId = null;
+let confirmLeaveServerTimer = null;
+
+function renderServers(next) {
+  const servers = next.servers || [];
+  const activeId = next.activeServer || null;
+  const dmUnread = (next.friends || []).reduce((n, f) => n + (f.unread || 0), 0)
+    + (next.groups || []).reduce((n, g) => n + (g.unread || 0), 0);
+
+  const homeWrap = $("rail-home-wrap");
+  const homeBtn = $("rail-home-btn");
+  const homeBadge = $("rail-home-badge");
+  if (homeWrap && homeBtn) {
+    homeWrap.classList.toggle("is-active", !activeId);
+    homeWrap.classList.toggle("has-unread", Boolean(activeId && dmUnread > 0));
+    homeBtn.classList.toggle("is-active", !activeId);
+  }
+  if (homeBadge) {
+    homeBadge.hidden = !(activeId && dmUnread > 0);
+    if (!homeBadge.hidden) homeBadge.textContent = dmUnread > 99 ? "99+" : String(dmUnread);
+  }
+
+  const railList = $("server-list");
+  if (railList) {
+    const railKey = JSON.stringify([
+      language.value,
+      activeId,
+      avatarsKey(next.avatars),
+      servers.map((s) => [s.id, s.name, s.iconId, s.unread, s.voiceActive, s.voiceCount]),
+    ]);
+    if (railList.dataset.key !== railKey) {
+      railList.dataset.key = railKey;
+      railList.replaceChildren(...servers.map((s) => {
+        const item = document.createElement("div");
+        const isActive = s.id === activeId;
+        item.className = `server-rail-item${isActive ? " is-active" : ""}${!isActive && s.unread > 0 ? " has-unread" : ""}`;
+
+        const pill = document.createElement("span");
+        pill.className = "server-rail-pill";
+        pill.setAttribute("aria-hidden", "true");
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `server-icon-btn${isActive ? " is-active" : ""}`;
+        btn.dataset.action = "select_server";
+        btn.dataset.id = s.id;
+        btn.title = s.name;
+        btn.setAttribute("aria-label", s.name);
+        if (s.iconId && next.avatars?.[s.iconId]) {
+          avatar(btn, s.name, s.iconId);
+        } else {
+          btn.textContent = serverMonogram(s.name);
+        }
+
+        const anchor = document.createElement("span");
+        anchor.className = "server-icon-anchor";
+        anchor.append(btn);
+        if (s.voiceActive) {
+          const vb = document.createElement("span");
+          vb.className = "srv-voice-badge";
+          vb.title = pick(`В голосе: ${s.voiceCount}`, `In voice: ${s.voiceCount}`);
+          vb.innerHTML = '<svg aria-hidden="true"><use href="#i-volume"/></svg>';
+          anchor.append(vb);
+        }
+        if (s.unread > 0) {
+          const ub = document.createElement("span");
+          ub.className = "srv-unread-badge";
+          ub.textContent = s.unread > 99 ? "99+" : String(s.unread);
+          anchor.append(ub);
+        }
+        item.append(pill, anchor);
+        return item;
+      }));
+    }
+  }
+
+  const srv = activeServerObj(next);
+  const chanRoot = $("server-channels");
+  if (!srv || !chanRoot) {
+    if (chanRoot) chanRoot.dataset.key = "";
+    return;
+  }
+
+  text("server-head-name", srv.name);
+  const onlineCount = (srv.members || []).filter((m) => m.online).length;
+  text("server-head-sub", pick(
+    `${onlineCount} в сети · ${srv.members.length} уч.`,
+    `${onlineCount} online · ${srv.members.length} members`,
+  ));
+
+  const chKey = JSON.stringify([
+    language.value,
+    srv.id,
+    srv.isOwner,
+    next.activeChat,
+    avatarsKey(next.avatars),
+    srv.channels,
+  ]);
+  if (chanRoot.dataset.key !== chKey) {
+    chanRoot.dataset.key = chKey;
+    const textChans = (srv.channels || []).filter((c) => c.kind === "text");
+    const voiceChans = (srv.channels || []).filter((c) => c.kind === "voice");
+    const nodes = [];
+
+    const makeSecHead = (label, kind) => {
+      const hd = document.createElement("div");
+      hd.className = "channel-section-head";
+      const sp = document.createElement("span");
+      sp.className = "channel-section-title";
+      sp.textContent = tr(label);
+      hd.append(sp);
+      if (srv.isOwner) {
+        const add = document.createElement("button");
+        add.type = "button";
+        add.className = "channel-add-btn";
+        add.dataset.action = "open_channel_modal";
+        add.dataset.kind = kind;
+        const tip = kind === "voice"
+          ? pick("Создать голосовой канал", "Create voice channel")
+          : pick("Создать текстовый канал", "Create text channel");
+        add.title = tip;
+        add.setAttribute("aria-label", tip);
+        add.innerHTML = '<svg aria-hidden="true"><use href="#i-plus"/></svg>';
+        hd.append(add);
+      }
+      return hd;
+    };
+
+    nodes.push(makeSecHead("Текстовые каналы", "text"));
+    for (const ch of textChans) {
+      const isActive = next.activeChat === ch.chatId;
+      const row = document.createElement("div");
+      row.setAttribute("role", "button");
+      row.tabIndex = 0;
+      row.className = `channel-row${isActive ? " is-active" : ""}${ch.unread > 0 ? " has-unread" : ""}`;
+      row.dataset.openChat = ch.chatId;
+      const ico = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      ico.setAttribute("aria-hidden", "true");
+      ico.setAttribute("class", "channel-row-icon");
+      ico.innerHTML = '<use href="#i-hash"/>';
+      const nm = document.createElement("span");
+      nm.className = "channel-row-name";
+      nm.textContent = ch.name;
+      row.append(ico, nm);
+      if (ch.unread > 0) {
+        const b = document.createElement("span");
+        b.className = "badge";
+        b.textContent = ch.unread > 99 ? "99+" : String(ch.unread);
+        row.append(b);
+      }
+      if (srv.isOwner && textChans.length > 1) {
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "channel-del-btn";
+        del.dataset.action = "delete_channel";
+        del.dataset.serverId = srv.id;
+        del.dataset.id = ch.id;
+        del.title = tr("Удалить");
+        del.setAttribute("aria-label", tr("Удалить"));
+        del.innerHTML = '<svg aria-hidden="true"><use href="#i-close"/></svg>';
+        row.append(del);
+      }
+      nodes.push(row);
+    }
+
+    nodes.push(makeSecHead("Голосовые каналы", "voice"));
+    for (const ch of voiceChans) {
+      const wrap = document.createElement("div");
+      wrap.className = "voice-ch-wrap";
+      const isActive = next.activeChat === ch.chatId;
+      const hasOcc = (ch.occupants || []).length > 0;
+      const row = document.createElement("div");
+      row.setAttribute("role", "button");
+      row.tabIndex = 0;
+      row.className = `channel-row is-voice${isActive ? " is-active" : ""}${hasOcc ? " is-voice-active" : ""}`;
+      row.dataset.action = "join_voice_channel";
+      row.dataset.serverId = srv.id;
+      row.dataset.id = ch.id;
+      const ico = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      ico.setAttribute("aria-hidden", "true");
+      ico.setAttribute("class", "channel-row-icon");
+      ico.innerHTML = '<use href="#i-volume"/>';
+      const nm = document.createElement("span");
+      nm.className = "channel-row-name";
+      nm.textContent = ch.name;
+      row.append(ico, nm);
+      if (hasOcc && ch.startedAt) {
+        const tm = document.createElement("span");
+        tm.className = "voice-ch-timer";
+        tm.dataset.voiceSince = String(ch.startedAt);
+        tm.textContent = formatVoiceTimer(ch.startedAt);
+        row.append(tm);
+      }
+      if (srv.isOwner) {
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "channel-del-btn";
+        del.dataset.action = "delete_channel";
+        del.dataset.serverId = srv.id;
+        del.dataset.id = ch.id;
+        del.title = tr("Удалить");
+        del.setAttribute("aria-label", tr("Удалить"));
+        del.innerHTML = '<svg aria-hidden="true"><use href="#i-close"/></svg>';
+        row.append(del);
+      }
+      wrap.append(row);
+
+      if (hasOcc) {
+        const occList = document.createElement("div");
+        occList.className = "voice-occupants";
+        for (const occ of ch.occupants) {
+          const ob = document.createElement("button");
+          ob.type = "button";
+          ob.className = `voice-occ${occ.speaking ? " speaking" : ""}`;
+          ob.dataset.action = "join_voice_channel";
+          ob.dataset.serverId = srv.id;
+          ob.dataset.id = ch.id;
+          ob.dataset.peerId = occ.id;
+          const av = document.createElement("span");
+          av.className = "avatar";
+          avatar(av, occ.name, occ.id);
+          const onm = document.createElement("span");
+          onm.className = "voice-occ-name";
+          onm.textContent = occ.name;
+          ob.append(av, onm);
+          if (occ.sharing || occ.muted || occ.deafened) {
+            const fl = document.createElement("span");
+            fl.className = "voice-occ-flags";
+            if (occ.sharing) {
+              fl.innerHTML += '<svg class="is-live" aria-hidden="true"><use href="#i-screen"/></svg>';
+            }
+            if (occ.muted) {
+              fl.innerHTML += '<svg class="is-muted" aria-hidden="true"><use href="#i-mic-off"/></svg>';
+            }
+            if (occ.deafened) {
+              fl.innerHTML += '<svg class="is-muted" aria-hidden="true"><use href="#i-headset-off"/></svg>';
+            }
+            ob.append(fl);
+          }
+          occList.append(ob);
+        }
+        wrap.append(occList);
+      }
+      nodes.push(wrap);
+    }
+
+    chanRoot.replaceChildren(...nodes);
+  }
+  if ($("server-invite-modal")?.open) renderServerInviteModal(next);
+  if ($("server-settings-modal")?.open) renderServerSettingsModal(next);
+  requestAnimationFrame(syncRailActivePill);
+}
+
+function switchServerModalTab(tab) {
+  serverModalTab = tab === "join" ? "join" : "create";
+  $("server-tab-create")?.classList.toggle("is-active", serverModalTab === "create");
+  $("server-tab-join")?.classList.toggle("is-active", serverModalTab === "join");
+  show("server-create-form", serverModalTab === "create");
+  show("server-join-form", serverModalTab === "join");
+  if (serverModalTab === "create") $("server-name-input")?.focus();
+  else $("server-code-input")?.focus();
+}
+
+function openServerModal(triggerEl) {
+  const list = $("server-member-list");
+  const accepted = (state?.friends || []).filter((f) => f.status === "friend");
+  if (accepted.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "picker-empty";
+    empty.textContent = pick("Пока нет друзей — позже сможете пригласить по ссылке.", "No friends yet — you can invite anyone via link later.");
+    list.replaceChildren(empty);
+  } else {
+    list.replaceChildren(...accepted.map((f) => {
+      const lbl = document.createElement("label");
+      lbl.className = "member-check";
+      const span = document.createElement("span");
+      span.textContent = `${f.name}#${f.tag}`;
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = f.id;
+      lbl.append(span, cb);
+      return lbl;
+    }));
+  }
+  $("server-name-input").value = "";
+  $("server-code-input").value = "";
+  switchServerModalTab("create");
+  openDialogFrom($("server-modal"), triggerEl);
+  $("server-name-input")?.focus();
+}
+
+function renderServerInviteModal(next) {
+  const srv = activeServerObj(next);
+  if (!srv) {
+    closeDialogAnimated($("server-invite-modal"));
+    return;
+  }
+  const inp = $("server-invite-link");
+  if (inp && inp.value !== srv.inviteCode) inp.value = srv.inviteCode || "";
+  const memberIds = new Set((srv.members || []).map((m) => m.id));
+  const candidates = (next.friends || []).filter((f) => f.status === "friend" && !memberIds.has(f.id));
+  const list = $("server-invite-friends");
+  show("server-invite-friends-label", candidates.length > 0);
+  show("server-invite-friends", candidates.length > 0);
+  if (list && candidates.length > 0) {
+    list.replaceChildren(...candidates.map((f) => {
+      const row = document.createElement("div");
+      row.className = "srv-member-row";
+      const av = document.createElement("span");
+      av.className = "avatar";
+      avatar(av, f.name, f.id);
+      const who = document.createElement("div");
+      who.className = "srv-member-who";
+      const nm = document.createElement("span");
+      nm.className = "srv-member-name";
+      nm.textContent = `${f.name}#${f.tag}`;
+      who.append(nm);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn small";
+      btn.dataset.action = "invite_to_server";
+      btn.dataset.id = f.id;
+      btn.textContent = tr("Пригласить");
+      row.append(av, who, btn);
+      return row;
+    }));
+  }
+}
+
+function openServerInviteModal(triggerEl) {
+  if (!activeServerObj(state)) return;
+  renderServerInviteModal(state);
+  openDialogFrom($("server-invite-modal"), triggerEl);
+}
+
+function switchChannelKind(kind) {
+  channelModalKind = kind === "voice" ? "voice" : "text";
+  $("channel-kind-text")?.classList.toggle("is-active", channelModalKind === "text");
+  $("channel-kind-voice")?.classList.toggle("is-active", channelModalKind === "voice");
+  const inp = $("channel-name-input");
+  if (inp) {
+    inp.placeholder = channelModalKind === "voice"
+      ? pick("Голосовой", "Voice")
+      : pick("общий", "general");
+    inp.focus();
+  }
+}
+
+function openChannelModal(kind, triggerEl) {
+  if (!activeServerObj(state)?.isOwner) return;
+  $("channel-name-input").value = "";
+  switchChannelKind(kind);
+  openDialogFrom($("channel-modal"), triggerEl);
+  $("channel-name-input")?.focus();
+}
+
+function renderServerSettingsModal(next) {
+  const srv = activeServerObj(next);
+  if (!srv) {
+    closeDialogAnimated($("server-settings-modal"));
+    return;
+  }
+  show("server-owner-controls", Boolean(srv.isOwner));
+  const rn = $("server-rename-input");
+  if (rn && document.activeElement !== rn) rn.value = srv.name;
+  const ico = $("server-settings-icon");
+  if (ico) {
+    if (srv.iconId && next.avatars?.[srv.iconId]) avatar(ico, srv.name, srv.iconId);
+    else {
+      delete ico.dataset.avVer;
+      ico.style.backgroundImage = "";
+      ico.classList.remove("has-photo");
+      ico.textContent = serverMonogram(srv.name);
+    }
+  }
+  show("server-icon-clear", Boolean(srv.iconId && next.avatars?.[srv.iconId]));
+  text("server-members-label", `${tr("Участники")} (${(srv.members || []).length})`);
+  const list = $("server-members-list");
+  if (list) {
+    list.replaceChildren(...(srv.members || []).map((m) => {
+      const row = document.createElement("div");
+      row.className = "srv-member-row";
+      const wrap = document.createElement("span");
+      wrap.className = "avatar-wrap";
+      const av = document.createElement("span");
+      av.className = "avatar";
+      avatar(av, m.name, m.id);
+      const dot = document.createElement("span");
+      dot.className = `dot${m.online ? " live" : ""}`;
+      wrap.append(av, dot);
+      const who = document.createElement("div");
+      who.className = "srv-member-who";
+      const nm = document.createElement("span");
+      nm.className = "srv-member-name";
+      nm.textContent = m.isSelf ? `${m.name} (${tr("Вы")})` : m.name;
+      who.append(nm);
+      if (m.isOwner) {
+        const cr = document.createElement("span");
+        cr.className = "srv-owner-crown";
+        cr.title = tr("Владелец");
+        cr.innerHTML = '<svg aria-hidden="true"><use href="#i-crown"/></svg>';
+        who.append(cr);
+      }
+      row.append(wrap, who);
+      if (srv.isOwner && !m.isSelf) {
+        const kick = document.createElement("button");
+        kick.type = "button";
+        kick.className = "btn small danger-btn";
+        kick.dataset.action = "kick_server_member";
+        kick.dataset.pubkey = m.pubkey;
+        kick.textContent = tr("Выгнать");
+        row.append(kick);
+      }
+      return row;
+    }));
+  }
+  const leaveBtn = $("server-leave-btn");
+  if (leaveBtn) {
+    const base = srv.isOwner ? tr("Удалить сервер") : tr("Покинуть сервер");
+    leaveBtn.textContent = confirmLeaveServerId === srv.id
+      ? pick("Подтвердить?", "Confirm?")
+      : base;
+  }
+}
+
+function openServerSettingsModal(triggerEl) {
+  if (!activeServerObj(state)) return;
+  confirmLeaveServerId = null;
+  renderServerSettingsModal(state);
+  openDialogFrom($("server-settings-modal"), triggerEl);
 }
 
 /* ---------------- chat, voice & 1080p60 screen share ---------------- */
@@ -1546,9 +2036,11 @@ function renderCall(next) {
     : null;
   const isWatching = Boolean(focused);
 
+  const isServerVoice = Boolean(c?.chatId?.startsWith("srv:"));
+  const hideChat = isServerVoice || chatHiddenInCall;
   show("screen-grid", isWatching);
   show("toggle-strip-btn", isWatching);
-  show("call-resizer", !chatHiddenInCall);
+  show("call-resizer", !hideChat);
   show("stage-note", Boolean(c.sharing && c.previewSelf === false));
   const isStripCollapsed = isWatching && stripCollapsed;
   $("call-strip-wrap")?.classList.toggle("is-collapsed", isStripCollapsed);
@@ -1564,11 +2056,12 @@ function renderCall(next) {
     stripBtn.setAttribute("aria-label", stLbl);
   }
 
-  chatView?.classList.toggle("is-chat-hidden", chatHiddenInCall);
+  chatView?.classList.toggle("is-chat-hidden", hideChat);
   const chatBtn = $("call-toggle-chat");
   if (chatBtn) {
+    chatBtn.hidden = isServerVoice;
     chatBtn.classList.toggle("is-on", chatHiddenInCall);
-    chatBtn.classList.toggle("has-unread", chatHiddenInCall && chatUnreadWhileHidden);
+    chatBtn.classList.toggle("has-unread", !isServerVoice && chatHiddenInCall && chatUnreadWhileHidden);
     const ctLbl = chatHiddenInCall
       ? pick("Свернуть и показать чат", "Collapse and show chat")
       : pick("Развернуть зону звонка (скрыть чат)", "Expand call stage (hide chat)");
@@ -1828,17 +2321,35 @@ function renderChat(next) {
     lastActiveChatForComposer = cid;
     cancelComposerMode(false);
   }
+  const isServerChat = cid.startsWith("srv:");
+  const srvMatch = isServerChat ? findServerChannel(next, cid) : null;
   const isGroup = cid.startsWith("grp:");
-  const friend = !isGroup ? next.friends.find((f) => f.chatId === cid) : null;
+  const friend = !isGroup && !isServerChat ? next.friends.find((f) => f.chatId === cid) : null;
   const group = isGroup ? (next.groups || []).find((g) => g.chatId === cid) : null;
-  const title = friend ? friend.name : group ? group.name : cid;
-  avatar($("chat-avatar"), title, friend?.id);
+  const title = srvMatch
+    ? srvMatch.channel.name
+    : friend ? friend.name : group ? group.name : cid;
+  if (srvMatch) {
+    show("chat-avatar", false);
+    show("chat-channel-icon", true);
+    const isVoiceCh = srvMatch.channel.kind === "voice";
+    $("chat-channel-icon")?.classList.toggle("is-voice", isVoiceCh);
+    $("chat-channel-icon-use")?.setAttribute("href", isVoiceCh ? "#i-volume" : "#i-hash");
+  } else {
+    show("chat-avatar", true);
+    show("chat-channel-icon", false);
+    avatar($("chat-avatar"), title, friend?.id);
+  }
   text("chat-title", title);
-  text("chat-sub", friend
-    ? (friend.online ? tr("В сети") : tr("Офлайн"))
-    : group ? pick(`${group.memberCount} участн.`, `${group.memberCount} members`) : "");
+  text("chat-sub", srvMatch
+    ? (srvMatch.channel.kind === "voice"
+      ? `${srvMatch.server.name} · ${pick(`${srvMatch.channel.occupants.length} в канале`, `${srvMatch.channel.occupants.length} in channel`)}`
+      : srvMatch.server.name)
+    : friend
+      ? (friend.online ? tr("В сети") : tr("Офлайн"))
+      : group ? pick(`${group.memberCount} участн.`, `${group.memberCount} members`) : "");
   const inThisCall = Boolean(next.call && next.call.chatId === cid);
-  show("chat-call-btn", !inThisCall);
+  show("chat-call-btn", !inThisCall && !srvMatch);
   show("chat-game-btn", Boolean(friend));
   show("chat-leave-group", Boolean(group));
 
@@ -1871,16 +2382,24 @@ function renderChat(next) {
     welcome.className = "chat-welcome";
     const av = document.createElement("span");
     av.className = "avatar large";
-    avatar(av, title, friend?.id);
+    if (srvMatch) {
+      av.innerHTML = `<svg aria-hidden="true"><use href="${srvMatch.channel.kind === "voice" ? "#i-volume" : "#i-hash"}"/></svg>`;
+    } else {
+      avatar(av, title, friend?.id);
+    }
     const h = document.createElement("h3");
-    h.textContent = title;
+    h.textContent = srvMatch
+      ? (srvMatch.channel.kind === "voice" ? title : `# ${title}`)
+      : title;
     const p = document.createElement("p");
     p.className = "muted";
-    p.textContent = friend
-      ? tr("Напишите сообщение, позвоните или позовите в игру.")
-      : tr("Сообщений пока нет. Напишите первым или начните групповой звонок.");
+    p.textContent = srvMatch
+      ? pick(`Начало канала «${title}» на сервере ${srvMatch.server.name}.`, `Welcome to ${title} in ${srvMatch.server.name}.`)
+      : friend
+        ? tr("Напишите сообщение, позвоните или позовите в игру.")
+        : tr("Сообщений пока нет. Напишите первым или начните групповой звонок.");
     welcome.append(av, h, p);
-    if (!inThisCall) {
+    if (!inThisCall && !srvMatch) {
       const actions = document.createElement("div");
       actions.className = "chat-welcome-actions";
       actions.append(button("Позвонить", "chat_call", "", true));
@@ -2248,7 +2767,16 @@ function copyTextFallback(str) {
 
 function openQuickSwitcher() {
   if (!state?.me?.chosen) return;
-  if (settings.open || $("screen-picker")?.open || $("group-modal")?.open || $("add-to-call-modal")?.open) return;
+  if (
+    settings.open
+    || $("screen-picker")?.open
+    || $("group-modal")?.open
+    || $("add-to-call-modal")?.open
+    || $("server-modal")?.open
+    || $("server-invite-modal")?.open
+    || $("channel-modal")?.open
+    || $("server-settings-modal")?.open
+  ) return;
   const dlg = $("quick-switcher");
   if (!dlg) return;
   const inp = $("qs-input");
@@ -2262,6 +2790,23 @@ function openQuickSwitcher() {
 function renderQuickSwitcher() {
   const q = ($("qs-input")?.value || "").trim().toLowerCase();
   const items = [];
+  for (const s of state?.servers || []) {
+    for (const ch of s.channels || []) {
+      const label = `${ch.kind === "voice" ? "🔊" : "#"} ${ch.name}`;
+      if (!q || ch.name.toLowerCase().includes(q) || s.name.toLowerCase().includes(q)) {
+        items.push({
+          kind: ch.kind === "voice" ? "voice_channel" : "text_channel",
+          serverId: s.id,
+          channelId: ch.id,
+          chatId: ch.chatId,
+          name: label,
+          sub: s.name,
+          unread: ch.unread || 0,
+          online: (ch.occupants || []).length > 0,
+        });
+      }
+    }
+  }
   for (const g of state?.groups || []) {
     if (!q || g.name.toLowerCase().includes(q)) {
       items.push({ kind: "group", chatId: g.chatId, name: g.name, sub: pick(`${g.memberCount} участн.`, `${g.memberCount} members`), unread: g.unread || 0, online: g.inCall || g.remoteCall });
@@ -2333,9 +2878,20 @@ function pickQuickSwitcher(idx) {
   closeDialogAnimated($("quick-switcher"));
   if (!it) return;
   if (it.kind === "play") {
+    send("select_server", { server_id: null });
     send("close_chat");
     go("play");
+  } else if (it.kind === "voice_channel") {
+    send("join_voice_channel", { server_id: it.serverId, channel_id: it.channelId });
+    send("open_chat", { chat_id: it.chatId });
+    if (!wide()) go("play");
+  } else if (it.kind === "text_channel") {
+    send("select_server", { server_id: it.serverId });
+    send("open_chat", { chat_id: it.chatId });
+    if (!wide()) go("play");
+    setTimeout(() => $("chat-input")?.focus(), 40);
   } else if (it.chatId) {
+    send("select_server", { server_id: null });
     send("open_chat", { chat_id: it.chatId });
     if (!wide()) go("play");
     setTimeout(() => $("chat-input")?.focus(), 40);
@@ -2573,7 +3129,8 @@ function playStateSounds(prev, next) {
 
   const totalUnread = (st) =>
     (st.friends || []).reduce((a, f) => a + (f.unread || 0), 0)
-    + (st.groups || []).reduce((a, g) => a + (g.unread || 0), 0);
+    + (st.groups || []).reduce((a, g) => a + (g.unread || 0), 0)
+    + (st.servers || []).reduce((a, s) => a + (s.unread || 0), 0);
   if (totalUnread(next) > totalUnread(prev)) {
     sfx.play("message");
   } else if (
@@ -2599,6 +3156,7 @@ function render(next) {
   renderChat(next);
   renderInvites(next);
   renderFriends(next);
+  renderServers(next);
   renderSettings(next);
   renderScreenPicker(next);
 }
@@ -2662,6 +3220,7 @@ const copyFeedbackTargets = new Map([
   ["Код скопирован", 'button[data-action="copy"]'],
   ["Ник скопирован", "#me-chip"],
   ["Код друга скопирован", 'button[data-action="copy_code"]'],
+  ["Ссылка-приглашение скопирована", 'button[data-action="copy_server_invite"]'],
 ]);
 const copyFeedbackTimers = new WeakMap();
 
@@ -2704,7 +3263,7 @@ function cancelRemove(id) {
 /* ---------------- events ---------------- */
 
 document.addEventListener("click", (e) => {
-  const b = e.target.closest("button[data-action], img[data-action], [data-action='watch_stream_tile']");
+  const b = e.target.closest("button[data-action], img[data-action], [data-action='watch_stream_tile'], [data-action='join_voice_channel']");
   if (b && !b.disabled) {
     const { action, id, file } = b.dataset;
     switch (action) {
@@ -2844,8 +3403,105 @@ document.addEventListener("click", (e) => {
         break;
       }
       case "close_group_modal": closeDialogAnimated($("group-modal")); break;
-      case "open_add_to_call": openAddToCallModal(b); break;
+      case "open_add_to_call":
+        if (state?.call?.chatId?.startsWith("srv:")) {
+          openServerInviteModal(b);
+        } else {
+          openAddToCallModal(b);
+        }
+        break;
       case "close_add_to_call": closeDialogAnimated($("add-to-call-modal")); break;
+      case "select_server":
+        send("select_server", { server_id: id || null });
+        break;
+      case "open_server_modal":
+        openServerModal(b);
+        break;
+      case "close_server_modal":
+        closeDialogAnimated($("server-modal"));
+        break;
+      case "server_modal_tab":
+        switchServerModalTab(id);
+        break;
+      case "open_server_invite":
+        openServerInviteModal(b);
+        break;
+      case "close_server_invite":
+        closeDialogAnimated($("server-invite-modal"));
+        break;
+      case "copy_server_invite": {
+        const srv = activeServerObj(state);
+        if (srv) send("copy_server_invite", { server_id: srv.id });
+        break;
+      }
+      case "invite_to_server": {
+        const srv = activeServerObj(state);
+        if (srv && id) send("invite_to_server", { server_id: srv.id, id });
+        break;
+      }
+      case "open_channel_modal":
+        openChannelModal(b.dataset.kind || "text", b);
+        break;
+      case "close_channel_modal":
+        closeDialogAnimated($("channel-modal"));
+        break;
+      case "channel_kind":
+        switchChannelKind(id);
+        break;
+      case "delete_channel": {
+        const sid = b.dataset.serverId || activeServerObj(state)?.id;
+        if (sid && id) send("delete_channel", { server_id: sid, channel_id: id });
+        break;
+      }
+      case "open_server_settings":
+        openServerSettingsModal(b);
+        break;
+      case "close_server_settings":
+        confirmLeaveServerId = null;
+        closeDialogAnimated($("server-settings-modal"));
+        break;
+      case "pick_server_icon":
+        $("server-icon-file")?.click();
+        break;
+      case "clear_server_icon": {
+        const srv = activeServerObj(state);
+        if (srv) send("set_server_icon", { server_id: srv.id, data_b64: "" });
+        break;
+      }
+      case "kick_server_member": {
+        const srv = activeServerObj(state);
+        const pubkey = b.dataset.pubkey;
+        if (srv && pubkey) send("kick_server_member", { server_id: srv.id, pubkey });
+        break;
+      }
+      case "leave_server": {
+        const srv = activeServerObj(state);
+        if (!srv) break;
+        if (confirmLeaveServerId !== srv.id) {
+          confirmLeaveServerId = srv.id;
+          clearTimeout(confirmLeaveServerTimer);
+          confirmLeaveServerTimer = setTimeout(() => {
+            confirmLeaveServerId = null;
+            if (state && $("server-settings-modal")?.open) renderServerSettingsModal(state);
+          }, 4000);
+          renderServerSettingsModal(state);
+        } else {
+          confirmLeaveServerId = null;
+          clearTimeout(confirmLeaveServerTimer);
+          closeDialogAnimated($("server-settings-modal"));
+          send("leave_server", { server_id: srv.id });
+        }
+        break;
+      }
+      case "join_voice_channel": {
+        const sid = b.dataset.serverId || activeServerObj(state)?.id;
+        if (sid && id) {
+          send("join_voice_channel", { server_id: sid, channel_id: id });
+          send("open_chat", { chat_id: `srv:${sid}:${id}` });
+          if (!wide()) go("play");
+        }
+        break;
+      }
       case "call_invite_peer":
         if (id) send("call_invite_peer", { id });
         closeDialogAnimated($("add-to-call-modal"));
@@ -3091,7 +3747,15 @@ document.addEventListener("click", (e) => {
       case "tile_zoom_reset": setFsZoom(1); break;
       case "focus_call_chat":
         if (state?.call?.chatId) {
-          send("open_chat", { chat_id: state.call.chatId });
+          const cid = state.call.chatId;
+          if (cid.startsWith("srv:")) {
+            const rest = cid.slice(4);
+            const sep = rest.indexOf(":");
+            if (sep > 0) send("select_server", { server_id: rest.slice(0, sep) });
+          } else {
+            send("select_server", { server_id: null });
+          }
+          send("open_chat", { chat_id: cid });
           if (!wide()) go("play");
         }
         break;
@@ -3573,7 +4237,7 @@ function getStageBounds(hasStreams) {
 
 function clampStageHeight() {
   const stage = $("call-stage");
-  if (!stage || stage.hidden || stageResizing || chatHiddenInCall || !stage.classList.contains("has-height")) return;
+  if (!stage || stage.hidden || stageResizing || $("chat")?.classList.contains("is-chat-hidden") || !stage.classList.contains("has-height")) return;
   const cur = parseFloat(stage.style.getPropertyValue("--stage-h")) || stage.getBoundingClientRect().height;
   const { minH, maxH } = getStageBounds(stage.classList.contains("has-streams"));
   const clamped = Math.max(minH, Math.min(maxH, Math.round(cur)));
@@ -3764,6 +4428,90 @@ $("pref-dnd").addEventListener("change", (e) => send("set_dnd", { on: e.target.c
 $("autostart").addEventListener("change", (e) => send("set_autostart", { on: e.target.checked }));
 $("screen-picker").addEventListener("click", (e) => { if (e.target === $("screen-picker")) closeDialogAnimated($("screen-picker")); });
 $("add-to-call-modal").addEventListener("click", (e) => { if (e.target === $("add-to-call-modal")) closeDialogAnimated($("add-to-call-modal")); });
+$("server-modal")?.addEventListener("click", (e) => { if (e.target === $("server-modal")) closeDialogAnimated($("server-modal")); });
+$("server-invite-modal")?.addEventListener("click", (e) => { if (e.target === $("server-invite-modal")) closeDialogAnimated($("server-invite-modal")); });
+$("channel-modal")?.addEventListener("click", (e) => { if (e.target === $("channel-modal")) closeDialogAnimated($("channel-modal")); });
+$("server-settings-modal")?.addEventListener("click", (e) => {
+  if (e.target === $("server-settings-modal")) {
+    confirmLeaveServerId = null;
+    closeDialogAnimated($("server-settings-modal"));
+  }
+});
+
+$("server-create-form")?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const name = $("server-name-input").value.trim();
+  if (!name) return toast(pick("Введите название сервера.", "Enter a server name."));
+  const members = [...$("server-member-list").querySelectorAll("input:checked")].map((cb) => cb.value);
+  send("create_server", { name, members });
+  closeDialogAnimated($("server-modal"));
+});
+
+$("server-join-form")?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const code = $("server-code-input").value.trim();
+  if (!code) return toast(pick("Вставьте код или ссылку приглашения.", "Paste an invite code or link."));
+  send("join_server_code", { code });
+  closeDialogAnimated($("server-modal"));
+});
+
+$("channel-create-form")?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const srv = activeServerObj(state);
+  const name = $("channel-name-input").value.trim();
+  if (!srv) return;
+  if (!name) return toast(pick("Введите название канала.", "Enter a channel name."));
+  send("create_channel", { server_id: srv.id, name, kind: channelModalKind });
+  closeDialogAnimated($("channel-modal"));
+});
+
+$("server-rename-form")?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const srv = activeServerObj(state);
+  const name = $("server-rename-input").value.trim();
+  if (!srv || !name) return;
+  send("rename_server", { server_id: srv.id, name });
+});
+
+$("server-icon-file")?.addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  const srv = activeServerObj(state);
+  if (!file || !srv || !file.type.startsWith("image/")) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 128;
+      canvas.height = 128;
+      const ctx = canvas.getContext("2d");
+      const side = Math.min(img.naturalWidth, img.naturalHeight);
+      const sx = (img.naturalWidth - side) / 2;
+      const sy = (img.naturalHeight - side) / 2;
+      ctx.drawImage(img, sx, sy, side, side, 0, 0, 128, 128);
+      let url = canvas.toDataURL("image/webp", 0.85);
+      if (!url.startsWith("data:image/webp")) url = canvas.toDataURL("image/jpeg", 0.85);
+      const comma = url.indexOf(",");
+      const data_b64 = comma >= 0 ? url.slice(comma + 1) : url;
+      send("set_server_icon", { server_id: srv.id, data_b64 });
+    };
+    img.onerror = () => toast(pick("Не удалось прочитать изображение.", "Could not load image."));
+    img.src = String(reader.result || "");
+  };
+  reader.readAsDataURL(file);
+});
+
+$("server-channels")?.addEventListener("contextmenu", (e) => {
+  const occ = e.target.closest(".voice-occ[data-peer-id]");
+  if (!occ) return;
+  const pid = occ.dataset.peerId;
+  const peer = state?.call?.participants?.find((p) => p.id === pid && !p.isSelf);
+  if (peer) {
+    e.preventDefault();
+    openPeerMenu(peer, e.clientX, e.clientY);
+  }
+});
 
 $("avatar-file").addEventListener("change", (e) => {
   const file = e.target.files?.[0];

@@ -32,7 +32,10 @@ use wry::{
 };
 
 use crate::{
-    chat::{ChatMessage, ChatStore, Group, dm_chat_id, group_chat_id},
+    chat::{
+        ChatMessage, ChatStore, Group, Server, ServerChannel, ServerMember, dm_chat_id,
+        group_chat_id, parse_server_chat_id, server_channel_chat_id,
+    },
     friends::{
         self, Book, DIRECTORY_REFRESH, DIRECTORY_RETRY, INVITE_LIFETIME, Inbox, Incoming, MailHistory, Me, Message,
         RATE_LIMIT_BACKOFF, Status,
@@ -49,8 +52,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.58";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.58";
+const VIEW: &str = "duolink://localhost/index.html?v=1.16.59";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.59";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -292,6 +295,18 @@ enum Action {
     SendFile { chat_id: String, name: String, mime: String, data_b64: String },
     CreateGroup { name: String, members: Vec<String> },
     LeaveGroup { group_id: String },
+    SelectServer { server_id: Option<String> },
+    CreateServer { name: String, members: Vec<String> },
+    JoinServerCode { code: String },
+    CopyServerInvite { server_id: String },
+    InviteToServer { server_id: String, id: String },
+    CreateChannel { server_id: String, name: String, kind: String },
+    DeleteChannel { server_id: String, channel_id: String },
+    RenameServer { server_id: String, name: String },
+    SetServerIcon { server_id: String, data_b64: String },
+    KickServerMember { server_id: String, pubkey: String },
+    LeaveServer { server_id: String },
+    JoinVoiceChannel { server_id: String, channel_id: String },
     CallStart { chat_id: String },
     CallInvitePeer { id: String },
     AcceptCall { chat_id: String },
@@ -356,6 +371,206 @@ struct GroupView {
     last_ts: u64,
     in_call: bool,
     remote_call: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceOccupantView {
+    id: String,
+    name: String,
+    is_self: bool,
+    muted: bool,
+    deafened: bool,
+    sharing: bool,
+    speaking: bool,
+    joined_at: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerChannelView {
+    id: String,
+    chat_id: String,
+    name: String,
+    kind: String,
+    position: i32,
+    unread: u32,
+    in_call: bool,
+    occupants: Vec<VoiceOccupantView>,
+    started_at: Option<u64>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerMemberView {
+    id: String,
+    pubkey: String,
+    name: String,
+    is_owner: bool,
+    is_self: bool,
+    online: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerView {
+    id: String,
+    name: String,
+    owner_id: String,
+    is_owner: bool,
+    icon_id: Option<String>,
+    invite_code: String,
+    unread: u32,
+    voice_active: bool,
+    voice_count: usize,
+    channels: Vec<ServerChannelView>,
+    members: Vec<ServerMemberView>,
+}
+
+#[derive(Clone)]
+struct VoicePresenceEntry {
+    channel_id: String,
+    muted: bool,
+    deafened: bool,
+    sharing: bool,
+    joined_at: u64,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ServerInvitePayload {
+    v: u8,
+    id: String,
+    n: String,
+    o: String,
+    k: String,
+    b: Vec<String>,
+}
+
+fn encode_server_invite(server: &Server, my_public: &[u8; 32]) -> String {
+    let me_b64 = URL_SAFE_NO_PAD.encode(my_public);
+    let mut bootstrap = Vec::with_capacity(4);
+    bootstrap.push(me_b64.clone());
+    if !bootstrap.contains(&server.owner) && friends::parse_public(&server.owner).is_some() {
+        bootstrap.push(server.owner.clone());
+    }
+    for m in &server.members {
+        if bootstrap.len() >= 4 {
+            break;
+        }
+        if !bootstrap.contains(&m.pubkey) && friends::parse_public(&m.pubkey).is_some() {
+            bootstrap.push(m.pubkey.clone());
+        }
+    }
+    let payload = ServerInvitePayload {
+        v: 1,
+        id: server.id.clone(),
+        n: server.name.clone(),
+        o: server.owner.clone(),
+        k: server.key_b64(),
+        b: bootstrap,
+    };
+    let json = serde_json::to_vec(&payload).unwrap_or_default();
+    format!("duolink://server/{}", URL_SAFE_NO_PAD.encode(json))
+}
+
+fn decode_server_invite(raw: &str) -> Result<ServerInvitePayload> {
+    let trimmed = raw.trim();
+    let encoded = trimmed
+        .strip_prefix("duolink://server/")
+        .or_else(|| trimmed.strip_prefix("DLS-"))
+        .unwrap_or(trimmed)
+        .trim();
+    let bytes = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()
+        .context("Неверный код или ссылка сервера.")?;
+    anyhow::ensure!(bytes.len() <= 2048, "Код сервера повреждён.");
+    let mut payload: ServerInvitePayload =
+        serde_json::from_slice(&bytes).context("Неверный код или ссылка сервера.")?;
+    anyhow::ensure!(payload.v == 1, "Неподдерживаемая версия приглашения.");
+    anyhow::ensure!(
+        !payload.id.is_empty()
+            && payload.id.len() <= 32
+            && payload
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "Неверный идентификатор сервера."
+    );
+    let clean_name = payload.n.trim().to_owned();
+    anyhow::ensure!(
+        !clean_name.is_empty() && clean_name.chars().count() <= 40,
+        "Неверное название сервера."
+    );
+    payload.n = clean_name;
+    anyhow::ensure!(friends::parse_public(&payload.o).is_some(), "Неверный ключ владельца.");
+    let key_vec = URL_SAFE_NO_PAD
+        .decode(&payload.k)
+        .ok()
+        .context("Неверный ключ сервера.")?;
+    anyhow::ensure!(key_vec.len() == 32, "Неверный ключ сервера.");
+    let mut clean_bootstrap = Vec::new();
+    for b in payload.b {
+        if friends::parse_public(&b).is_some() && !clean_bootstrap.contains(&b) {
+            clean_bootstrap.push(b);
+            if clean_bootstrap.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if !clean_bootstrap.contains(&payload.o) {
+        clean_bootstrap.push(payload.o.clone());
+    }
+    anyhow::ensure!(!clean_bootstrap.is_empty(), "В приглашении нет участников.");
+    payload.b = clean_bootstrap;
+    Ok(payload)
+}
+
+fn sanitize_server_channels(raw: Vec<ServerChannel>) -> Vec<ServerChannel> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for mut ch in raw {
+        let name = ch.name.trim().to_owned();
+        if ch.id.is_empty()
+            || ch.id.len() > 32
+            || !ch
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || name.is_empty()
+            || name.chars().count() > 32
+            || (ch.kind != "text" && ch.kind != "voice")
+            || !seen.insert(ch.id.clone())
+        {
+            continue;
+        }
+        ch.name = name;
+        out.push(ch);
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
+}
+
+fn sanitize_server_members(raw: Vec<ServerMember>) -> Vec<ServerMember> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for mut m in raw {
+        let Some(k) = friends::parse_public(&m.pubkey) else { continue };
+        let canonical = URL_SAFE_NO_PAD.encode(k);
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        m.pubkey = canonical;
+        m.name = m.name.trim().chars().take(32).collect();
+        out.push(m);
+        if out.len() >= 128 {
+            break;
+        }
+    }
+    out
 }
 
 #[derive(Clone, Serialize)]
@@ -756,6 +971,8 @@ struct App {
     me: MeView,
     friends: Vec<FriendView>,
     groups: Vec<GroupView>,
+    servers: Vec<ServerView>,
+    active_server: Option<String>,
     active_chat: Option<String>,
     messages: Vec<ChatMessage>,
     typing: Vec<String>,
@@ -825,6 +1042,14 @@ struct App {
     peer_audio_prefs: PeerAudioPrefs,
     #[serde(skip)]
     remote_active_calls: HashMap<String, Instant>,
+    #[serde(skip)]
+    voice_presence: HashMap<(String, [u8; 32]), VoicePresenceEntry>,
+    #[serde(skip)]
+    last_voice_presence_hb: Instant,
+    #[serde(skip)]
+    voice_joined_at: u64,
+    #[serde(skip)]
+    last_server_knock_sweep: Instant,
     #[serde(skip)]
     last_notify_at: Instant,
     #[serde(skip)]
@@ -919,6 +1144,13 @@ impl App {
                     }
                 }
             }
+            for s in chat.servers() {
+                for k in s.member_keys() {
+                    if k != identity.public {
+                        allowed.insert(k);
+                    }
+                }
+            }
             m.set_allowed_peers(allowed);
         }
         let screen_bridge = ScreenBridge::start().ok().map(Arc::new);
@@ -939,6 +1171,8 @@ impl App {
             me: MeView { id: String::new(), name: String::new(), tag: String::new(), chosen: false },
             friends: Vec::new(),
             groups: Vec::new(),
+            servers: Vec::new(),
+            active_server: None,
             active_chat: None,
             messages: Vec::new(),
             typing: Vec::new(),
@@ -980,6 +1214,10 @@ impl App {
             flash_taskbar: false,
             peer_audio_prefs,
             remote_active_calls: HashMap::new(),
+            voice_presence: HashMap::new(),
+            last_voice_presence_hb: Instant::now() - Duration::from_secs(60),
+            voice_joined_at: 0,
+            last_server_knock_sweep: Instant::now() - Duration::from_secs(60),
             last_notify_at: Instant::now() - Duration::from_secs(10),
             hotkey_shared,
             next_announce,
@@ -1013,6 +1251,17 @@ impl App {
                 .filter_map(|f| f.public())
                 .collect();
             for key in friend_keys {
+                app.knock_peer(key, None, None);
+            }
+            let mut server_peers = HashSet::new();
+            for s in app.chat.servers() {
+                for k in s.member_keys() {
+                    if k != app.identity.public {
+                        server_peers.insert(k);
+                    }
+                }
+            }
+            for key in server_peers {
                 app.knock_peer(key, None, None);
             }
         }
@@ -1088,6 +1337,7 @@ impl App {
         };
         let summaries = self.chat.summaries(&my_id);
         let groups_now = self.chat.groups();
+        let servers_now = self.chat.servers();
         if let Some(mesh) = &self.mesh {
             let mut allowed: HashSet<[u8; 32]> = self
                 .book
@@ -1098,6 +1348,13 @@ impl App {
                 .collect();
             for g in &groups_now {
                 for k in g.member_keys() {
+                    if k != self.identity.public {
+                        allowed.insert(k);
+                    }
+                }
+            }
+            for s in &servers_now {
+                for k in s.member_keys() {
                     if k != self.identity.public {
                         allowed.insert(k);
                     }
@@ -1165,6 +1422,173 @@ impl App {
             })
             .collect();
 
+        self.voice_presence.retain(|_, v| v.expires_at > now);
+        let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+        let active_speaking = self
+            .active_call
+            .as_ref()
+            .map(|c| c.voice.speaking_peers())
+            .unwrap_or_default();
+        let self_speaking = self
+            .active_call
+            .as_ref()
+            .is_some_and(|c| c.voice.self_speaking());
+        if let Some(act_srv) = &self.active_server
+            && !servers_now.iter().any(|s| &s.id == act_srv)
+        {
+            self.active_server = None;
+        }
+        self.servers = servers_now
+            .into_iter()
+            .map(|s| {
+                let is_owner = s.owner == me_b64;
+                let owner_id = s
+                    .owner_key()
+                    .map(|k| friends::short_id(&k))
+                    .unwrap_or_default();
+                let icon_key = format!("srv_{}", s.id);
+                let icon_id = self.avatars.contains_key(&icon_key).then_some(icon_key);
+                let invite_code = encode_server_invite(&s, &self.identity.public);
+                let mut total_unread = 0u32;
+                let mut voice_count = 0usize;
+                let channels: Vec<ServerChannelView> = s
+                    .channels
+                    .iter()
+                    .map(|ch| {
+                        let cid = server_channel_chat_id(&s.id, &ch.id);
+                        let summary = summaries.get(&cid);
+                        let unread = if ch.kind == "text" {
+                            summary.map_or(0, |sm| sm.unread)
+                        } else {
+                            0
+                        };
+                        total_unread = total_unread.saturating_add(unread);
+                        let in_call = active_call_chat == Some(cid.as_str());
+                        let mut occupants = Vec::new();
+                        if ch.kind == "voice" {
+                            if in_call && let Some(call) = &self.active_call {
+                                occupants.push(VoiceOccupantView {
+                                    id: my_id.clone(),
+                                    name: self.identity.name.clone(),
+                                    is_self: true,
+                                    muted: call.muted,
+                                    deafened: call.deafened,
+                                    sharing: call.sharer.is_some(),
+                                    speaking: self_speaking,
+                                    joined_at: self.voice_joined_at,
+                                });
+                            }
+                            let mut seen_peers = HashSet::new();
+                            // Live peers connected in our active call for this voice channel
+                            if in_call && let Some(call) = &self.active_call {
+                                for (pk, st) in &call.peers {
+                                    seen_peers.insert(*pk);
+                                    let joined_at = self
+                                        .voice_presence
+                                        .get(&(s.id.clone(), *pk))
+                                        .filter(|vp| vp.channel_id == ch.id)
+                                        .map_or(self.voice_joined_at, |vp| vp.joined_at);
+                                    occupants.push(VoiceOccupantView {
+                                        id: friends::short_id(pk),
+                                        name: self.peer_name(pk),
+                                        is_self: false,
+                                        muted: st.muted,
+                                        deafened: st.deafened,
+                                        sharing: st.sharing,
+                                        speaking: active_speaking.contains(pk),
+                                        joined_at,
+                                    });
+                                }
+                            }
+                            // Remote peers seen via VoicePresence in this voice channel
+                            for ((sid, pk), vp) in &self.voice_presence {
+                                if sid == &s.id && vp.channel_id == ch.id && !seen_peers.contains(pk) {
+                                    occupants.push(VoiceOccupantView {
+                                        id: friends::short_id(pk),
+                                        name: self.peer_name(pk),
+                                        is_self: false,
+                                        muted: vp.muted,
+                                        deafened: vp.deafened,
+                                        sharing: vp.sharing,
+                                        speaking: false,
+                                        joined_at: vp.joined_at,
+                                    });
+                                }
+                            }
+                            occupants.sort_by(|a, b| {
+                                b.is_self
+                                    .cmp(&a.is_self)
+                                    .then_with(|| a.joined_at.cmp(&b.joined_at))
+                                    .then_with(|| a.name.cmp(&b.name))
+                            });
+                            voice_count = voice_count.saturating_add(occupants.len());
+                        }
+                        let started_at = occupants
+                            .iter()
+                            .map(|o| o.joined_at)
+                            .filter(|&t| t > 0)
+                            .min();
+                        ServerChannelView {
+                            id: ch.id.clone(),
+                            chat_id: cid,
+                            name: ch.name.clone(),
+                            kind: ch.kind.clone(),
+                            position: ch.position,
+                            unread,
+                            in_call,
+                            occupants,
+                            started_at,
+                        }
+                    })
+                    .collect();
+                let mut members: Vec<ServerMemberView> = s
+                    .members
+                    .iter()
+                    .filter_map(|m| {
+                        let key = friends::parse_public(&m.pubkey)?;
+                        let is_self = key == self.identity.public;
+                        let name = if is_self {
+                            self.identity.name.clone()
+                        } else if !m.name.is_empty() {
+                            self.book
+                                .find(&key)
+                                .map(|f| f.name.clone())
+                                .unwrap_or_else(|| m.name.clone())
+                        } else {
+                            self.peer_name(&key)
+                        };
+                        Some(ServerMemberView {
+                            id: friends::short_id(&key),
+                            pubkey: m.pubkey.clone(),
+                            name,
+                            is_owner: m.pubkey == s.owner,
+                            is_self,
+                            online: is_self || online.contains(&key),
+                        })
+                    })
+                    .collect();
+                members.sort_by(|a, b| {
+                    b.is_owner
+                        .cmp(&a.is_owner)
+                        .then_with(|| b.online.cmp(&a.online))
+                        .then_with(|| a.name.cmp(&b.name))
+                });
+                ServerView {
+                    id: s.id,
+                    name: s.name,
+                    owner_id,
+                    is_owner,
+                    icon_id,
+                    invite_code,
+                    unread: total_unread,
+                    voice_active: voice_count > 0,
+                    voice_count,
+                    channels,
+                    members,
+                }
+            })
+            .collect();
+
         if let Some(cid) = &self.active_chat {
             self.messages = self.chat.messages_for_user(cid, 150, &my_id);
             let now = Instant::now();
@@ -1204,11 +1628,7 @@ impl App {
             rtt_ms: None,
         });
         for (key, st) in &call.peers {
-            let name = self
-                .book
-                .find(key)
-                .map(|f| f.name.clone())
-                .unwrap_or_else(|| friends::short_id(key));
+            let name = self.peer_name(key);
             let rtt_ms = self.mesh.as_ref().and_then(|m| m.peer_rtt_ms(key));
             participants.push(CallParticipantView {
                 id: friends::short_id(key),
@@ -1236,11 +1656,7 @@ impl App {
             ring_list.sort();
             for key in ring_list {
                 any_ringing = true;
-                let name = self
-                    .book
-                    .find(&key)
-                    .map(|f| f.name.clone())
-                    .unwrap_or_else(|| friends::short_id(&key));
+                let name = self.peer_name(&key);
                 participants.push(CallParticipantView {
                     id: friends::short_id(&key),
                     name,
@@ -1289,6 +1705,21 @@ impl App {
         let rtts: Vec<f64> = participants.iter().filter_map(|p| p.rtt_ms).collect();
         let avg_rtt_ms = (!rtts.is_empty()).then(|| rtts.iter().sum::<f64>() / rtts.len() as f64);
 
+        // Mirror live speaking state into the active server voice channel's occupant list.
+        if let Some((sid, ch_id)) = parse_server_chat_id(&call.chat_id)
+            && let Some(srv) = self.servers.iter_mut().find(|s| s.id == sid)
+            && let Some(ch) = srv.channels.iter_mut().find(|c| c.id == ch_id)
+        {
+            let speaking_ids: HashSet<String> = speaking.iter().map(friends::short_id).collect();
+            for occ in &mut ch.occupants {
+                occ.speaking = if occ.is_self {
+                    self_speaking
+                } else {
+                    speaking_ids.contains(&occ.id)
+                };
+            }
+        }
+
         self.call = Some(CallView {
             call_id: call.call_id.clone(),
             chat_id: call.chat_id.clone(),
@@ -1316,10 +1747,13 @@ impl App {
         if *key == self.identity.public {
             return self.identity.name.clone();
         }
-        self.book
-            .find(key)
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| friends::short_id(key))
+        if let Some(f) = self.book.find(key) {
+            return f.name.clone();
+        }
+        if let Some(name) = self.chat.server_member_name(&URL_SAFE_NO_PAD.encode(key)) {
+            return name;
+        }
+        friends::short_id(key)
     }
 
     /// A group chat ID (`grp:<uuid>`) may only be used by a peer that is a
@@ -1332,11 +1766,106 @@ impl App {
             .is_some_and(|group| group.member_keys().contains(key))
     }
 
+    fn is_server_peer(&self, key: &[u8; 32]) -> bool {
+        self.chat
+            .servers()
+            .iter()
+            .any(|s| s.member_keys().contains(key))
+    }
+
+    fn server_member(&self, server_id: &str, key: &[u8; 32]) -> bool {
+        self.chat
+            .server(server_id)
+            .is_some_and(|s| s.member_keys().contains(key))
+    }
+
+    fn apply_server_icon_bytes(&mut self, server_id: &str, icon_b64: Option<&str>) {
+        let icon_key = format!("srv_{server_id}");
+        match icon_b64 {
+            Some(b64) if !b64.is_empty() => {
+                use base64::engine::general_purpose::STANDARD;
+                if let Ok(bytes) = STANDARD.decode(b64.as_bytes())
+                    && bytes.len() <= 96 * 1024
+                    && let Some(ver) = save_avatar_bytes(&self.data, &icon_key, &bytes)
+                {
+                    self.avatars.insert(icon_key, ver);
+                }
+            }
+            _ => {
+                let _ = fs::remove_file(self.data.join("avatars").join(format!("{icon_key}.img")));
+                self.avatars.remove(&icon_key);
+            }
+        }
+    }
+
+    fn broadcast_server_sync(&self, server: &Server, include_mail_fallback: bool) {
+        let packet = MeshPacket::ServerSync {
+            server_id: server.id.clone(),
+            name: server.name.clone(),
+            owner: server.owner.clone(),
+            key: server.key_b64(),
+            rev: server.rev,
+            icon_b64: server.icon_b64.clone(),
+            channels: server.channels.clone(),
+            members: server.members.clone(),
+        };
+        let invite_msg = include_mail_fallback.then(|| Message::ServerInvite {
+            server_id: server.id.clone(),
+            name: server.name.clone(),
+            owner: server.owner.clone(),
+            key: server.key_b64(),
+            rev: server.rev,
+            channels: server.channels.clone(),
+            members: server.members.clone(),
+        });
+        for peer in server.member_keys() {
+            if peer == self.identity.public {
+                continue;
+            }
+            let sent_p2p = self
+                .mesh
+                .as_ref()
+                .is_some_and(|m| m.send_packet(peer, packet.clone()));
+            if !sent_p2p && let Some(msg) = &invite_msg {
+                self.tell(&peer, msg);
+            }
+        }
+    }
+
+    fn broadcast_voice_presence(&self) {
+        let Some(mesh) = &self.mesh else { return };
+        let Some(call) = &self.active_call else { return };
+        let Some((sid, cid)) = parse_server_chat_id(&call.chat_id) else {
+            return;
+        };
+        let Some(server) = self.chat.server(sid) else {
+            return;
+        };
+        let pkt = MeshPacket::VoicePresence {
+            server_id: sid.to_owned(),
+            channel_id: Some(cid.to_owned()),
+            muted: call.muted,
+            deafened: call.deafened,
+            sharing: call.sharer.is_some(),
+            joined_at: self.voice_joined_at,
+        };
+        for peer in server.member_keys() {
+            if peer != self.identity.public && mesh.is_online(&peer) {
+                mesh.send_packet(peer, pkt.clone());
+            }
+        }
+    }
+
     /// Resolve an incoming chat ID against the sender. Direct messages require
-    /// an active friendship; group IDs are accepted only from current members.
+    /// an active friendship; group and server channel IDs are accepted only from current members.
     fn incoming_chat_id(&self, chat_id: &str, from: &[u8; 32]) -> Option<String> {
         if chat_id.starts_with("grp:") {
             self.group_member(chat_id, from).then(|| chat_id.to_owned())
+        } else if let Some((sid, cid)) = parse_server_chat_id(chat_id) {
+            self.chat
+                .server(sid)
+                .is_some_and(|s| s.member_keys().contains(from) && s.has_channel(cid))
+                .then(|| chat_id.to_owned())
         } else if self
             .book
             .find(from)
@@ -1364,6 +1893,15 @@ impl App {
                 .filter(|k| *k != self.identity.public)
                 .collect();
         }
+        if let Some((sid, _)) = parse_server_chat_id(chat_id)
+            && let Some(server) = self.chat.server(sid)
+        {
+            return server
+                .member_keys()
+                .into_iter()
+                .filter(|k| *k != self.identity.public)
+                .collect();
+        }
         Vec::new()
     }
 
@@ -1378,6 +1916,14 @@ impl App {
             && let Some(group) = self.chat.group(gid)
         {
             return group.name;
+        }
+        if let Some((sid, cid)) = parse_server_chat_id(chat_id)
+            && let Some(server) = self.chat.server(sid)
+        {
+            if let Some(ch) = server.channel(cid) {
+                return format!("{} · {}", ch.name, server.name);
+            }
+            return server.name;
         }
         "Звонок".into()
     }
@@ -1501,6 +2047,7 @@ impl App {
         self.hotkey_shared.in_call.store(true, Ordering::Relaxed);
         self.remote_active_calls.remove(&chat_id);
         self.declined_calls.remove(&chat_id);
+        let is_voice_channel = chat_id.starts_with("srv:");
         let recipients = self.chat_recipients(&chat_id);
         for &peer in &recipients {
             if mesh.is_online(&peer) {
@@ -1511,6 +2058,9 @@ impl App {
                         chat_id: chat_id.clone(),
                     },
                 );
+            } else if is_voice_channel {
+                // Server voice channel: never ring offline members, just gently wake P2P mesh.
+                self.knock_peer(peer, None, None);
             } else {
                 // Peer is not yet on QUIC: send an immediate unthrottled call knock
                 // with our UDP candidates so both sides punch NAT simultaneously.
@@ -1544,12 +2094,14 @@ impl App {
             })));
         }
 
-        let ringing_peers: HashSet<[u8; 32]> = if was_incoming {
+        let ringing_peers: HashSet<[u8; 32]> = if was_incoming || is_voice_channel {
             HashSet::new()
         } else {
             recipients.iter().copied().collect()
         };
         let now = Instant::now();
+        self.voice_joined_at = friends::now();
+        self.last_voice_presence_hb = now;
         self.active_call = Some(ActiveCall {
             call_id,
             call_hash,
@@ -1568,6 +2120,9 @@ impl App {
             started_at: now,
             last_retry: now,
         });
+        if is_voice_channel {
+            self.broadcast_voice_presence();
+        }
         self.sync();
         Ok(())
     }
@@ -1638,6 +2193,7 @@ impl App {
                 toast(view, &format!("Не удалось запустить демку: {error:#}"))?;
             }
         }
+        self.broadcast_voice_presence();
         self.sync_call_view();
         Ok(())
     }
@@ -1661,6 +2217,7 @@ impl App {
                 }
             }
         }
+        self.broadcast_voice_presence();
         self.sync_call_view();
     }
 
@@ -1681,12 +2238,30 @@ impl App {
                         },
                     );
                 }
+                if let Some((sid, _)) = parse_server_chat_id(&call.chat_id)
+                    && let Some(server) = self.chat.server(sid)
+                {
+                    let pkt = MeshPacket::VoicePresence {
+                        server_id: sid.to_owned(),
+                        channel_id: None,
+                        muted: false,
+                        deafened: false,
+                        sharing: false,
+                        joined_at: 0,
+                    };
+                    for peer in server.member_keys() {
+                        if peer != self.identity.public && mesh.is_online(&peer) {
+                            mesh.send_packet(peer, pkt.clone());
+                        }
+                    }
+                }
             }
             if let Some(bridge) = &self.screen_bridge {
                 bridge.clear();
             }
             drop(call);
         }
+        self.voice_joined_at = 0;
         self.call = None;
     }
 
@@ -1836,6 +2411,7 @@ impl App {
     ) -> Result<()> {
         let known = self.book.find(&from).cloned();
         let is_friend = known.as_ref().is_some_and(|f| f.status == Status::Friend);
+        let is_known_peer = is_friend || self.is_server_peer(&from);
         match message {
             Message::FriendRequest { name } => match known.map(|f| f.status) {
                 Some(Status::Friend) | Some(Status::Outgoing) => {
@@ -1958,7 +2534,7 @@ impl App {
                     self.message_arrived(&cid, at);
                 }
             }
-            Message::ChatEdit { chat_id, id, body } if is_friend => {
+            Message::ChatEdit { chat_id, id, body } if is_known_peer => {
                 if let Some(cid) = self.incoming_chat_id(&chat_id, &from)
                     && !body.trim().is_empty()
                     && body.chars().count() <= 4000
@@ -1968,12 +2544,12 @@ impl App {
                         .edit_message(&cid, &id, &friends::short_id(&from), body.trim());
                 }
             }
-            Message::ChatDelete { chat_id, id } if is_friend => {
+            Message::ChatDelete { chat_id, id } if is_known_peer => {
                 if let Some(cid) = self.incoming_chat_id(&chat_id, &from) {
                     let _ = self.chat.delete_message(&cid, &id, &friends::short_id(&from));
                 }
             }
-            Message::ChatReact { chat_id, id, emoji, on } if is_friend => {
+            Message::ChatReact { chat_id, id, emoji, on } if is_known_peer => {
                 if let Some(cid) = self.incoming_chat_id(&chat_id, &from)
                     && !emoji.is_empty()
                     && emoji.chars().count() <= 8
@@ -1983,7 +2559,7 @@ impl App {
                         .set_reaction(&cid, &id, &friends::short_id(&from), &emoji, on);
                 }
             }
-            Message::Avatar { data_b64 } if is_friend => {
+            Message::Avatar { data_b64 } if is_known_peer => {
                 // Don't let a stale inbox thumbnail overwrite a full-res P2P avatar
                 // already received in this session.
                 if stale && self.p2p_avatar_peers.contains(&from) {
@@ -2072,7 +2648,192 @@ impl App {
             Message::GroupLeave { group_id } if is_friend => {
                 let _ = self.chat.remove_group_member(&group_id, &URL_SAFE_NO_PAD.encode(from));
             }
-            Message::PeerKnock { addrs, cert_fp, call_id, chat_id } if is_friend => {
+            Message::ServerInvite { server_id, name, owner, key, rev, channels, members } => {
+                let clean_name = name.trim();
+                let key_arr = URL_SAFE_NO_PAD
+                    .decode(&key)
+                    .ok()
+                    .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
+                let existing = self.chat.server(&server_id);
+                let authorized = match (&existing, key_arr) {
+                    (Some(ex), Some(k)) => ex.key == k && (ex.member_keys().contains(&from) || is_friend),
+                    (None, Some(_)) => is_friend,
+                    _ => false,
+                };
+                if authorized
+                    && !server_id.is_empty()
+                    && server_id.len() <= 32
+                    && server_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    && !clean_name.is_empty()
+                    && clean_name.chars().count() <= 40
+                    && friends::parse_public(&owner).is_some()
+                    && let Some(key_arr) = key_arr
+                {
+                    let mut clean_channels = sanitize_server_channels(channels);
+                    if clean_channels.is_empty() {
+                        clean_channels.push(ServerChannel {
+                            id: "general".into(),
+                            name: "общее".into(),
+                            kind: "text".into(),
+                            position: 0,
+                        });
+                    }
+                    let mut clean_members = sanitize_server_members(members);
+                    let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                    if !clean_members.iter().any(|m| m.pubkey == me_b64) {
+                        clean_members.push(ServerMember {
+                            pubkey: me_b64,
+                            name: self.identity.name.clone(),
+                        });
+                    }
+                    let is_new = existing.is_none();
+                    let icon_b64 = existing.as_ref().and_then(|e| e.icon_b64.clone());
+                    let srv = Server {
+                        id: server_id,
+                        name: clean_name.to_owned(),
+                        owner,
+                        key: key_arr,
+                        rev: rev.max(1),
+                        icon_b64,
+                        channels: clean_channels,
+                        members: clean_members,
+                        created_at: existing.as_ref().map_or(time, |e| e.created_at),
+                    };
+                    let _ = self.chat.upsert_server(&srv);
+                    for k in srv.member_keys() {
+                        if k != self.identity.public {
+                            self.knock_peer(k, None, None);
+                        }
+                    }
+                    if is_new {
+                        toast(view, &format!("Сервер «{clean_name}» добавлен."))?;
+                    }
+                }
+            }
+            Message::ServerJoin { server_id, key, name } => {
+                // Anyone presenting the server's 32-byte secret key from an invite link/code
+                // is cryptographically authorized to join without needing to be friends first.
+                if let Some(mut srv) = self.chat.server(&server_id)
+                    && srv.key_b64() == key
+                {
+                    let from_b64 = URL_SAFE_NO_PAD.encode(from);
+                    let clean_name: String = name.trim().chars().take(32).collect();
+                    let member_name = if clean_name.is_empty() {
+                        self.peer_name(&from)
+                    } else {
+                        clean_name
+                    };
+                    let mut changed = false;
+                    if let Some(m) = srv.members.iter_mut().find(|m| m.pubkey == from_b64) {
+                        if !member_name.is_empty() && m.name != member_name {
+                            m.name = member_name;
+                            changed = true;
+                        }
+                    } else if srv.members.len() < 128 {
+                        srv.members.push(ServerMember {
+                            pubkey: from_b64.clone(),
+                            name: member_name.clone(),
+                        });
+                        changed = true;
+                        toast(view, &format!("{member_name} вошёл на сервер «{}».", srv.name))?;
+                    }
+                    if changed {
+                        let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                        if srv.owner == me_b64 {
+                            srv.rev = srv.rev.saturating_add(1);
+                        }
+                        let _ = self.chat.upsert_server(&srv);
+                        self.sync();
+                    }
+                    // Immediately send full server definition back to the joiner and wake QUIC.
+                    self.tell(
+                        &from,
+                        &Message::ServerInvite {
+                            server_id: srv.id.clone(),
+                            name: srv.name.clone(),
+                            owner: srv.owner.clone(),
+                            key: srv.key_b64(),
+                            rev: srv.rev,
+                            channels: srv.channels.clone(),
+                            members: srv.members.clone(),
+                        },
+                    );
+                    self.knock_peer_urgent(from, None, None, true);
+                    self.broadcast_server_sync(&srv, false);
+                }
+            }
+            Message::ServerLeave { server_id } => {
+                if self.server_member(&server_id, &from) {
+                    let _ = self
+                        .chat
+                        .remove_server_member(&server_id, &URL_SAFE_NO_PAD.encode(from));
+                    self.voice_presence.remove(&(server_id, from));
+                }
+            }
+            Message::ServerKick { server_id, target } => {
+                if let Some(srv) = self.chat.server(&server_id)
+                    && srv.owner_key() == Some(from)
+                {
+                    let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                    if target == me_b64 {
+                        let srv_name = srv.name.clone();
+                        let _ = self.chat.delete_server(&server_id);
+                        self.voice_presence.retain(|(sid, _), _| sid != &server_id);
+                        if self.active_server.as_deref() == Some(server_id.as_str()) {
+                            self.active_server = None;
+                        }
+                        if self
+                            .active_chat
+                            .as_deref()
+                            .and_then(parse_server_chat_id)
+                            .is_some_and(|(sid, _)| sid == server_id)
+                        {
+                            self.active_chat = None;
+                        }
+                        if self
+                            .active_call
+                            .as_ref()
+                            .and_then(|c| parse_server_chat_id(&c.chat_id))
+                            .is_some_and(|(sid, _)| sid == server_id)
+                        {
+                            self.stop_active_call();
+                        }
+                        toast(view, &format!("Вы были удалены с сервера «{srv_name}»."))?;
+                    } else {
+                        let _ = self.chat.remove_server_member(&server_id, &target);
+                        if let Some(tk) = friends::parse_public(&target) {
+                            self.voice_presence.remove(&(server_id, tk));
+                        }
+                    }
+                }
+            }
+            Message::ServerMsg { server_id, channel_id, id, body, at, reply_to } => {
+                if self
+                    .chat
+                    .server(&server_id)
+                    .is_some_and(|s| s.member_keys().contains(&from) && s.has_channel(&channel_id))
+                {
+                    let cid = server_channel_chat_id(&server_id, &channel_id);
+                    let msg = ChatMessage {
+                        id,
+                        chat_id: cid.clone(),
+                        sender: friends::short_id(&from),
+                        sender_name: self.peer_name(&from),
+                        ts: at,
+                        kind: "text".into(),
+                        body,
+                        meta: None,
+                        reply_to,
+                        ..Default::default()
+                    };
+                    if self.chat.insert_message(&msg).unwrap_or(false) {
+                        self.message_arrived(&cid, at);
+                    }
+                }
+            }
+            Message::PeerKnock { addrs, cert_fp, call_id, chat_id } if is_known_peer => {
                 // Ignore stale knocks replayed from inbox history (measured in server time,
                 // immune to skewed Windows clocks) so phantom calls never ring at startup.
                 if stale {
@@ -2107,6 +2868,9 @@ impl App {
                     let Some(cid) = self.incoming_chat_id(&raw_cid, &from) else {
                         return Ok(());
                     };
+                    if cid.starts_with("srv:") {
+                        return Ok(());
+                    }
                     if let Some(call) = self.active_call.as_ref()
                         && (call.call_id == incoming_call_id || call.chat_id == cid)
                     {
@@ -2628,7 +3392,19 @@ impl App {
                             )
                         });
                         if !sent_p2p {
-                            if let Some(gid) = chat_id.strip_prefix("grp:") {
+                            if let Some((sid, ch_id)) = parse_server_chat_id(&chat_id) {
+                                self.tell(
+                                    &peer,
+                                    &Message::ServerMsg {
+                                        server_id: sid.to_owned(),
+                                        channel_id: ch_id.to_owned(),
+                                        id: id.clone(),
+                                        body: body.clone(),
+                                        at: ts,
+                                        reply_to: reply_clean.clone(),
+                                    },
+                                );
+                            } else if let Some(gid) = chat_id.strip_prefix("grp:") {
                                 self.tell(
                                     &peer,
                                     &Message::GroupMsg {
@@ -2877,6 +3653,438 @@ impl App {
                     self.sync();
                 }
             }
+            Action::SelectServer { server_id } => {
+                match server_id {
+                    Some(sid) => {
+                        if let Some(srv) = self.chat.server(&sid) {
+                            self.active_server = Some(sid.clone());
+                            let already_on_server = self
+                                .active_chat
+                                .as_deref()
+                                .and_then(parse_server_chat_id)
+                                .is_some_and(|(s, c)| s == sid && srv.has_channel(c));
+                            if !already_on_server
+                                && let Some(ch) = srv
+                                    .channels
+                                    .iter()
+                                    .find(|c| c.kind == "text")
+                                    .or_else(|| srv.channels.first())
+                            {
+                                let cid = server_channel_chat_id(&sid, &ch.id);
+                                let latest = self.chat.latest_ts(&cid);
+                                self.chat.mark_read(&cid, latest);
+                                self.active_chat = Some(cid);
+                            }
+                            for peer in srv.member_keys() {
+                                if peer != self.identity.public {
+                                    self.knock_peer(peer, None, None);
+                                }
+                            }
+                        } else {
+                            self.active_server = None;
+                        }
+                    }
+                    None => {
+                        self.active_server = None;
+                        if self
+                            .active_chat
+                            .as_deref()
+                            .is_some_and(|c| c.starts_with("srv:"))
+                        {
+                            self.active_chat = None;
+                        }
+                    }
+                }
+                self.sync();
+            }
+            Action::CreateServer { name, members } if self.identity.chosen => {
+                let name = name.trim().to_string();
+                if name.is_empty() || name.chars().count() > 40 {
+                    toast(view, "Название сервера — от 1 до 40 символов.")?;
+                } else {
+                    let now = friends::now();
+                    let server_id = Uuid::new_v4().simple().to_string()[..12].to_string();
+                    let mut key = [0u8; 32];
+                    rand::rngs::OsRng.fill_bytes(&mut key);
+                    let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                    let mut srv_members = vec![ServerMember {
+                        pubkey: me_b64.clone(),
+                        name: self.identity.name.clone(),
+                    }];
+                    let mut invited_keys = Vec::new();
+                    for id in members {
+                        if let Some((f, k)) = self.friend(&id).filter(|(f, _)| f.status == Status::Friend) {
+                            let enc = URL_SAFE_NO_PAD.encode(k);
+                            if !srv_members.iter().any(|m| m.pubkey == enc) {
+                                srv_members.push(ServerMember {
+                                    pubkey: enc,
+                                    name: f.name.clone(),
+                                });
+                                invited_keys.push(k);
+                            }
+                        }
+                    }
+                    let channels = vec![
+                        ServerChannel {
+                            id: "general".into(),
+                            name: "общее".into(),
+                            kind: "text".into(),
+                            position: 0,
+                        },
+                        ServerChannel {
+                            id: "voice-1".into(),
+                            name: "Голосовой".into(),
+                            kind: "voice".into(),
+                            position: 0,
+                        },
+                    ];
+                    let srv = Server {
+                        id: server_id.clone(),
+                        name: name.clone(),
+                        owner: me_b64,
+                        key,
+                        rev: 1,
+                        icon_b64: None,
+                        channels,
+                        members: srv_members,
+                        created_at: now,
+                    };
+                    let _ = self.chat.upsert_server(&srv);
+                    self.broadcast_server_sync(&srv, true);
+                    for peer in invited_keys {
+                        self.knock_peer(peer, None, None);
+                    }
+                    self.active_server = Some(server_id.clone());
+                    self.active_chat = Some(server_channel_chat_id(&server_id, "general"));
+                    self.sync();
+                    toast(view, &format!("Сервер «{name}» создан."))?;
+                }
+            }
+            Action::JoinServerCode { code } if self.identity.chosen => {
+                match decode_server_invite(&code) {
+                    Ok(payload) => {
+                        if let Some(existing) = self.chat.server(&payload.id) {
+                            self.active_server = Some(existing.id.clone());
+                            if let Some(ch) = existing
+                                .channels
+                                .iter()
+                                .find(|c| c.kind == "text")
+                                .or_else(|| existing.channels.first())
+                            {
+                                self.active_chat = Some(server_channel_chat_id(&existing.id, &ch.id));
+                            }
+                            self.sync();
+                            toast(view, &format!("Вы уже на сервере «{}».", existing.name))?;
+                        } else if let Ok(key_vec) = URL_SAFE_NO_PAD.decode(&payload.k)
+                            && let Ok(key_arr) = <[u8; 32]>::try_from(key_vec.as_slice())
+                        {
+                            let now = friends::now();
+                            let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                            let mut members = vec![ServerMember {
+                                pubkey: me_b64.clone(),
+                                name: self.identity.name.clone(),
+                            }];
+                            let mut bootstrap_keys = Vec::new();
+                            for b in &payload.b {
+                                if let Some(pk) = friends::parse_public(b) {
+                                    let enc = URL_SAFE_NO_PAD.encode(pk);
+                                    if !members.iter().any(|m| m.pubkey == enc) {
+                                        members.push(ServerMember {
+                                            pubkey: enc,
+                                            name: self.peer_name(&pk),
+                                        });
+                                    }
+                                    if pk != self.identity.public && !bootstrap_keys.contains(&pk) {
+                                        bootstrap_keys.push(pk);
+                                    }
+                                }
+                            }
+                            let srv = Server {
+                                id: payload.id.clone(),
+                                name: payload.n.clone(),
+                                owner: payload.o.clone(),
+                                key: key_arr,
+                                rev: 0,
+                                icon_b64: None,
+                                channels: vec![
+                                    ServerChannel {
+                                        id: "general".into(),
+                                        name: "общее".into(),
+                                        kind: "text".into(),
+                                        position: 0,
+                                    },
+                                    ServerChannel {
+                                        id: "voice-1".into(),
+                                        name: "Голосовой".into(),
+                                        kind: "voice".into(),
+                                        position: 0,
+                                    },
+                                ],
+                                members,
+                                created_at: now,
+                            };
+                            let _ = self.chat.upsert_server(&srv);
+                            self.active_server = Some(payload.id.clone());
+                            self.active_chat = Some(server_channel_chat_id(&payload.id, "general"));
+                            self.sync();
+                            let join_msg = Message::ServerJoin {
+                                server_id: payload.id.clone(),
+                                key: payload.k.clone(),
+                                name: self.identity.name.clone(),
+                            };
+                            for peer in bootstrap_keys {
+                                self.tell(&peer, &join_msg);
+                                self.knock_peer_urgent(peer, None, None, true);
+                            }
+                            toast(view, &format!("Вы вошли на сервер «{}».", payload.n))?;
+                        }
+                    }
+                    Err(error) => {
+                        toast(view, &error.to_string())?;
+                    }
+                }
+            }
+            Action::CopyServerInvite { server_id } if self.identity.chosen => {
+                if let Some(srv) = self.chat.server(&server_id) {
+                    let link = encode_server_invite(&srv, &self.identity.public);
+                    copy(view, &link, "Ссылка-приглашение скопирована")?;
+                }
+            }
+            Action::InviteToServer { server_id, id } if self.identity.chosen => {
+                if let Some(mut srv) = self.chat.server(&server_id)
+                    && let Some((friend, key)) = self.friend(&id).filter(|(f, _)| f.status == Status::Friend)
+                {
+                    let enc = URL_SAFE_NO_PAD.encode(key);
+                    let already = srv.members.iter().any(|m| m.pubkey == enc);
+                    if !already && srv.members.len() < 128 {
+                        srv.members.push(ServerMember {
+                            pubkey: enc,
+                            name: friend.name.clone(),
+                        });
+                        if srv.owner == URL_SAFE_NO_PAD.encode(self.identity.public) {
+                            srv.rev = srv.rev.saturating_add(1);
+                        }
+                        let _ = self.chat.upsert_server(&srv);
+                    }
+                    self.tell(
+                        &key,
+                        &Message::ServerInvite {
+                            server_id: srv.id.clone(),
+                            name: srv.name.clone(),
+                            owner: srv.owner.clone(),
+                            key: srv.key_b64(),
+                            rev: srv.rev,
+                            channels: srv.channels.clone(),
+                            members: srv.members.clone(),
+                        },
+                    );
+                    self.broadcast_server_sync(&srv, false);
+                    self.knock_peer(key, None, None);
+                    self.sync();
+                    toast(view, &format!("{} приглашён на сервер.", friend.name))?;
+                }
+            }
+            Action::CreateChannel { server_id, name, kind } if self.identity.chosen => {
+                let clean = name.trim().to_string();
+                let kind = if kind == "voice" { "voice" } else { "text" };
+                let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                if clean.is_empty() || clean.chars().count() > 32 {
+                    toast(view, "Название канала — от 1 до 32 символов.")?;
+                } else if let Some(mut srv) = self.chat.server(&server_id) {
+                    if srv.owner != me_b64 {
+                        toast(view, "Создавать каналы может только владелец сервера.")?;
+                    } else if srv.channels.len() >= 64 {
+                        toast(view, "Достигнут лимит каналов на сервере.")?;
+                    } else {
+                        let next_pos = srv
+                            .channels
+                            .iter()
+                            .filter(|c| c.kind == kind)
+                            .map(|c| c.position + 1)
+                            .max()
+                            .unwrap_or(0);
+                        let ch_id = Uuid::new_v4().simple().to_string()[..8].to_string();
+                        srv.channels.push(ServerChannel {
+                            id: ch_id.clone(),
+                            name: clean,
+                            kind: kind.to_owned(),
+                            position: next_pos,
+                        });
+                        srv.rev = srv.rev.saturating_add(1);
+                        let _ = self.chat.upsert_server(&srv);
+                        self.broadcast_server_sync(&srv, true);
+                        if kind == "text" {
+                            self.active_chat = Some(server_channel_chat_id(&server_id, &ch_id));
+                        }
+                        self.sync();
+                    }
+                }
+            }
+            Action::DeleteChannel { server_id, channel_id } if self.identity.chosen => {
+                let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                if let Some(mut srv) = self.chat.server(&server_id) {
+                    if srv.owner != me_b64 {
+                        toast(view, "Удалять каналы может только владелец сервера.")?;
+                    } else if let Some(idx) = srv.channels.iter().position(|c| c.id == channel_id) {
+                        let is_text = srv.channels[idx].kind == "text";
+                        let text_count = srv.channels.iter().filter(|c| c.kind == "text").count();
+                        if is_text && text_count <= 1 {
+                            toast(view, "На сервере должен остаться хотя бы один текстовый канал.")?;
+                        } else {
+                            srv.channels.remove(idx);
+                            srv.rev = srv.rev.saturating_add(1);
+                            let cid = server_channel_chat_id(&server_id, &channel_id);
+                            let _ = self.chat.delete_server_channel(&server_id, &channel_id);
+                            let _ = self.chat.upsert_server(&srv);
+                            self.voice_presence
+                                .retain(|(sid, _), v| !(sid == &server_id && v.channel_id == channel_id));
+                            if self.active_call.as_ref().is_some_and(|c| c.chat_id == cid) {
+                                self.stop_active_call();
+                            }
+                            if self.active_chat.as_deref() == Some(cid.as_str()) {
+                                self.active_chat = srv
+                                    .channels
+                                    .iter()
+                                    .find(|c| c.kind == "text")
+                                    .map(|c| server_channel_chat_id(&server_id, &c.id));
+                            }
+                            self.broadcast_server_sync(&srv, true);
+                            self.sync();
+                        }
+                    }
+                }
+            }
+            Action::RenameServer { server_id, name } if self.identity.chosen => {
+                let clean = name.trim().to_string();
+                let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                if clean.is_empty() || clean.chars().count() > 40 {
+                    toast(view, "Название сервера — от 1 до 40 символов.")?;
+                } else if let Some(mut srv) = self.chat.server(&server_id)
+                    && srv.owner == me_b64
+                {
+                    srv.name = clean;
+                    srv.rev = srv.rev.saturating_add(1);
+                    let _ = self.chat.upsert_server(&srv);
+                    self.broadcast_server_sync(&srv, true);
+                    self.sync();
+                    toast(view, "Название сервера обновлено.")?;
+                }
+            }
+            Action::SetServerIcon { server_id, data_b64 } if self.identity.chosen => {
+                let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                if let Some(mut srv) = self.chat.server(&server_id)
+                    && srv.owner == me_b64
+                {
+                    let valid = if data_b64.is_empty() {
+                        true
+                    } else {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(data_b64.as_bytes())
+                            .is_ok_and(|b| b.len() <= 96 * 1024)
+                    };
+                    if valid {
+                        let icon_opt = (!data_b64.is_empty()).then_some(data_b64);
+                        self.apply_server_icon_bytes(&server_id, icon_opt.as_deref());
+                        srv.icon_b64 = icon_opt;
+                        srv.rev = srv.rev.saturating_add(1);
+                        let _ = self.chat.upsert_server(&srv);
+                        self.broadcast_server_sync(&srv, false);
+                        self.sync();
+                    }
+                }
+            }
+            Action::KickServerMember { server_id, pubkey } if self.identity.chosen => {
+                let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                if pubkey != me_b64
+                    && let Some(mut srv) = self.chat.server(&server_id)
+                    && srv.owner == me_b64
+                {
+                    srv.members.retain(|m| m.pubkey != pubkey);
+                    srv.rev = srv.rev.saturating_add(1);
+                    let _ = self.chat.upsert_server(&srv);
+                    if let Some(tk) = friends::parse_public(&pubkey) {
+                        self.voice_presence.remove(&(server_id.clone(), tk));
+                        self.tell(
+                            &tk,
+                            &Message::ServerKick {
+                                server_id: server_id.clone(),
+                                target: pubkey.clone(),
+                            },
+                        );
+                    }
+                    self.broadcast_server_sync(&srv, true);
+                    self.sync();
+                }
+            }
+            Action::LeaveServer { server_id } => {
+                if let Some(srv) = self.chat.server(&server_id) {
+                    let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                    let is_owner = srv.owner == me_b64;
+                    for peer in srv.member_keys() {
+                        if peer == self.identity.public {
+                            continue;
+                        }
+                        if is_owner {
+                            self.tell(
+                                &peer,
+                                &Message::ServerKick {
+                                    server_id: server_id.clone(),
+                                    target: URL_SAFE_NO_PAD.encode(peer),
+                                },
+                            );
+                        } else {
+                            self.tell(
+                                &peer,
+                                &Message::ServerLeave {
+                                    server_id: server_id.clone(),
+                                },
+                            );
+                        }
+                    }
+                    if self
+                        .active_call
+                        .as_ref()
+                        .and_then(|c| parse_server_chat_id(&c.chat_id))
+                        .is_some_and(|(sid, _)| sid == server_id)
+                    {
+                        self.stop_active_call();
+                    }
+                    let _ = self.chat.delete_server(&server_id);
+                    self.apply_server_icon_bytes(&server_id, None);
+                    self.voice_presence.retain(|(sid, _), _| sid != &server_id);
+                    if self.active_server.as_deref() == Some(server_id.as_str()) {
+                        self.active_server = None;
+                    }
+                    if self
+                        .active_chat
+                        .as_deref()
+                        .and_then(parse_server_chat_id)
+                        .is_some_and(|(sid, _)| sid == server_id)
+                    {
+                        self.active_chat = None;
+                    }
+                    self.sync();
+                }
+            }
+            Action::JoinVoiceChannel { server_id, channel_id } if self.identity.chosen => {
+                if let Some(srv) = self.chat.server(&server_id)
+                    && srv
+                        .channel(&channel_id)
+                        .is_some_and(|ch| ch.kind == "voice")
+                {
+                    let cid = server_channel_chat_id(&server_id, &channel_id);
+                    self.active_server = Some(server_id);
+                    let already_in = self
+                        .active_call
+                        .as_ref()
+                        .is_some_and(|c| c.chat_id == cid);
+                    if !already_in {
+                        self.start_call(cid, None, true, view)?;
+                    } else {
+                        self.sync();
+                    }
+                }
+            }
             Action::CallStart { chat_id } if self.identity.chosen => {
                 self.start_call(chat_id, None, false, view)?;
             }
@@ -3024,7 +4232,19 @@ impl App {
                     .insert(chat_id, Instant::now() + Duration::from_secs(60));
             }
             Action::CallLeave => {
+                let left_chat = self.active_call.as_ref().map(|c| c.chat_id.clone());
                 self.stop_active_call();
+                if let Some(left) = left_chat
+                    && self.active_chat.as_deref() == Some(left.as_str())
+                    && let Some((sid, _)) = parse_server_chat_id(&left)
+                    && let Some(srv) = self.chat.server(sid)
+                {
+                    self.active_chat = srv
+                        .channels
+                        .iter()
+                        .find(|c| c.kind == "text")
+                        .map(|c| server_channel_chat_id(sid, &c.id));
+                }
                 self.sync();
             }
             Action::CallToggleMute => {
@@ -3045,7 +4265,8 @@ impl App {
                         }
                     }
                 }
-                self.sync_call_view();
+                self.broadcast_voice_presence();
+                self.sync();
             }
             Action::CallToggleDeafen => {
                 if let Some(call) = self.active_call.as_mut() {
@@ -3065,7 +4286,8 @@ impl App {
                         }
                     }
                 }
-                self.sync_call_view();
+                self.broadcast_voice_presence();
+                self.sync();
             }
             Action::CallSetPtt { pressed } => {
                 if let Some(call) = self.active_call.as_ref() {
@@ -3637,6 +4859,46 @@ impl App {
                                 mesh.send_packet(peer, MeshPacket::SyncReq { chat_id: cid, after_ts: after });
                             }
                         }
+                        for s in self.chat.servers() {
+                            if s.member_keys().contains(&peer) {
+                                mesh.send_packet(
+                                    peer,
+                                    MeshPacket::ServerSync {
+                                        server_id: s.id.clone(),
+                                        name: s.name.clone(),
+                                        owner: s.owner.clone(),
+                                        key: s.key_b64(),
+                                        rev: s.rev,
+                                        icon_b64: s.icon_b64.clone(),
+                                        channels: s.channels.clone(),
+                                        members: s.members.clone(),
+                                    },
+                                );
+                                for ch in &s.channels {
+                                    if ch.kind == "text" {
+                                        let cid = server_channel_chat_id(&s.id, &ch.id);
+                                        let after = self.chat.latest_ts(&cid).saturating_sub(3600);
+                                        mesh.send_packet(peer, MeshPacket::SyncReq { chat_id: cid, after_ts: after });
+                                    }
+                                }
+                                if let Some(call) = &self.active_call
+                                    && let Some((act_sid, act_cid)) = parse_server_chat_id(&call.chat_id)
+                                    && act_sid == s.id
+                                {
+                                    mesh.send_packet(
+                                        peer,
+                                        MeshPacket::VoicePresence {
+                                            server_id: s.id.clone(),
+                                            channel_id: Some(act_cid.to_owned()),
+                                            muted: call.muted,
+                                            deafened: call.deafened,
+                                            sharing: call.sharer.is_some(),
+                                            joined_at: self.voice_joined_at,
+                                        },
+                                    );
+                                }
+                            }
+                        }
                         let call_info = self
                             .active_call
                             .as_ref()
@@ -3651,6 +4913,7 @@ impl App {
                         friends_dirty = true;
                         structural = true;
                         self.p2p_avatar_peers.remove(&peer);
+                        self.voice_presence.retain(|(_, pk), _| *pk != peer);
                         let dm = dm_chat_id(&peer);
                         self.remote_active_calls.remove(&dm);
                         if self.incoming_call.as_ref().is_some_and(|ic| ic.chat_id == dm) {
@@ -3676,7 +4939,8 @@ impl App {
                             .book
                             .find(&from)
                             .is_some_and(|f| f.status == Status::Friend)
-                            || self.chat.groups().iter().any(|g| g.member_keys().contains(&from));
+                            || self.chat.groups().iter().any(|g| g.member_keys().contains(&from))
+                            || self.is_server_peer(&from);
                         if !allowed_peer {
                             continue;
                         }
@@ -3854,6 +5118,16 @@ impl App {
                                                 .collect()
                                         })
                                         .unwrap_or_default()
+                                } else if let Some((sid, _)) = parse_server_chat_id(&cid) {
+                                    self.chat
+                                        .server(sid)
+                                        .map(|s| {
+                                            s.member_keys()
+                                                .iter()
+                                                .map(friends::short_id)
+                                                .collect()
+                                        })
+                                        .unwrap_or_default()
                                 } else {
                                     [friends::short_id(&from), friends::short_id(&self.identity.public)]
                                         .into_iter()
@@ -3996,6 +5270,30 @@ impl App {
                                     let Some(cid) = self.incoming_chat_id(&chat_id, &from) else {
                                         continue;
                                     };
+                                    // Server voice channels NEVER ring or show an incoming call banner:
+                                    // instead they update live voice presence so anyone on the server
+                                    // sees who is sitting in the voice channel and can join in 1 click.
+                                    if let Some((sid, ch_id)) = parse_server_chat_id(&cid) {
+                                        let joined_at = self
+                                            .voice_presence
+                                            .get(&(sid.to_owned(), from))
+                                            .filter(|v| v.channel_id == ch_id)
+                                            .map_or_else(friends::now, |v| v.joined_at);
+                                        self.voice_presence.insert(
+                                            (sid.to_owned(), from),
+                                            VoicePresenceEntry {
+                                                channel_id: ch_id.to_owned(),
+                                                muted: false,
+                                                deafened: false,
+                                                sharing: false,
+                                                joined_at,
+                                                expires_at: Instant::now() + Duration::from_secs(25),
+                                            },
+                                        );
+                                        friends_dirty = true;
+                                        structural = true;
+                                        continue;
+                                    }
                                     self.remote_active_calls
                                         .insert(cid.clone(), Instant::now() + Duration::from_secs(45));
                                     friends_dirty = true;
@@ -4029,6 +5327,13 @@ impl App {
                                 }
                             }
                             MeshPacket::CallLeave { call_id } => {
+                                if let Some(rest) = call_id.strip_prefix("call:")
+                                    && let Some((sid, _)) = parse_server_chat_id(rest)
+                                    && self.voice_presence.remove(&(sid.to_owned(), from)).is_some()
+                                {
+                                    friends_dirty = true;
+                                    structural = true;
+                                }
                                 let before_rc = self.remote_active_calls.len();
                                 let canonical_matches: Vec<String> = self
                                     .remote_active_calls
@@ -4136,6 +5441,190 @@ impl App {
                                 friends_dirty = true;
                                 structural = true;
                             }
+                            MeshPacket::ServerSync {
+                                server_id,
+                                name,
+                                owner,
+                                key,
+                                rev,
+                                icon_b64,
+                                channels,
+                                members,
+                            } => {
+                                let Some(existing) = self.chat.server(&server_id) else {
+                                    continue;
+                                };
+                                if existing.key_b64() != key || !existing.member_keys().contains(&from) {
+                                    continue;
+                                }
+                                let clean_name = name.trim();
+                                if clean_name.is_empty() || clean_name.chars().count() > 40 {
+                                    continue;
+                                }
+                                let from_is_owner = existing.owner_key() == Some(from);
+                                let clean_channels = sanitize_server_channels(channels);
+                                let clean_members = sanitize_server_members(members);
+                                let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                                // If the owner removed us in a newer revision, drop the server cleanly.
+                                if from_is_owner
+                                    && rev > existing.rev
+                                    && !clean_members.iter().any(|m| m.pubkey == me_b64)
+                                {
+                                    let _ = self.chat.delete_server(&server_id);
+                                    self.apply_server_icon_bytes(&server_id, None);
+                                    self.voice_presence.retain(|(sid, _), _| sid != &server_id);
+                                    if self.active_server.as_deref() == Some(server_id.as_str()) {
+                                        self.active_server = None;
+                                    }
+                                    if self
+                                        .active_chat
+                                        .as_deref()
+                                        .and_then(parse_server_chat_id)
+                                        .is_some_and(|(sid, _)| sid == server_id)
+                                    {
+                                        self.active_chat = None;
+                                    }
+                                    if self
+                                        .active_call
+                                        .as_ref()
+                                        .and_then(|c| parse_server_chat_id(&c.chat_id))
+                                        .is_some_and(|(sid, _)| sid == server_id)
+                                    {
+                                        self.stop_active_call();
+                                    }
+                                    friends_dirty = true;
+                                    structural = true;
+                                    continue;
+                                }
+                                if rev > existing.rev {
+                                    let final_channels = if clean_channels.is_empty() {
+                                        existing.channels.clone()
+                                    } else {
+                                        clean_channels
+                                    };
+                                    let mut final_members = clean_members;
+                                    if !final_members.iter().any(|m| m.pubkey == me_b64) {
+                                        final_members.push(ServerMember {
+                                            pubkey: me_b64,
+                                            name: self.identity.name.clone(),
+                                        });
+                                    }
+                                    let icon_changed = icon_b64 != existing.icon_b64;
+                                    let updated = Server {
+                                        id: server_id.clone(),
+                                        name: clean_name.to_owned(),
+                                        owner: existing.owner.clone(),
+                                        key: existing.key,
+                                        rev,
+                                        icon_b64: icon_b64.clone(),
+                                        channels: final_channels,
+                                        members: final_members,
+                                        created_at: existing.created_at,
+                                    };
+                                    let _ = self.chat.upsert_server(&updated);
+                                    if icon_changed {
+                                        self.apply_server_icon_bytes(&server_id, icon_b64.as_deref());
+                                    }
+                                    friends_dirty = true;
+                                    structural = true;
+                                } else if rev == existing.rev {
+                                    // Union-merge any newly joined members discovered via a peer.
+                                    let mut added_member = false;
+                                    for m in clean_members {
+                                        if !existing.members.iter().any(|em| em.pubkey == m.pubkey) {
+                                            let _ = self
+                                                .chat
+                                                .upsert_server_member(&server_id, &m.pubkey, &m.name);
+                                            added_member = true;
+                                        }
+                                    }
+                                    if icon_b64.is_some() && existing.icon_b64.is_none() {
+                                        let _ = self.chat.set_server_icon(
+                                            &server_id,
+                                            icon_b64.as_deref(),
+                                            existing.rev,
+                                        );
+                                        self.apply_server_icon_bytes(&server_id, icon_b64.as_deref());
+                                        added_member = true;
+                                    }
+                                    if added_member {
+                                        friends_dirty = true;
+                                        structural = true;
+                                    }
+                                } else if rev < existing.rev && existing.owner == owner {
+                                    // Peer is behind: push our newer revision back to them.
+                                    mesh.send_packet(
+                                        from,
+                                        MeshPacket::ServerSync {
+                                            server_id: existing.id.clone(),
+                                            name: existing.name.clone(),
+                                            owner: existing.owner.clone(),
+                                            key: existing.key_b64(),
+                                            rev: existing.rev,
+                                            icon_b64: existing.icon_b64.clone(),
+                                            channels: existing.channels.clone(),
+                                            members: existing.members.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                            MeshPacket::VoicePresence {
+                                server_id,
+                                channel_id,
+                                muted,
+                                deafened,
+                                sharing,
+                                joined_at,
+                            } => {
+                                if !self.server_member(&server_id, &from) {
+                                    continue;
+                                }
+                                match channel_id {
+                                    Some(ch_id) => {
+                                        if !self
+                                            .chat
+                                            .server(&server_id)
+                                            .is_some_and(|s| s.has_channel(&ch_id))
+                                        {
+                                            continue;
+                                        }
+                                        self.voice_presence.insert(
+                                            (server_id.clone(), from),
+                                            VoicePresenceEntry {
+                                                channel_id: ch_id.clone(),
+                                                muted,
+                                                deafened,
+                                                sharing,
+                                                joined_at: if joined_at > 0 { joined_at } else { friends::now() },
+                                                expires_at: Instant::now() + Duration::from_secs(25),
+                                            },
+                                        );
+                                        // If we are sitting in that same voice channel and haven't
+                                        // handshaked audio with this peer yet, send CallJoin immediately.
+                                        let target_cid = server_channel_chat_id(&server_id, &ch_id);
+                                        if let Some(call) = &self.active_call
+                                            && call.chat_id == target_cid
+                                            && !call.peers.contains_key(&from)
+                                        {
+                                            mesh.send_packet(
+                                                from,
+                                                MeshPacket::CallJoin {
+                                                    call_id: call.call_id.clone(),
+                                                    chat_id: call.chat_id.clone(),
+                                                },
+                                            );
+                                        }
+                                        friends_dirty = true;
+                                        structural = true;
+                                    }
+                                    None => {
+                                        if self.voice_presence.remove(&(server_id, from)).is_some() {
+                                            friends_dirty = true;
+                                            structural = true;
+                                        }
+                                    }
+                                }
+                            }
                             MeshPacket::Relay { .. } => {}
                         }
                     }
@@ -4172,6 +5661,7 @@ impl App {
             }
         });
         if let Some((call_id, chat_id, joined, declined, ringing, elapsed)) = retry_info {
+            let is_voice_channel = chat_id.starts_with("srv:");
             let recipients = self.chat_recipients(&chat_id);
             for peer in recipients {
                 if joined.contains(&peer) || declined.contains(&peer) {
@@ -4182,6 +5672,18 @@ impl App {
                     continue;
                 }
                 let online = self.mesh.as_ref().is_some_and(|m| m.is_online(&peer));
+                if is_voice_channel {
+                    if online && let Some(mesh) = &self.mesh {
+                        mesh.send_packet(
+                            peer,
+                            MeshPacket::CallJoin {
+                                call_id: call_id.clone(),
+                                chat_id: chat_id.clone(),
+                            },
+                        );
+                    }
+                    continue;
+                }
                 if online {
                     if let Some(mesh) = &self.mesh {
                         mesh.send_packet(
@@ -4209,6 +5711,37 @@ impl App {
                         Some(chat_id.clone()),
                         false,
                     );
+                }
+            }
+        }
+
+        // Periodic VoicePresence heartbeat (every 8 s) while sitting in a server voice channel,
+        // plus stale voice presence expiry (25 s) so nobody remains a ghost in a channel.
+        if self
+            .active_call
+            .as_ref()
+            .is_some_and(|c| c.chat_id.starts_with("srv:"))
+            && self.last_voice_presence_hb.elapsed() >= Duration::from_secs(8)
+        {
+            self.last_voice_presence_hb = Instant::now();
+            self.broadcast_voice_presence();
+        }
+        let now_vp = Instant::now();
+        let before_vp = self.voice_presence.len();
+        self.voice_presence.retain(|_, v| v.expires_at > now_vp);
+        if self.voice_presence.len() != before_vp {
+            friends_dirty = true;
+            structural = true;
+        }
+        if let Some(act_srv) = self.active_server.clone()
+            && self.last_server_knock_sweep.elapsed() >= Duration::from_secs(45)
+        {
+            self.last_server_knock_sweep = Instant::now();
+            if let Some(srv) = self.chat.server(&act_srv) {
+                for peer in srv.member_keys() {
+                    if peer != self.identity.public {
+                        self.knock_peer(peer, None, None);
+                    }
                 }
             }
         }
@@ -5089,9 +6622,56 @@ pub fn run(hidden: bool) -> Result<()> {
                 .chain((!app.outbox.is_empty()).then_some(app.outbox_next))
                 .chain(app.incoming_call.as_ref().map(|ic| ic.expires_at))
                 .chain(app.remote_active_calls.values().copied().min())
+                .chain(app.voice_presence.values().map(|v| v.expires_at).min())
                 .chain(app.typing_map.values().copied().min())
                 .min()
                 .map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
         };
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_invite_roundtrip_and_validation() {
+        let owner_key = [11u8; 32];
+        let member_key = [22u8; 32];
+        let srv = Server {
+            id: "a1b2c3d4e5f6".into(),
+            name: "Squad HQ".into(),
+            owner: URL_SAFE_NO_PAD.encode(owner_key),
+            key: [99u8; 32],
+            rev: 3,
+            icon_b64: None,
+            channels: vec![],
+            members: vec![
+                ServerMember {
+                    pubkey: URL_SAFE_NO_PAD.encode(owner_key),
+                    name: "roud".into(),
+                },
+                ServerMember {
+                    pubkey: URL_SAFE_NO_PAD.encode(member_key),
+                    name: "alex".into(),
+                },
+            ],
+            created_at: 100,
+        };
+        let link = encode_server_invite(&srv, &member_key);
+        assert!(link.starts_with("duolink://server/"));
+        let decoded = decode_server_invite(&link).unwrap();
+        assert_eq!(decoded.id, srv.id);
+        assert_eq!(decoded.n, "Squad HQ");
+        assert_eq!(decoded.o, srv.owner);
+        assert_eq!(decoded.k, srv.key_b64());
+        assert_eq!(decoded.b.len(), 2);
+        assert_eq!(decoded.b[0], URL_SAFE_NO_PAD.encode(member_key));
+        assert_eq!(decoded.b[1], URL_SAFE_NO_PAD.encode(owner_key));
+        // Also works without the prefix (raw code pasted).
+        let raw = link.strip_prefix("duolink://server/").unwrap();
+        assert_eq!(decode_server_invite(raw).unwrap(), decoded);
+        // Reject garbage
+        assert!(decode_server_invite("not-a-valid-invite").is_err());
+    }
 }

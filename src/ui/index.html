@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.58">
-  <script src="/i18n.js?v=1.16.58" defer></script>
-  <script src="/sounds.js?v=1.16.58" defer></script>
-  <script src="/app.js?v=1.16.58" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.59">
+  <script src="/i18n.js?v=1.16.59" defer></script>
+  <script src="/sounds.js?v=1.16.59" defer></script>
+  <script src="/app.js?v=1.16.59" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -49,6 +49,9 @@
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
     <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14m-6-6 6 6 6-6"/></symbol>
     <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></symbol>
+    <symbol id="i-hash" viewBox="0 0 24 24"><path d="M5 9h14M4 15h14M10 3 8 21M16 3l-2 18"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+    <symbol id="i-crown" viewBox="0 0 24 24"><path d="m3 18 2-10 4.5 4L12 6l2.5 6L19 8l2 10z"/></symbol>
   </svg>
 
   <header class="bar">
@@ -63,9 +66,29 @@
   </header>
 
   <div class="layout">
-    <!-- Left Rail: Play + Groups + Friends + Call Dock -->
+    <!-- Far-Left Server Rail (Discord PC style) -->
+    <nav id="server-rail" class="server-rail" aria-label="Серверы" hidden>
+      <div class="server-rail-item" id="rail-home-wrap">
+        <span class="server-rail-pill" aria-hidden="true"></span>
+        <span class="server-icon-anchor">
+          <button type="button" id="rail-home-btn" class="server-icon-btn is-home is-active" data-action="select_server" data-id="" title="Личные сообщения и игра" aria-label="Личные сообщения и игра">
+            <svg aria-hidden="true"><use href="#i-chat"/></svg>
+          </button>
+          <span id="rail-home-badge" class="srv-unread-badge" hidden></span>
+        </span>
+      </div>
+      <div class="server-rail-sep" aria-hidden="true"></div>
+      <div id="server-list" class="server-list"></div>
+      <div class="server-rail-item">
+        <button type="button" id="rail-add-server-btn" class="server-icon-btn is-add" data-action="open_server_modal" title="Создать или войти на сервер" aria-label="Создать или войти на сервер">
+          <svg aria-hidden="true"><use href="#i-plus"/></svg>
+        </button>
+      </div>
+    </nav>
+
+    <!-- Left Rail: Play + Groups + Friends OR Server Channels + Call Dock -->
     <aside id="friends" class="panel" aria-labelledby="friends-title" hidden>
-      <div class="rail-head">
+      <div id="dm-rail-head" class="rail-head">
         <button type="button" id="play-nav" class="nav-pill is-active" data-action="go_play">
           <svg aria-hidden="true"><use href="#i-gamepad"/></svg><span>Играть</span>
         </button>
@@ -75,6 +98,20 @@
         <button type="button" id="rail-settings-btn" class="round" data-action="settings" title="Настройки" aria-label="Настройки" hidden>
           <svg aria-hidden="true"><use href="#i-settings"/></svg>
         </button>
+      </div>
+      <div id="server-head" class="server-head" hidden>
+        <div class="server-head-info">
+          <h2 id="server-head-name" class="server-head-name"></h2>
+          <small id="server-head-sub" class="muted"></small>
+        </div>
+        <div class="server-head-actions">
+          <button type="button" id="server-invite-btn" class="round small" data-action="open_server_invite" title="Пригласить на сервер" aria-label="Пригласить на сервер">
+            <svg aria-hidden="true"><use href="#i-user-plus"/></svg>
+          </button>
+          <button type="button" id="server-settings-btn" class="round small" data-action="open_server_settings" title="Настройки сервера" aria-label="Настройки сервера">
+            <svg aria-hidden="true"><use href="#i-settings"/></svg>
+          </button>
+        </div>
       </div>
       <button type="button" id="rail-update-pill" class="btn small primary rail-update-pill" data-action="restart" hidden>Обновить</button>
       <h2 id="friends-title" class="panel-title sr-only" tabindex="-1">Друзья</h2>
@@ -89,6 +126,7 @@
       <div id="friends-content" class="panel-content" hidden>
         <div class="panel-body">
           <div id="rail-active-pill" class="rail-active-pill" aria-hidden="true"></div>
+          <div id="server-channels" class="server-channels stack" hidden></div>
           <div id="group-sections" class="stack"></div>
           <div id="friend-sections" class="stack"></div>
           <p id="friends-empty" class="empty muted" hidden>Пока никого. Отправьте другу свой ник — он внизу, нажмите, чтобы скопировать.</p>
@@ -168,6 +206,7 @@
         <header class="chat-head">
           <button type="button" id="chat-back" class="round" data-action="go_play" aria-label="Назад"><svg aria-hidden="true"><use href="#i-back"/></svg></button>
           <span id="chat-avatar" class="avatar small" aria-hidden="true"></span>
+          <span id="chat-channel-icon" class="chat-channel-icon" aria-hidden="true" hidden><svg aria-hidden="true"><use id="chat-channel-icon-use" href="#i-hash"/></svg></span>
           <div class="chat-head-who">
             <h2 id="chat-title"></h2>
             <small id="chat-sub" class="muted"></small>
@@ -361,6 +400,116 @@
       </header>
       <div class="sheet">
         <div id="add-to-call-list" class="group"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="server-modal" aria-labelledby="server-modal-title">
+    <div class="settings-panel">
+      <header>
+        <h2 id="server-modal-title">Сервер</h2>
+        <button type="button" class="round" data-action="close_server_modal" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+      </header>
+      <div class="picker-tabs server-modal-tabs" role="tablist">
+        <button type="button" id="server-tab-create" class="picker-tab is-active" data-action="server_modal_tab" data-id="create">Создать сервер</button>
+        <button type="button" id="server-tab-join" class="picker-tab" data-action="server_modal_tab" data-id="join">Войти по коду</button>
+      </div>
+      <form id="server-create-form" class="sheet">
+        <div class="group">
+          <div class="row">
+            <label for="server-name-input" class="label">Название</label>
+            <input id="server-name-input" class="inline" maxlength="40" placeholder="Мой сервер" autocomplete="off">
+          </div>
+        </div>
+        <p class="section">Пригласить друзей</p>
+        <div id="server-member-list" class="group"></div>
+        <button type="submit" class="btn primary block">Создать сервер</button>
+      </form>
+      <form id="server-join-form" class="sheet" hidden>
+        <div class="group">
+          <div class="row stack-row">
+            <label for="server-code-input" class="label">Код или ссылка приглашения</label>
+            <input id="server-code-input" class="field mono" maxlength="2048" placeholder="duolink://server/…" autocomplete="off" spellcheck="false">
+          </div>
+        </div>
+        <p class="hint">Попросите у участника сервера ссылку-приглашение и вставьте её сюда.</p>
+        <button type="submit" class="btn primary block">Присоединиться</button>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="server-invite-modal" aria-labelledby="server-invite-title">
+    <div class="settings-panel">
+      <header>
+        <h2 id="server-invite-title">Пригласить на сервер</h2>
+        <button type="button" class="round" data-action="close_server_invite" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+      </header>
+      <div class="sheet">
+        <p class="section">Ссылка или код приглашения</p>
+        <div class="invite-code-row">
+          <input id="server-invite-link" class="field mono" readonly aria-label="Ссылка-приглашение">
+          <button type="button" class="btn primary small" data-action="copy_server_invite"><svg aria-hidden="true"><use href="#i-copy"/></svg><span>Копировать</span></button>
+        </div>
+        <p class="hint">Любой пользователь DuoLink сможет войти на сервер по этой ссылке.</p>
+        <p id="server-invite-friends-label" class="section">Пригласить друзей</p>
+        <div id="server-invite-friends" class="group"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="channel-modal" aria-labelledby="channel-modal-title">
+    <form id="channel-create-form" class="settings-panel">
+      <header>
+        <h2 id="channel-modal-title">Новый канал</h2>
+        <button type="button" class="round" data-action="close_channel_modal" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+      </header>
+      <div class="sheet">
+        <div class="picker-tabs" role="tablist">
+          <button type="button" id="channel-kind-text" class="picker-tab is-active" data-action="channel_kind" data-id="text"># Текстовый</button>
+          <button type="button" id="channel-kind-voice" class="picker-tab" data-action="channel_kind" data-id="voice">Голосовой</button>
+        </div>
+        <div class="group">
+          <div class="row">
+            <label for="channel-name-input" class="label">Название</label>
+            <input id="channel-name-input" class="inline" maxlength="32" placeholder="общий" autocomplete="off">
+          </div>
+        </div>
+        <button type="submit" class="btn primary block">Создать канал</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="server-settings-modal" aria-labelledby="server-settings-title">
+    <div class="settings-panel">
+      <header>
+        <h2 id="server-settings-title">Настройки сервера</h2>
+        <button type="button" class="round" data-action="close_server_settings" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+      </header>
+      <div class="sheet">
+        <div id="server-owner-controls" hidden>
+          <p class="section">Сервер</p>
+          <div class="group">
+            <form id="server-rename-form" class="row">
+              <label for="server-rename-input" class="label">Название</label>
+              <input id="server-rename-input" class="inline" maxlength="40" autocomplete="off">
+              <button type="submit" class="btn small">Сохранить</button>
+            </form>
+            <div class="row">
+              <div class="avatar-setting-who">
+                <span id="server-settings-icon" class="avatar small" aria-hidden="true"></span>
+                <span class="label">Иконка</span>
+              </div>
+              <div class="avatar-setting-actions">
+                <input id="server-icon-file" type="file" accept="image/*" hidden>
+                <button type="button" id="server-icon-clear" class="btn small danger-btn" data-action="clear_server_icon" hidden>Удалить</button>
+                <button type="button" class="btn small" data-action="pick_server_icon">Загрузить</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p id="server-members-label" class="section">Участники</p>
+        <div id="server-members-list" class="group"></div>
+        <button type="button" id="server-leave-btn" class="btn danger-btn block" data-action="leave_server">Покинуть сервер</button>
       </div>
     </div>
   </dialog>
