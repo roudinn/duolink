@@ -3473,16 +3473,15 @@ impl App {
                     return Ok(());
                 }
                 let opt = (!trimmed.is_empty()).then_some(trimmed.clone());
-                crate::infra::set_cloud_url(opt.clone());
-                self.cloud_url = trimmed;
+                crate::infra::set_cloud_url(opt);
+                let active_url = crate::infra::cloud_url().unwrap_or_default();
+                self.cloud_url = active_url;
                 if let Some(mesh) = &self.mesh {
                     mesh.set_cloud_url(crate::infra::cloud_url());
                     self.cloud_connected = mesh.is_cloud_connected();
                 }
-                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, &self.cloud_url).is_err() {
+                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, &trimmed).is_err() {
                     toast(view, "Не удалось сохранить адрес облачного узла.")?;
-                } else if self.cloud_url.is_empty() {
-                    toast(view, "Используются публичные зеркала синхронизации.")?;
                 } else {
                     for s in self.chat.servers() {
                         self.fetch_server_cloud(&s, true);

@@ -1,4 +1,4 @@
-name = "duolink-cloud"
+﻿name = "duolink-cloud"
 main = "worker.js"
 compatibility_date = "2025-01-01"
 
@@ -7,7 +7,7 @@ compatibility_date = "2025-01-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "duolink-cloud"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "c3bed688-3d08-4f97-902e-6bb624cf0556"
 
 # Free-tier SQLite-backed Durable Object with WebSocket Hibernation (100k req/day free).
 [[durable_objects.bindings]]
@@ -17,3 +17,4 @@ class_name = "RelayHub"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["RelayHub"]
+

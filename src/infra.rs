@@ -65,7 +65,12 @@ pub(crate) fn set_cloud_url(url: Option<String>) {
     *CLOUD_URL.lock().unwrap_or_else(|e| e.into_inner()) = clean;
 }
 
-/// Configured always-on DuoLink Cloud URL (user setting > DUOLINK_CLOUD_URL env > compile-time default).
+/// Default always-on zero-knowledge DuoLink Cloud node (Cloudflare Workers + D1 + Durable Objects).
+/// Direct P2P QUIC is always Priority #1; this node provides permanent offline sync, 50ms WS push,
+/// and E2E-encrypted voice/control fallback when direct UDP is blocked.
+pub(crate) const DEFAULT_CLOUD_URL: &str = "https://cloud.kvalo.ru";
+
+/// Configured always-on DuoLink Cloud URL (user setting > DUOLINK_CLOUD_URL env > built-in default).
 pub(crate) fn cloud_url() -> Option<String> {
     if let Some(url) = CLOUD_URL.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return Some(url);
@@ -75,7 +80,9 @@ pub(crate) fn cloud_url() -> Option<String> {
     {
         return Some(clean);
     }
-    option_env!("DUOLINK_CLOUD_URL").and_then(normalize_cloud_url)
+    option_env!("DUOLINK_CLOUD_URL")
+        .and_then(normalize_cloud_url)
+        .or_else(|| normalize_cloud_url(DEFAULT_CLOUD_URL))
 }
 
 pub(crate) fn cloud_ws_url(base: &str, my_pubkey_b64: &str) -> Option<String> {
