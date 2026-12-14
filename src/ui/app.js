@@ -1780,13 +1780,18 @@ function updateScrollBottomBtn() {
 function setToggleIcon(btnId, active, iconOn, iconOff, labelOn, labelOff) {
   const btn = $(btnId);
   if (!btn) return;
-  btn.classList.toggle("danger", active);
-  btn.setAttribute("aria-pressed", String(Boolean(active)));
-  const title = active ? labelOff : labelOn;
-  btn.title = title;
-  btn.setAttribute("aria-label", title);
+  const on = Boolean(active);
+  btn.classList.toggle("danger", on);
+  const pressed = String(on);
+  if (btn.getAttribute("aria-pressed") !== pressed) btn.setAttribute("aria-pressed", pressed);
+  const title = on ? labelOff : labelOn;
+  if (btn.title !== title) {
+    btn.title = title;
+    btn.setAttribute("aria-label", title);
+  }
+  const nextHref = on ? iconOff : iconOn;
   const use = btn.querySelector("use");
-  if (use) use.setAttribute("href", active ? iconOff : iconOn);
+  if (use && use.getAttribute("href") !== nextHref) use.setAttribute("href", nextHref);
 }
 
 /** One screen-share tile: canvas + cinema fullscreen top bar + clean bottom hover bar. */
@@ -2220,14 +2225,9 @@ function renderCall(next) {
   setToggleIcon("call-deafen", c.deafened, "#i-headset", "#i-headset-off",
     pick("Выключить звук (Ctrl+Shift+D)", "Deafen (Ctrl+Shift+D)"),
     pick("Включить звук (Ctrl+Shift+D)", "Undeafen (Ctrl+Shift+D)"));
-  const screenBtn = $("call-screen");
-  screenBtn.classList.toggle("is-on", c.sharing);
-  screenBtn.setAttribute("aria-pressed", String(Boolean(c.sharing)));
-  const scrLbl = c.sharing
-    ? pick("Остановить демонстрацию экрана", "Stop screen sharing")
-    : tr("Демонстрация экрана");
-  screenBtn.title = scrLbl;
-  screenBtn.setAttribute("aria-label", scrLbl);
+  setToggleIcon("call-screen", c.sharing, "#i-screen", "#i-screen-off",
+    tr("Демонстрация экрана"),
+    pick("Остановить демонстрацию экрана", "Stop screen sharing"));
 
   // Flicker-free unified 16:9 grid: participants + non-watched active stream preview tiles!
   const previewStreams = hasStreams
@@ -2702,6 +2702,8 @@ function renderVoiceDrawer(next, srvMatch) {
     prevTs = m.ts;
     const row = document.createElement("div");
     row.className = `msg${grouped ? " grouped" : ""}`;
+    row.dataset.msgId = m.id;
+    row.dataset.chatId = m.chatId || state?.drawerChat || "";
     const gutter = document.createElement("div");
     gutter.className = "msg-gutter";
     if (!grouped) {
@@ -2885,6 +2887,29 @@ function switchSettingsTab(tab) {
   }
   bindingHotkeyId = null;
   renderHotkeys();
+}
+
+let msgMenuTarget = null;
+
+function closeMsgMenu() {
+  msgMenuTarget = null;
+  const menu = $("msg-menu");
+  if (menu && !menu.hidden) closeMenuAnimated(menu);
+}
+
+function openMsgMenu(msg, chatId, x, y, inDrawer = false) {
+  closePeerMenu();
+  closeFriendMenu();
+  msgMenuTarget = { id: msg.id, chatId, senderName: msg.senderName, body: msg.body || "", kind: msg.kind, mine: msg.sender === state?.me?.id, inDrawer };
+  show("msg-menu-reply", !inDrawer);
+  show("msg-menu-copy", msg.kind === "text" && Boolean(msg.body));
+  show("msg-menu-edit", !inDrawer && msgMenuTarget.mine && msg.kind === "text");
+  show("msg-menu-delete", msgMenuTarget.mine);
+  text("msg-menu-reply", pick("Ответить", "Reply"));
+  text("msg-menu-copy", pick("Скопировать текст", "Copy text"));
+  text("msg-menu-edit", pick("Изменить", "Edit"));
+  text("msg-menu-delete", pick("Удалить", "Delete"));
+  positionContextMenu($("msg-menu"), x, y, 220);
 }
 
 function closeFriendMenu() {
@@ -3757,6 +3782,59 @@ document.addEventListener("click", (e) => {
       case "clear_avatar":
         send("set_avatar", { data_b64: "" });
         break;
+      case "msg_menu_react": {
+        const t = msgMenuTarget;
+        const emoji = b.dataset.emoji;
+        closeMsgMenu();
+        if (t && emoji && t.chatId) {
+          send("toggle_reaction", { chat_id: t.chatId, id: t.id, emoji });
+        }
+        break;
+      }
+      case "msg_menu_reply": {
+        const t = msgMenuTarget;
+        closeMsgMenu();
+        if (t && state?.activeChat) {
+          editingMsg = null;
+          replyToMsg = { chatId: state.activeChat, id: t.id, senderName: t.senderName, body: t.body };
+          renderComposerBanner();
+          $("chat-input").focus();
+        }
+        break;
+      }
+      case "msg_menu_copy": {
+        const t = msgMenuTarget;
+        closeMsgMenu();
+        if (t?.body) {
+          navigator.clipboard?.writeText(t.body).then(() => toast(pick("Скопировано", "Copied")), () => {});
+        }
+        break;
+      }
+      case "msg_menu_edit": {
+        const t = msgMenuTarget;
+        closeMsgMenu();
+        if (t && state?.activeChat) {
+          replyToMsg = null;
+          editingMsg = { chatId: state.activeChat, id: t.id, body: t.body };
+          renderComposerBanner();
+          const inp = $("chat-input");
+          inp.value = t.body;
+          inp.focus();
+          inp.setSelectionRange(inp.value.length, inp.value.length);
+        }
+        break;
+      }
+      case "msg_menu_delete": {
+        const t = msgMenuTarget;
+        closeMsgMenu();
+        if (t?.id && t.chatId) {
+          if (editingMsg?.id === t.id || replyToMsg?.id === t.id) {
+            cancelComposerMode(editingMsg?.id === t.id);
+          }
+          send("delete_message", { chat_id: t.chatId, id: t.id });
+        }
+        break;
+      }
       case "reply_msg": {
         const m = (state?.messages || []).find((x) => x.id === id);
         if (m && state?.activeChat) {
@@ -4082,6 +4160,7 @@ document.addEventListener("click", (e) => {
   }
   if (!e.target.closest("#peer-menu")) closePeerMenu();
   if (!e.target.closest("#friend-menu")) closeFriendMenu();
+  if (!e.target.closest("#msg-menu")) closeMsgMenu();
   const liveCard = e.target.closest(".call-card[data-sharing='1']");
   if (liveCard && liveCard.dataset.peerId) {
     const s = state?.call?.streams?.find((x) => x.id === liveCard.dataset.peerId);
@@ -4569,11 +4648,23 @@ document.addEventListener("contextmenu", (e) => {
   const grow = e.target.closest(".panel .friend[data-group-id]");
   if (grow) {
     e.preventDefault();
+    closeMsgMenu();
     const g = state?.groups?.find((x) => x.id === grow.dataset.groupId);
     if (g) openGroupMenu(g, e.clientX, e.clientY);
     return;
   }
   closeFriendMenu();
+  const msgEl = e.target.closest(".msg[data-msg-id]");
+  if (msgEl) {
+    e.preventDefault();
+    const inDrawer = Boolean(msgEl.closest("#voice-drawer"));
+    const pool = inDrawer ? (state?.drawerMessages || []) : (state?.messages || []);
+    const m = pool.find((x) => x.id === msgEl.dataset.msgId);
+    const cid = msgEl.dataset.chatId || (inDrawer ? state?.drawerChat : state?.activeChat);
+    if (m && cid) openMsgMenu(m, cid, e.clientX, e.clientY, inDrawer);
+    return;
+  }
+  closeMsgMenu();
 });
 
 $("peer-menu-vol").addEventListener("input", (e) => {
@@ -4641,9 +4732,10 @@ document.addEventListener("keydown", (e) => {
     openQuickSwitcher();
     return;
   }
-  if (e.key === "Escape" && (peerMenuId || friendMenuTarget)) {
+  if (e.key === "Escape" && (peerMenuId || friendMenuTarget || msgMenuTarget)) {
     closePeerMenu();
     closeFriendMenu();
+    closeMsgMenu();
     return;
   }
   if (e.key !== "Escape" || settings.open || (view !== "friends" && !confirmRemove)) return;
