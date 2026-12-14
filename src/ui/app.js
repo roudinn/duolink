@@ -3437,15 +3437,18 @@ function toast(message) {
   clearTimeout(toastTimer);
   clearTimeout(toastLeaveTimer);
   toastEl.classList.remove("is-leaving");
+  try { if (toastEl.matches(":popover-open")) toastEl.hidePopover(); } catch {}
   toastEl.hidden = true;
   void toastEl.offsetWidth;
   toastEl.hidden = false;
+  try { toastEl.showPopover?.(); } catch {}
   toastTimer = setTimeout(() => {
     toastEl.classList.add("is-leaving");
     toastLeaveTimer = setTimeout(() => {
+      try { if (toastEl.matches(":popover-open")) toastEl.hidePopover(); } catch {}
       toastEl.hidden = true;
       toastEl.classList.remove("is-leaving");
-    }, 150);
+    }, 200);
   }, 3850);
 }
 

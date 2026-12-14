@@ -563,7 +563,8 @@ dialog h2 { font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
 .dialog-feedback { padding: 12px 24px; border-top: 1px solid var(--sep); color: var(--muted); font-size: 14px; }
 .sheet > *, .view > *, .stack > * { flex-shrink: 0; }
 
-#toast { position: fixed; z-index: 120; left: 50%; bottom: 24px; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 48px); padding: 12px 20px; border-radius: var(--group); text-align: center; background: var(--press); box-shadow: 0 10px 30px rgb(0 0 0 / .5); font-size: 14px; font-weight: 500; animation: toast 260ms var(--ease-fluid); transition: opacity 200ms var(--ease-exit), transform 200ms var(--ease-exit); }
+#toast { position: fixed; z-index: 120; inset: auto auto 24px 50%; margin: 0; border: 1px solid var(--sep); color: var(--text); transform: translateX(-50%); width: max-content; max-width: calc(100vw - 48px); padding: 12px 20px; border-radius: var(--group); text-align: center; background: var(--press); box-shadow: 0 10px 30px rgb(0 0 0 / .5); font-size: 14px; font-weight: 500; animation: toast 260ms var(--ease-fluid); transition: opacity 200ms var(--ease-exit), transform 200ms var(--ease-exit); }
+#toast::backdrop { display: none; }
 #toast.is-leaving { opacity: 0; transform: translate(-50%, 4px); pointer-events: none; }
 @keyframes toast { from { opacity: 0; transform: translate(-50%, 6px) scale(.97); } }
 
@@ -1104,74 +1105,76 @@ body.is-fs-panning .screen-tile canvas {
   scale: .97;
 }
 
-/* Dedicated-space strip toggle: takes 0px when hidden, smoothly expands its own 22px lane
-   between the stream and participants on hover — never overlapping the video. */
+/* Discord-style floating overlay pill on top of participant tiles: takes 0px layout space
+   and appears smoothly only when hovering the participant strip (or controls when collapsed). */
 .strip-toggle {
-  position: relative;
-  align-self: center;
-  z-index: 9;
+  position: absolute;
+  left: 50%;
+  top: 6px;
+  transform: translate(-50%, -2px) scale(.96);
+  z-index: 12;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 44px;
-  height: 0;
-  padding: 0;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
   margin: 0;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: rgb(244 244 245 / .78);
+  border: 1px solid rgb(255 255 255 / .1);
+  border-radius: 999px;
+  background: rgb(24 24 27 / .9);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 14px rgb(0 0 0 / .48);
+  color: rgb(244 244 245 / .92);
   opacity: 0;
-  overflow: hidden;
   pointer-events: none;
-  transition: height 180ms var(--ease-out), margin-bottom 180ms var(--ease-out), opacity 160ms ease, color 140ms;
+  transition: opacity 200ms var(--ease-fluid), transform 220ms var(--ease-fluid), background-color 150ms, color 150ms;
 }
 .strip-toggle:hover {
-  background: transparent;
+  background: rgb(39 39 42 / .96);
   color: #fff;
 }
-.strip-toggle:active svg {
-  transform: scale(.9);
-}
-.strip-toggle.is-collapsed:active svg {
-  transform: rotate(180deg) scale(.9);
+.strip-toggle:active {
+  transform: translate(-50%, 0) scale(.96);
 }
 .call-strip-wrap:hover .strip-toggle,
-.call-strip-wrap:focus-within .strip-toggle,
 .call-stage.is-strip-collapsed:has(.call-controls:hover) .strip-toggle,
-.call-stage.is-strip-collapsed:has(.call-controls:focus-within) .strip-toggle {
-  height: 22px;
-  margin-bottom: 4px;
+.call-strip-wrap.is-collapsed:hover .strip-toggle {
   opacity: 1;
+  transform: translate(-50%, 0) scale(1);
   pointer-events: auto;
 }
 .call-strip-wrap.is-collapsed {
   min-height: 0;
+  height: 0;
   overflow: visible;
 }
 .call-strip-wrap.is-collapsed .strip-toggle {
-  margin-bottom: 0;
+  top: -32px;
 }
-/* Invisible bridge across the 6px gap between collapsed strip-toggle and call-controls so hover never drops */
+/* Invisible hover bridge between collapsed pill and call-controls so hover never drops */
 .call-stage.is-strip-collapsed:has(.call-controls:hover) .call-strip-wrap.is-collapsed::after,
 .call-strip-wrap.is-collapsed:hover::after {
   content: "";
   position: absolute;
   left: 30%;
   right: 30%;
-  bottom: -10px;
-  height: 12px;
+  top: -36px;
+  height: 44px;
 }
 @media (hover: none) {
-  .strip-toggle { height: 22px; margin-bottom: 4px; opacity: 1; pointer-events: auto; }
+  .strip-toggle { opacity: 1; transform: translate(-50%, 0) scale(1); pointer-events: auto; }
 }
-.strip-toggle svg {
+.strip-toggle .strip-chev {
+  width: 14px;
+  height: 14px;
+  transition: transform 240ms var(--ease-fluid);
+}
+.strip-toggle .strip-users {
   width: 15px;
   height: 15px;
-  filter: drop-shadow(0 1px 4px rgb(0 0 0 / .7));
-  transition: transform 220ms var(--ease-out);
 }
-.strip-toggle.is-collapsed svg {
+.strip-toggle.is-collapsed .strip-chev {
   transform: rotate(180deg);
 }
 
