@@ -1968,11 +1968,12 @@ impl App {
             if peer == self.identity.public {
                 continue;
             }
-            let direct = self.mesh.as_ref().is_some_and(|m| m.is_direct(&peer));
             if let Some(m) = &self.mesh {
                 m.send_packet(peer, packet.clone());
             }
-            if !direct && let Some(msg) = &invite_msg {
+            // Always send durable mailbox ServerInvite when requested (e.g. server creation),
+            // even if direct QUIC looks open: guarantees delivery across reconnects & offline races.
+            if let Some(msg) = &invite_msg {
                 self.tell(&peer, msg);
             }
         }
@@ -2215,7 +2216,7 @@ impl App {
             joined_at: self.voice_joined_at,
         };
         for peer in server.member_keys() {
-            if peer != self.identity.public && mesh.is_online(&peer) {
+            if peer != self.identity.public {
                 mesh.send_packet(peer, pkt.clone());
             }
         }
@@ -2427,8 +2428,9 @@ impl App {
             }
             if !direct {
                 if is_voice_channel {
-                    // Server voice channel: never ring offline members, just wake direct QUIC P2P.
-                    self.knock_peer(peer, None, None);
+                    // Server voice channel: never ring offline members (call_id = None),
+                    // but immediately punch direct UDP NAT instead of waiting on 30-240s backoff.
+                    self.knock_peer_urgent(peer, None, None, true);
                 } else {
                     // Peer is not yet on direct QUIC: send an immediate unthrottled call knock
                     // with our UDP candidates so both sides punch NAT simultaneously.
@@ -3093,6 +3095,7 @@ impl App {
                         created_at: existing.as_ref().map_or(time, |e| e.created_at),
                     };
                     let _ = self.chat.upsert_server(&srv);
+                    self.sync();
                     for k in srv.member_keys() {
                         if k != self.identity.public {
                             self.knock_peer(k, None, None);
@@ -6012,6 +6015,30 @@ impl App {
                                             );
                                         }
                                     }
+                                    let joined_srv_vc = parse_server_chat_id(&call.chat_id)
+                                        .map(|(s, c)| (s.to_owned(), c.to_owned()));
+                                    if let Some((sid, ch_id)) = joined_srv_vc {
+                                        let joined_at = self
+                                            .voice_presence
+                                            .get(&(sid.clone(), from))
+                                            .filter(|v| v.channel_id == ch_id)
+                                            .map_or_else(friends::now, |v| v.joined_at);
+                                        self.voice_presence.insert(
+                                            (sid, from),
+                                            VoicePresenceEntry {
+                                                channel_id: ch_id,
+                                                muted: false,
+                                                deafened: false,
+                                                sharing: already_sharing,
+                                                joined_at,
+                                                expires_at: Instant::now() + Duration::from_secs(25),
+                                            },
+                                        );
+                                        friends_dirty = true;
+                                    }
+                                    if !mesh.is_direct(&from) {
+                                        self.knock_peer_urgent(from, None, None, false);
+                                    }
                                     structural = true;
                                 } else {
                                     let Some(cid) = self.incoming_chat_id(&chat_id, &from) else {
@@ -6129,14 +6156,53 @@ impl App {
                             MeshPacket::CallState { call_id, muted, deafened, sharing } => {
                                 if let Some(call) = self.active_call.as_mut()
                                     && call.call_id == call_id
-                                    && let Some(p) = call.peers.get_mut(&from)
                                 {
-                                    let changed = p.muted != muted || p.deafened != deafened || p.sharing != sharing;
-                                    p.muted = muted;
-                                    p.deafened = deafened;
-                                    p.sharing = sharing;
-                                    p.last_seen = Instant::now();
-                                    if changed {
+                                    if let Some(p) = call.peers.get_mut(&from) {
+                                        let changed = p.muted != muted || p.deafened != deafened || p.sharing != sharing;
+                                        p.muted = muted;
+                                        p.deafened = deafened;
+                                        p.sharing = sharing;
+                                        p.last_seen = Instant::now();
+                                        if changed {
+                                            structural = true;
+                                        }
+                                    } else {
+                                        // Self-heal asymmetric call state if CallJoin was lost in transit.
+                                        let now_cs = Instant::now();
+                                        call.ringing_peers.remove(&from);
+                                        call.declined_peers.remove(&from);
+                                        call.peers.insert(
+                                            from,
+                                            PeerCallState {
+                                                muted,
+                                                deafened,
+                                                sharing,
+                                                last_join_ack: now_cs,
+                                                last_seen: now_cs,
+                                            },
+                                        );
+                                        let sid = friends::short_id(&from);
+                                        if let Some(&v) = self.peer_audio_prefs.voice_volumes.get(&sid) {
+                                            call.voice.set_peer_volume(from, v);
+                                        }
+                                        if self.peer_audio_prefs.voice_mutes.contains(&sid) {
+                                            call.voice.set_peer_muted(from, true);
+                                        }
+                                        if let Some(&sv) = self.peer_audio_prefs.screen_volumes.get(&sid) {
+                                            call.voice.set_peer_screen_volume(from, sv);
+                                        }
+                                        let list: Vec<[u8; 32]> = call.peers.keys().copied().collect();
+                                        call.voice.set_peers(list.clone());
+                                        if let Some(s) = &call.sharer {
+                                            s.set_viewers(list);
+                                        }
+                                        mesh.send_packet(
+                                            from,
+                                            MeshPacket::CallJoin {
+                                                call_id: call.call_id.clone(),
+                                                chat_id: call.chat_id.clone(),
+                                            },
+                                        );
                                         structural = true;
                                     }
                                 }
@@ -6230,6 +6296,68 @@ impl App {
                                 members,
                             } => {
                                 let Some(existing) = self.chat.server(&server_id) else {
+                                    // Brand-new server pushed directly over QUIC/Relay by a friend (e.g. invited at creation).
+                                    let is_friend = self
+                                        .book
+                                        .find(&from)
+                                        .is_some_and(|f| f.status == Status::Friend);
+                                    let clean_name = name.trim();
+                                    let key_arr = URL_SAFE_NO_PAD
+                                        .decode(&key)
+                                        .ok()
+                                        .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
+                                    if is_friend
+                                        && !server_id.is_empty()
+                                        && server_id.len() <= 32
+                                        && server_id
+                                            .bytes()
+                                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                                        && !clean_name.is_empty()
+                                        && clean_name.chars().count() <= 40
+                                        && friends::parse_public(&owner).is_some()
+                                        && let Some(key_arr) = key_arr
+                                    {
+                                        let mut clean_channels = sanitize_server_channels(channels);
+                                        if clean_channels.is_empty() {
+                                            clean_channels.push(ServerChannel {
+                                                id: "general".into(),
+                                                name: "общее".into(),
+                                                kind: "text".into(),
+                                                position: 0,
+                                            });
+                                        }
+                                        let mut clean_members = sanitize_server_members(members);
+                                        let me_b64 = URL_SAFE_NO_PAD.encode(self.identity.public);
+                                        if !clean_members.iter().any(|m| m.pubkey == me_b64) {
+                                            clean_members.push(ServerMember {
+                                                pubkey: me_b64,
+                                                name: self.identity.name.clone(),
+                                            });
+                                        }
+                                        let srv = Server {
+                                            id: server_id.clone(),
+                                            name: clean_name.to_owned(),
+                                            owner,
+                                            key: key_arr,
+                                            rev: rev.max(1),
+                                            icon_b64: icon_b64.clone(),
+                                            channels: clean_channels,
+                                            members: clean_members,
+                                            created_at: friends::now(),
+                                        };
+                                        let _ = self.chat.upsert_server(&srv);
+                                        if icon_b64.is_some() {
+                                            self.apply_server_icon_bytes(&server_id, icon_b64.as_deref());
+                                        }
+                                        for k in srv.member_keys() {
+                                            if k != self.identity.public {
+                                                self.knock_peer(k, None, None);
+                                            }
+                                        }
+                                        let _ = toast(view, &format!("Сервер «{clean_name}» добавлен."));
+                                        friends_dirty = true;
+                                        structural = true;
+                                    }
                                     continue;
                                 };
                                 if existing.key_b64() != key || !existing.member_keys().contains(&from) {
@@ -6388,7 +6516,8 @@ impl App {
                                             },
                                         );
                                         // If we are sitting in that same voice channel and haven't
-                                        // handshaked audio with this peer yet, send CallJoin immediately.
+                                        // handshaked audio with this peer yet, send CallJoin immediately
+                                        // and silently punch direct P2P NAT.
                                         let target_cid = server_channel_chat_id(&server_id, &ch_id);
                                         if let Some(call) = &self.active_call
                                             && call.chat_id == target_cid
@@ -6401,6 +6530,9 @@ impl App {
                                                     chat_id: call.chat_id.clone(),
                                                 },
                                             );
+                                            if !mesh.is_direct(&from) {
+                                                self.knock_peer_urgent(from, None, None, false);
+                                            }
                                         }
                                         friends_dirty = true;
                                         structural = true;
@@ -6455,24 +6587,37 @@ impl App {
                 if joined.contains(&peer) || declined.contains(&peer) {
                     continue;
                 }
-                // Once at least one peer is in the call, only keep retrying peers we are actively ringing.
+                if is_voice_channel {
+                    // Server voice channels have an empty `ringing` set, so NEVER suppress retries
+                    // once 1+ peers joined! Keep handshaking anyone seen in this voice channel
+                    // (plus all server members for the first 15 s after joining).
+                    let seen_in_vc = parse_server_chat_id(&chat_id).is_some_and(|(sid, ch_id)| {
+                        self.voice_presence
+                            .get(&(sid.to_owned(), peer))
+                            .is_some_and(|v| v.channel_id == ch_id)
+                    });
+                    if seen_in_vc || elapsed < Duration::from_secs(15) {
+                        if let Some(mesh) = &self.mesh {
+                            mesh.send_packet(
+                                peer,
+                                MeshPacket::CallJoin {
+                                    call_id: call_id.clone(),
+                                    chat_id: chat_id.clone(),
+                                },
+                            );
+                        }
+                        if seen_in_vc && !self.mesh.as_ref().is_some_and(|m| m.is_direct(&peer)) {
+                            self.knock_peer_urgent(peer, None, None, false);
+                        }
+                    }
+                    continue;
+                }
+                // Once at least one peer is in a DM/Group call, only keep retrying peers we are actively ringing.
                 if !joined.is_empty() && !ringing.contains(&peer) {
                     continue;
                 }
                 let online = self.mesh.as_ref().is_some_and(|m| m.is_online(&peer));
                 let direct = self.mesh.as_ref().is_some_and(|m| m.is_direct(&peer));
-                if is_voice_channel {
-                    if let Some(mesh) = &self.mesh {
-                        mesh.send_packet(
-                            peer,
-                            MeshPacket::CallJoin {
-                                call_id: call_id.clone(),
-                                chat_id: chat_id.clone(),
-                            },
-                        );
-                    }
-                    continue;
-                }
                 // After 1.4 s of direct P2P hole-punching, also try hybrid send_packet
                 // (1-hop Peer Relay or E2E Cloud WSS Relay) so cross-country / dual-strict-NAT
                 // calls ALWAYS connect on the very first 1.5s retry tick while still upgrading to P2P!

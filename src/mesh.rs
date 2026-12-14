@@ -257,6 +257,12 @@ struct DialSlot {
     abort: tokio::task::AbortHandle,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelayRoute {
+    Peer([u8; 32]),
+    Cloud,
+}
+
 struct Shared {
     my_secret: [u8; 32],
     my_public: [u8; 32],
@@ -264,7 +270,7 @@ struct Shared {
     peers: Mutex<HashMap<[u8; 32], PeerEntry>>,
     allowed_peers: RwLock<HashSet<[u8; 32]>>,
     relay_helpers: Mutex<HashMap<[u8; 32], Vec<[u8; 32]>>>,
-    relayed_peers: Mutex<HashMap<[u8; 32], Instant>>,
+    relayed_peers: Mutex<HashMap<[u8; 32], (RelayRoute, Instant)>>,
     cloud_url: Mutex<Option<String>>,
     cloud_connected: AtomicBool,
     cloud_tx: Mutex<Option<tokio::sync::mpsc::Sender<CloudOut>>>,
@@ -288,11 +294,29 @@ impl Shared {
         }
     }
 
-    fn note_relayed(&self, peer: [u8; 32]) {
+    fn note_relayed(&self, peer: [u8; 32], route: RelayRoute) {
         self.relayed_peers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(peer, Instant::now());
+            .insert(peer, (route, Instant::now()));
+    }
+
+    fn learned_relay_route(&self, peer: &[u8; 32]) -> Option<RelayRoute> {
+        self.relayed_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer)
+            .filter(|(_, ts)| ts.elapsed() < RELAY_PEER_TTL)
+            .map(|(route, _)| *route)
+    }
+
+    fn direct_conn(&self, peer: &[u8; 32]) -> Option<Connection> {
+        self.peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer)
+            .filter(|e| e.conn.close_reason().is_none())
+            .map(|e| e.conn.clone())
     }
 
     fn is_allowed(&self, peer: &[u8; 32]) -> bool {
@@ -635,7 +659,7 @@ impl PeerMesh {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(peer)
-            .is_some_and(|ts| ts.elapsed() < RELAY_PEER_TTL)
+            .is_some_and(|(_, ts)| ts.elapsed() < RELAY_PEER_TTL)
     }
 
     pub fn is_online(&self, peer: &[u8; 32]) -> bool {
@@ -653,7 +677,7 @@ impl PeerMesh {
             .map(|(k, _)| *k)
             .collect();
         let relayed = self.shared.relayed_peers.lock().unwrap_or_else(|e| e.into_inner());
-        for (k, ts) in relayed.iter() {
+        for (k, (_, ts)) in relayed.iter() {
             if ts.elapsed() < RELAY_PEER_TTL {
                 set.insert(*k);
             }
@@ -865,42 +889,80 @@ impl PeerMesh {
             return true;
         }
 
-        // Tier 2: 1-Hop E2E Peer Relay (for control/chat/call packets <= 512 KB)
-        if !matches!(packet, MeshPacket::Relay { .. })
-            && payload.len() <= MAX_PEER_RELAY_FRAME
-            && let Some(helper_conn) = self.shared.pick_relay_helper(&peer)
-            && let Some(sealed) = relay_seal(&self.shared.my_secret, &peer, &payload)
-        {
+        if matches!(packet, MeshPacket::Relay { .. }) {
+            return false;
+        }
+        let Some(sealed) = relay_seal(&self.shared.my_secret, &peer, &payload) else {
+            return false;
+        };
+
+        let learned = self.shared.learned_relay_route(&peer);
+        let send_via_helper = |helper_conn: Connection| -> bool {
+            if payload.len() > MAX_PEER_RELAY_FRAME {
+                return false;
+            }
             let wrapped = MeshPacket::Relay {
                 to: URL_SAFE_NO_PAD.encode(peer),
                 from: URL_SAFE_NO_PAD.encode(self.shared.my_public),
-                payload: URL_SAFE_NO_PAD.encode(sealed),
+                payload: URL_SAFE_NO_PAD.encode(&sealed),
             };
             if let Ok(wrapped_bytes) = serde_json::to_vec(&wrapped) {
                 spawn_bi_send(rt, helper_conn, wrapped_bytes);
                 return true;
             }
-        }
-
-        // Tier 3: Zero-knowledge E2E Cloud WebSocket Relay (passes any NAT / firewall / country)
-        if !matches!(packet, MeshPacket::Relay { .. })
-            && payload.len() <= MAX_CLOUD_CTRL_FRAME
-            && let Some(tx) = self
+            false
+        };
+        let send_via_cloud = || -> bool {
+            if payload.len() > MAX_CLOUD_CTRL_FRAME {
+                return false;
+            }
+            if let Some(tx) = self
                 .shared
                 .cloud_tx
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
-            && let Some(sealed) = relay_seal(&self.shared.my_secret, &peer, &payload)
-        {
-            let mut frame = Vec::with_capacity(1 + 32 + sealed.len());
-            frame.push(CLOUD_KIND_CTRL);
-            frame.extend_from_slice(&peer);
-            frame.extend_from_slice(&sealed);
-            return tx.try_send(CloudOut::Binary(frame)).is_ok();
-        }
+            {
+                let mut frame = Vec::with_capacity(1 + 32 + sealed.len());
+                frame.push(CLOUD_KIND_CTRL);
+                frame.extend_from_slice(&peer);
+                frame.extend_from_slice(&sealed);
+                return tx.try_send(CloudOut::Binary(frame)).is_ok();
+            }
+            false
+        };
 
-        false
+        // Route selection avoids 1-hop helper blackholes:
+        // - Proven Peer(h): use proven helper h, fallback to Cloud if h went offline.
+        // - Proven Cloud: go straight to Cloud WSS without hitting an unrelated helper.
+        // - Unknown (cold start): probe both 1-hop helper and Cloud so the first reply
+        //   locks onto whichever path actually reaches `peer`.
+        match learned {
+            Some(RelayRoute::Peer(h)) => {
+                if let Some(conn) = self.shared.direct_conn(&h)
+                    && send_via_helper(conn)
+                {
+                    return true;
+                }
+                send_via_cloud()
+            }
+            Some(RelayRoute::Cloud) => {
+                if send_via_cloud() {
+                    return true;
+                }
+                self.shared
+                    .pick_relay_helper(&peer)
+                    .is_some_and(send_via_helper)
+            }
+            None => {
+                let via_helper = self
+                    .shared
+                    .pick_relay_helper(&peer)
+                    .is_some_and(send_via_helper);
+                let via_cloud = send_via_cloud();
+                via_helper || via_cloud
+            }
+        }
     }
 
     /// Sends a 20 ms Opus voice packet as an unreliable QUIC datagram to all call peers,
@@ -962,22 +1024,46 @@ impl PeerMesh {
             let Some(sealed) = relay_seal(&self.shared.my_secret, &peer, &bytes) else {
                 continue;
             };
-            // Fallback #1: 1-hop E2E UDP Peer Relay through an online mutual peer
-            if let Some(helper) = self.shared.pick_relay_helper(&peer) {
+            let send_peer_dg = |helper: Connection| {
                 let mut dg = Vec::with_capacity(1 + 32 + sealed.len());
                 dg.push(TAG_RELAY_VOICE_OUT);
                 dg.extend_from_slice(&peer);
                 dg.extend_from_slice(&sealed);
                 let _ = helper.send_datagram(Bytes::from(dg));
-                continue;
-            }
-            // Fallback #2: Zero-knowledge E2E Cloud WebSocket Relay over HTTPS/443
-            if let Some(ref tx) = cloud_tx {
-                let mut frame = Vec::with_capacity(1 + 32 + sealed.len());
-                frame.push(CLOUD_KIND_VOICE);
-                frame.extend_from_slice(&peer);
-                frame.extend_from_slice(&sealed);
-                let _ = tx.try_send(CloudOut::Binary(frame));
+            };
+            let send_cloud_dg = || -> bool {
+                if let Some(ref tx) = cloud_tx {
+                    let mut frame = Vec::with_capacity(1 + 32 + sealed.len());
+                    frame.push(CLOUD_KIND_VOICE);
+                    frame.extend_from_slice(&peer);
+                    frame.extend_from_slice(&sealed);
+                    return tx.try_send(CloudOut::Binary(frame)).is_ok();
+                }
+                false
+            };
+            match self.shared.learned_relay_route(&peer) {
+                Some(RelayRoute::Peer(h)) => {
+                    if let Some(helper) = self.shared.direct_conn(&h) {
+                        send_peer_dg(helper);
+                    } else {
+                        let _ = send_cloud_dg();
+                    }
+                }
+                Some(RelayRoute::Cloud) => {
+                    if !send_cloud_dg()
+                        && let Some(helper) = self.shared.pick_relay_helper(&peer)
+                    {
+                        send_peer_dg(helper);
+                    }
+                }
+                None => {
+                    // Cold start before first incoming relayed frame: send over Cloud WSS
+                    // (guaranteed reachable) and candidate 1-hop helper so audio never blackholes.
+                    if let Some(helper) = self.shared.pick_relay_helper(&peer) {
+                        send_peer_dg(helper);
+                    }
+                    let _ = send_cloud_dg();
+                }
             }
         }
     }
@@ -1328,7 +1414,7 @@ async fn register_and_pump(
                         if let Ok(inner) = serde_json::from_slice::<MeshPacket>(&plain)
                             && !matches!(inner, MeshPacket::Relay { .. })
                         {
-                            s.note_relayed(from_key);
+                            s.note_relayed(from_key, RelayRoute::Peer(peer));
                             s.emit(MeshEvent::Packet { from: from_key, packet: inner });
                         }
                         return;
@@ -1393,7 +1479,7 @@ async fn register_and_pump(
                 if plain.len() <= 9 || (plain[0] != TAG_VOICE && plain[0] != TAG_SCREEN_AUDIO) {
                     continue;
                 }
-                s_dg.note_relayed(src);
+                s_dg.note_relayed(src, RelayRoute::Peer(peer));
                 let call_hash = u32::from_be_bytes(plain[1..5].try_into().unwrap());
                 let seq = u32::from_be_bytes(plain[5..9].try_into().unwrap());
                 let sink = s_dg
@@ -1685,7 +1771,7 @@ fn handle_cloud_binary(shared: &Shared, data: &[u8]) {
     let Some(plain) = relay_open(&shared.my_secret, &src, &data[33..]) else {
         return;
     };
-    shared.note_relayed(src);
+    shared.note_relayed(src, RelayRoute::Cloud);
     if kind == CLOUD_KIND_CTRL {
         if let Ok(packet) = serde_json::from_slice::<MeshPacket>(&plain)
             && !matches!(packet, MeshPacket::Relay { .. })
