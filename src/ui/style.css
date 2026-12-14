@@ -1225,12 +1225,10 @@ body.is-fs-panning .screen-tile canvas {
 .call-stage.has-streams .call-hangup-btn { width: 52px; height: 52px; }
 
 /* Full-stage call mode: chat hidden underneath while left Friends sidebar stays visible */
-.chat-view.is-chat-hidden .chat-messages-wrap,
-.chat-view.is-chat-hidden .chat-messages,
-.chat-view.is-chat-hidden .chat-typing,
-.chat-view.is-chat-hidden #composer-banner-wrap,
-.chat-view.is-chat-hidden .composer-banner,
-.chat-view.is-chat-hidden .chat-composer,
+.chat-view.is-chat-hidden .chat-primary > .chat-messages-wrap,
+.chat-view.is-chat-hidden .chat-primary > .chat-typing,
+.chat-view.is-chat-hidden .chat-primary > #composer-banner-wrap,
+.chat-view.is-chat-hidden .chat-primary > .chat-composer,
 .chat-view.is-chat-hidden .call-resizer {
   display: none !important;
 }
@@ -1763,6 +1761,8 @@ body.is-stage-fullscreen .chat-messages,
 body.is-stage-fullscreen .chat-typing,
 body.is-stage-fullscreen #composer-banner-wrap,
 body.is-stage-fullscreen #server-rail,
+body.is-stage-fullscreen .voice-drawer,
+body.is-stage-fullscreen .call-lobby-banner,
 body.is-stage-fullscreen .composer-banner,
 body.is-stage-fullscreen .chat-composer,
 body.is-stage-fullscreen .call-strip-wrap,
@@ -2937,3 +2937,198 @@ dialog.quick-switcher {
 #server-name-input,
 #channel-name-input,
 #server-rename-input { width: 188px; margin-left: auto; }
+
+/* ---------------- Voice Channel Co-op Banner, Split Drawer & Multi-Stream ---------------- */
+.chat-body-split {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.chat-primary {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.voice-drawer-btn { position: relative; }
+.voice-drawer-btn.is-on {
+  background: var(--raised);
+  color: var(--text);
+}
+.voice-drawer-btn.has-unread::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--online);
+  box-shadow: 0 0 0 2px var(--surface);
+}
+.voice-drawer {
+  width: 316px;
+  flex: none;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--sep);
+  background: var(--inset);
+  animation: drawerSlideIn 190ms var(--ease-fluid);
+}
+.chat-body-split:has(> .voice-drawer:not([hidden])) .call-stage:not(.has-streams) .call-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), min(320px, calc(50% - 8px))));
+  gap: 12px;
+}
+.chat-body-split:has(> .voice-drawer:not([hidden])) .call-stage:not(.has-streams) .call-card .avatar {
+  width: 72px;
+  height: 72px;
+  font-size: 26px;
+}
+@keyframes drawerSlideIn {
+  from { opacity: 0; transform: translateX(18px); }
+  to { opacity: 1; transform: none; }
+}
+.voice-drawer-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--sep);
+  flex: none;
+}
+.voice-drawer-tabs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.voice-drawer-tabs::-webkit-scrollbar { display: none; }
+.drawer-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.drawer-tab:hover { background: var(--raised); color: var(--text); }
+.drawer-tab.is-active { background: var(--raised); color: var(--text); font-weight: 600; }
+.drawer-tab .drawer-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--online);
+}
+.drawer-messages { padding: 12px; gap: 3px; }
+.drawer-messages .msg { padding: 4px 6px; gap: 9px; }
+.drawer-messages .msg-gutter { width: 28px; }
+.drawer-messages .msg-gutter .avatar { width: 28px; height: 28px; font-size: 11.5px; }
+.drawer-messages .msg-text { font-size: 13.5px; }
+.drawer-composer {
+  margin: 0 10px 10px;
+  min-height: 44px;
+  padding: 4px 4px 4px 10px;
+  background: var(--surface);
+}
+.drawer-composer .chat-input { height: 34px; font-size: 13.5px; }
+.drawer-composer .round { width: 34px; height: 34px; }
+
+.call-lobby-banner {
+  position: relative;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(560px, calc(100% - 88px));
+  padding: 8px 10px 8px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface);
+  border: 1px solid rgb(74 222 128 / .24);
+  box-shadow: 0 8px 24px rgb(0 0 0 / .32);
+  flex: none;
+  animation: enter 180ms var(--ease-fluid);
+}
+.call-lobby-ico {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--r-sm);
+  background: rgb(74 222 128 / .14);
+  color: var(--online);
+  flex: none;
+}
+.call-lobby-ico svg { width: 17px; height: 17px; }
+.call-lobby-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.call-lobby-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+
+.stream-preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.stream-add-btn {
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid rgb(255 255 255 / .24);
+  border-radius: var(--pill);
+  background: rgb(17 17 19 / .78);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  backdrop-filter: blur(8px);
+  transition: background-color 120ms ease, border-color 120ms ease, transform 100ms ease;
+}
+.stream-add-btn:hover { background: rgb(38 38 42 / .94); border-color: rgb(255 255 255 / .4); }
+.stream-add-btn:active { transform: scale(.96); }
+
+.channel-link-btn {
+  display: grid;
+  place-items: center;
+  width: 0;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--faint);
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  flex: none;
+  transition: width 140ms var(--ease-out), opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+.channel-link-btn svg { width: 14px; height: 14px; }
+.channel-row:hover .channel-link-btn,
+.channel-row:focus-within .channel-link-btn {
+  width: 24px;
+  opacity: 1;
+  pointer-events: auto;
+}
+.channel-link-btn:hover { background: var(--hover); color: var(--text); }
+
+@media (max-width: 960px) {
+  .voice-drawer { width: 264px; }
+}

@@ -129,6 +129,13 @@ pub enum MeshPacket {
     ScreenKeyframeReq {
         call_id: String,
     },
+    /// Announces (or clears with `code: None`) a co-op host lobby directly inside a voice channel / call.
+    LobbyAnnounce {
+        call_id: String,
+        chat_id: String,
+        code: Option<String>,
+        host_name: String,
+    },
     /// Full structural sync for a P2P Discord-style server (name, icon, channels, members, rev).
     ServerSync {
         server_id: String,

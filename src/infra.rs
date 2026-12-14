@@ -207,6 +207,14 @@ fn post_to(origin: &str, topic: &str, body: &str, timeout: &str) -> Result<u16> 
     run(true).or_else(|_| run(false))
 }
 
+pub(crate) fn post_custom(origin: &str, topic: &str, body: &str, timeout: &str) -> Result<u16> {
+    post_to(origin, topic, body, timeout)
+}
+
+pub(crate) fn history_custom(origin: &str, topic: &str, timeout: &str) -> Result<Vec<SignalEvent>> {
+    history_from(origin, topic, timeout)
+}
+
 pub(crate) fn history(topic: &str, timeout: &str) -> Result<Vec<SignalEvent>> {
     let mut events = Vec::new();
     let mut any_ok = false;

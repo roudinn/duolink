@@ -1279,6 +1279,17 @@ function renderServers(next) {
         tm.textContent = formatVoiceTimer(ch.startedAt);
         row.append(tm);
       }
+      const lnk = document.createElement("button");
+      lnk.type = "button";
+      lnk.className = "channel-link-btn";
+      lnk.dataset.action = "copy_voice_invite";
+      lnk.dataset.serverId = srv.id;
+      lnk.dataset.id = ch.id;
+      const lnkTip = pick("Скопировать ссылку в этот голосовой канал", "Copy link to this voice channel");
+      lnk.title = lnkTip;
+      lnk.setAttribute("aria-label", lnkTip);
+      lnk.innerHTML = '<svg aria-hidden="true"><use href="#i-link"/></svg>';
+      row.append(lnk);
       if (srv.isOwner) {
         const del = document.createElement("button");
         del.type = "button";
@@ -1901,7 +1912,9 @@ function buildStreamTile(s, isFocused, canFocus = true) {
 
   if (canFocus) {
     if (isFocused) {
-      rightGroup.append(btn("tile_unfocus", "i-collapse", tr("Вернуть сетку"), "fs-hide"));
+      const unf = btn("tile_unfocus", "i-collapse", tr("Вернуть сетку"), "fs-hide");
+      unf.dataset.stream = s.streamId;
+      rightGroup.append(unf);
     } else {
       rightGroup.append(btn("tile_focus", "i-expand", tr("Увеличить"), "fs-hide"));
     }
@@ -2027,14 +2040,15 @@ function renderCall(next) {
   const screenGrid = $("screen-grid");
   const hasStreams = streams.length > 0 && Boolean(c.screenUrl);
 
-  if (focusedStreamId && !streams.some((s) => s.streamId === focusedStreamId)) {
-    focusedStreamId = null;
+  watchedStreamIds = watchedStreamIds.filter((sid) => streams.some((s) => s.streamId === sid));
+  focusedStreamId = watchedStreamIds[0] || null;
+  if (watchedStreamIds.length === 0) {
     stripCollapsed = false;
   }
-  const focused = hasStreams && focusedStreamId
-    ? streams.find((s) => s.streamId === focusedStreamId) || null
-    : null;
-  const isWatching = Boolean(focused);
+  const watchedStreams = hasStreams
+    ? watchedStreamIds.map((sid) => streams.find((s) => s.streamId === sid)).filter(Boolean)
+    : [];
+  const isWatching = watchedStreams.length > 0;
 
   const isServerVoice = Boolean(c?.chatId?.startsWith("srv:"));
   const hideChat = isServerVoice || chatHiddenInCall;
@@ -2109,28 +2123,55 @@ function renderCall(next) {
     stopScreenPlayer();
   }
 
-  if (isWatching && focused) {
-    screenGrid.dataset.count = "1";
-    const sKey = `${focused.streamId}:${focused.width}x${focused.height}@${focused.fps}`;
+  // Co-op lobby banner & button inside voice channel / call
+  const lobby = c.lobby || null;
+  const coopBtn = $("call-coop");
+  if (coopBtn) {
+    const hostingHere = Boolean(lobby?.isSelf);
+    coopBtn.classList.toggle("is-on", hostingHere);
+    coopBtn.setAttribute("aria-pressed", String(hostingHere));
+    const clbl = hostingHere
+      ? pick("Открыть лобби игры", "Open co-op lobby")
+      : tr("Запустить игру для канала");
+    coopBtn.title = clbl;
+    coopBtn.setAttribute("aria-label", clbl);
+  }
+  show("call-lobby-banner", Boolean(lobby));
+  if (lobby) {
+    text("call-lobby-text", lobby.isSelf
+      ? (lobby.starting
+        ? pick("Запускаем кооп-игру для канала…", "Starting co-op game for channel…")
+        : pick("Ваша игра открыта для участников канала", "Your co-op lobby is open for the channel"))
+      : pick(`${lobby.hostName} запустил игру`, `${lobby.hostName} started a game`));
+    show("call-lobby-join", !lobby.isSelf);
+    show("call-lobby-open", Boolean(lobby.isSelf));
+    show("call-lobby-stop", Boolean(lobby.isSelf));
+  }
+
+  if (isWatching && watchedStreams.length > 0) {
+    screenGrid.dataset.count = String(watchedStreams.length);
+    const sKey = watchedStreams.map((s) => `${s.streamId}:${s.width}x${s.height}@${s.fps}`).join("|");
     if (screenGrid.dataset.key !== sKey) {
       screenGrid.dataset.key = sKey;
       screenGrid.classList.remove("is-focus");
       resetStreamZoom();
-      const mainTile = buildStreamTile(focused, true, true);
-      screenGrid.replaceChildren(mainTile);
+      screenGrid.replaceChildren(...watchedStreams.map((s) => buildStreamTile(s, true, true)));
     } else {
-      const topAv = screenGrid.querySelector(".fs-top-who .avatar");
-      if (topAv) avatar(topAv, focused.name, focused.id);
-      if (!focused.isSelf) {
-        // Keep the focused tile's volume slider & mute icon synced to this peer's persisted volume.
-        const pct = Math.round((focused.volume ?? 1) * 100);
-        const inp = screenGrid.querySelector(`.tile-vol[data-peer-id="${focused.id}"]`);
-        if (inp && document.activeElement !== inp && Number(inp.value) !== pct) {
-          inp.value = String(pct);
-          inp.style.setProperty("--pct", `${Math.round(pct / 2)}%`);
+      for (const s of watchedStreams) {
+        const tile = screenGrid.querySelector(`.screen-tile[data-stream-id="${s.streamId}"]`);
+        if (!tile) continue;
+        const topAv = tile.querySelector(".fs-top-who .avatar");
+        if (topAv) avatar(topAv, s.name, s.id);
+        if (!s.isSelf) {
+          const pct = Math.round((s.volume ?? 1) * 100);
+          const inp = tile.querySelector(`.tile-vol[data-peer-id="${s.id}"]`);
+          if (inp && document.activeElement !== inp && Number(inp.value) !== pct) {
+            inp.value = String(pct);
+            inp.style.setProperty("--pct", `${Math.round(pct / 2)}%`);
+          }
+          const use = tile.querySelector(`.tile-vol-btn[data-peer-id="${s.id}"] use`);
+          if (use) use.setAttribute("href", pct === 0 ? "#i-volume-off" : "#i-volume");
         }
-        const use = screenGrid.querySelector(`.tile-vol-btn[data-peer-id="${focused.id}"] use`);
-        if (use) use.setAttribute("href", pct === 0 ? "#i-volume-off" : "#i-volume");
       }
     }
     // Keep fullscreen call controls synced with mute/deafen state.
@@ -2154,9 +2195,10 @@ function renderCall(next) {
       }
     }
     layoutStreams();
-    if (focused.id !== watchedStreamId) {
-      watchedStreamId = focused.id;
-      send("call_watch_screen", { id: focused.id });
+    const nextAudioKey = watchedStreams.map((s) => s.id).sort().join(",");
+    if (nextAudioKey !== watchedStreamId) {
+      watchedStreamId = nextAudioKey;
+      send("call_watch_screens", { ids: watchedStreams.map((s) => s.id) });
     }
   } else {
     if (stageFullscreenId !== null) setStageFullscreen(null);
@@ -2168,7 +2210,7 @@ function renderCall(next) {
     }
     if (watchedStreamId !== null) {
       watchedStreamId = null;
-      send("call_watch_screen", { id: null });
+      send("call_watch_screens", { ids: [] });
     }
   }
 
@@ -2187,12 +2229,14 @@ function renderCall(next) {
   screenBtn.title = scrLbl;
   screenBtn.setAttribute("aria-label", scrLbl);
 
-  // Flicker-free unified 16:9 grid: participants + non-focused active stream preview tiles!
+  // Flicker-free unified 16:9 grid: participants + non-watched active stream preview tiles!
   const previewStreams = hasStreams
-    ? streams.filter((s) => !focused || s.streamId !== focused.streamId)
+    ? streams.filter((s) => !watchedStreamIds.includes(s.streamId))
     : [];
+  const canSplitAdd = isWatching && watchedStreams.length < 4;
   const grid = $("call-grid");
   const rosterKey = c.participants.map((p) => `${p.id}:${p.name}:${p.isSelf}`).join("|")
+    + "||" + (canSplitAdd ? "1" : "0")
     + "||" + previewStreams.map((s) => `${s.streamId}:${s.name}:${s.width}x${s.height}`).join("|");
   if (grid.dataset.key !== rosterKey) {
     grid.dataset.key = rosterKey;
@@ -2258,14 +2302,26 @@ function renderCall(next) {
       nm.textContent = s.isSelf ? `${s.name} (${tr("Вы")})` : s.name;
       meta.append(nm);
 
+      const acts = document.createElement("div");
+      acts.className = "stream-preview-actions";
       const watchBtn = document.createElement("button");
       watchBtn.type = "button";
       watchBtn.className = "stream-watch-btn";
       watchBtn.dataset.action = "watch_stream_tile";
       watchBtn.dataset.stream = s.streamId;
       watchBtn.textContent = pick("Смотреть", "Watch");
+      acts.append(watchBtn);
+      if (canSplitAdd) {
+        const addBtn = document.createElement("button");
+        addBtn.type = "button";
+        addBtn.className = "stream-add-btn";
+        addBtn.dataset.action = "watch_stream_add";
+        addBtn.dataset.stream = s.streamId;
+        addBtn.textContent = `+ ${tr("Рядом")}`;
+        acts.append(addBtn);
+      }
 
-      scrim.append(meta, watchBtn);
+      scrim.append(meta, acts);
       card.append(canvas, scrim);
       nodes.push(card);
     }
@@ -2352,6 +2408,7 @@ function renderChat(next) {
   show("chat-call-btn", !inThisCall && !srvMatch);
   show("chat-game-btn", Boolean(friend));
   show("chat-leave-group", Boolean(group));
+  renderVoiceDrawer(next, srvMatch);
 
   const typing = next.typing || [];
   show("chat-typing", typing.length > 0);
@@ -2574,6 +2631,126 @@ function renderChat(next) {
   updateScrollBottomBtn();
 }
 
+function renderVoiceDrawer(next, srvMatch) {
+  const isVoiceChan = Boolean(srvMatch && srvMatch.channel.kind === "voice");
+  const btn = $("voice-drawer-btn");
+  const drawer = $("voice-drawer");
+  if (!btn || !drawer) return;
+  btn.hidden = !isVoiceChan;
+  if (!isVoiceChan) {
+    drawer.hidden = true;
+    btn.classList.remove("is-on", "has-unread");
+    btn.setAttribute("aria-pressed", "false");
+    if (next.drawerChat) send("set_drawer_chat", { chat_id: null });
+    return;
+  }
+  const textChans = (srvMatch.server.channels || []).filter((c) => c.kind === "text");
+  const unreadSrv = textChans.reduce((n, c) => n + (c.unread || 0), 0);
+  btn.classList.toggle("is-on", voiceDrawerOpen);
+  btn.classList.toggle("has-unread", !voiceDrawerOpen && unreadSrv > 0);
+  btn.setAttribute("aria-pressed", String(voiceDrawerOpen));
+  drawer.hidden = !voiceDrawerOpen;
+  if (!voiceDrawerOpen || textChans.length === 0) return;
+
+  const validDrawer = textChans.some((c) => c.chatId === next.drawerChat);
+  if (!validDrawer) {
+    send("set_drawer_chat", { chat_id: textChans[0].chatId });
+    return;
+  }
+
+  const tabs = $("voice-drawer-tabs");
+  const tKey = JSON.stringify([next.drawerChat, textChans.map((c) => [c.chatId, c.name, c.unread])]);
+  if (tabs && tabs.dataset.key !== tKey) {
+    tabs.dataset.key = tKey;
+    tabs.replaceChildren(...textChans.map((ch) => {
+      const tb = document.createElement("button");
+      tb.type = "button";
+      tb.className = `drawer-tab${ch.chatId === next.drawerChat ? " is-active" : ""}`;
+      tb.dataset.action = "drawer_select_chat";
+      tb.dataset.id = ch.chatId;
+      const lbl = document.createElement("span");
+      lbl.textContent = `# ${ch.name}`;
+      tb.append(lbl);
+      if (ch.unread > 0 && ch.chatId !== next.drawerChat) {
+        const dot = document.createElement("span");
+        dot.className = "drawer-tab-dot";
+        tb.append(dot);
+      }
+      return tb;
+    }));
+  }
+
+  const box = $("drawer-messages");
+  const list = next.drawerMessages || [];
+  const dKey = JSON.stringify([language.value, next.drawerChat, list, avatarsKey(next.avatars)]);
+  if (!box || box.dataset.key === dKey) return;
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  box.dataset.key = dKey;
+  if (list.length === 0) {
+    const emp = document.createElement("div");
+    emp.className = "chat-empty";
+    emp.textContent = pick("Сообщений пока нет.", "No messages yet.");
+    box.replaceChildren(emp);
+    return;
+  }
+  const rows = [];
+  let prevSender = null;
+  let prevTs = 0;
+  for (const m of list) {
+    const grouped = m.sender === prevSender && Math.abs(m.ts - prevTs) < 300 && m.kind === "text";
+    prevSender = m.sender;
+    prevTs = m.ts;
+    const row = document.createElement("div");
+    row.className = `msg${grouped ? " grouped" : ""}`;
+    const gutter = document.createElement("div");
+    gutter.className = "msg-gutter";
+    if (!grouped) {
+      const av = document.createElement("span");
+      av.className = "avatar small";
+      avatar(av, m.senderName, m.sender);
+      gutter.append(av);
+    }
+    const body = document.createElement("div");
+    body.className = "msg-body";
+    if (!grouped) {
+      const meta = document.createElement("div");
+      meta.className = "msg-meta";
+      const who = document.createElement("b");
+      who.textContent = m.senderName;
+      const t = document.createElement("time");
+      t.textContent = formatTime(m.ts);
+      meta.append(who, t);
+      body.append(meta);
+    }
+    if (m.kind === "image" && m.meta) {
+      const img = document.createElement("img");
+      img.className = "msg-img";
+      img.src = `/att/${encodeURIComponent(m.meta)}`;
+      img.alt = m.body;
+      img.dataset.action = "open_lightbox";
+      img.dataset.file = m.meta;
+      body.append(img);
+    } else if (m.kind === "file" && m.meta) {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "msg-card";
+      card.dataset.action = "open_attachment";
+      card.dataset.file = m.meta;
+      card.textContent = `📎 ${m.body}`;
+      body.append(card);
+    } else {
+      const txt = document.createElement("div");
+      txt.className = "msg-text";
+      appendLinkified(txt, m.body);
+      body.append(txt);
+    }
+    row.append(gutter, body);
+    rows.push(row);
+  }
+  box.replaceChildren(...rows);
+  if (atBottom || rows.length <= 20) box.scrollTop = box.scrollHeight;
+}
+
 /* ---------------- settings ---------------- */
 
 /** Don't overwrite a control the user is interacting with: a state push can
@@ -2646,6 +2823,7 @@ function renderSettings(next) {
     fillSelect("voice-output", next.audioOutputs, next.voicePrefs.outputId);
     if ($("voice-noise").value !== next.voicePrefs.noiseMode) setIfIdle($("voice-noise"), "value", next.voicePrefs.noiseMode);
     setIfIdle($("voice-agc"), "checked", next.voicePrefs.agc !== false);
+    setIfIdle($("voice-ducking"), "checked", next.voicePrefs.ducking !== false);
     setIfIdle($("voice-aec"), "checked", Boolean(next.voicePrefs.aec));
     setIfIdle($("voice-ptt"), "checked", Boolean(next.voicePrefs.ptt));
     const gainPct = Math.round((next.voicePrefs.micGain ?? 1) * 100);
@@ -2898,8 +3076,11 @@ function pickQuickSwitcher(idx) {
   }
 }
 let screenVolPct = 100;
-/// Stream id currently watched in the big view above participants; null = unified 16:9 grid.
+/// Stream ids currently watched in the stage above participants (1 = single, 2..4 = split-view).
+let watchedStreamIds = [];
 let focusedStreamId = null;
+/// Slide-over server text chat drawer inside voice channels.
+let voiceDrawerOpen = false;
 /// Whether the bottom participant strip under the big watched stream is collapsed.
 let stripCollapsed = false;
 /// Whether the chat underneath the call stage is hidden (full-stage Discord mode, friends rail stays visible).
@@ -3221,6 +3402,7 @@ const copyFeedbackTargets = new Map([
   ["Ник скопирован", "#me-chip"],
   ["Код друга скопирован", 'button[data-action="copy_code"]'],
   ["Ссылка-приглашение скопирована", 'button[data-action="copy_server_invite"]'],
+  ["Ссылка в голосовой канал скопирована", 'button[data-action="copy_voice_invite"]'],
 ]);
 const copyFeedbackTimers = new WeakMap();
 
@@ -3434,6 +3616,50 @@ document.addEventListener("click", (e) => {
         if (srv) send("copy_server_invite", { server_id: srv.id });
         break;
       }
+      case "copy_voice_invite": {
+        const sid = b.dataset.serverId || activeServerObj(state)?.id;
+        if (sid && id) send("copy_voice_invite", { server_id: sid, channel_id: id });
+        break;
+      }
+      case "toggle_voice_drawer": {
+        const srvMatch = findServerChannel(state, state?.activeChat);
+        if (!srvMatch || srvMatch.channel.kind !== "voice") break;
+        voiceDrawerOpen = !voiceDrawerOpen;
+        const firstText = (srvMatch.server.channels || []).find((c) => c.kind === "text");
+        send("set_drawer_chat", { chat_id: voiceDrawerOpen && firstText ? firstText.chatId : null });
+        if (state) renderChat(state);
+        if (voiceDrawerOpen) setTimeout(() => $("drawer-input")?.focus(), 40);
+        requestAnimationFrame(layoutStreams);
+        setTimeout(layoutStreams, 210);
+        break;
+      }
+      case "close_voice_drawer":
+        voiceDrawerOpen = false;
+        send("set_drawer_chat", { chat_id: null });
+        if (state) renderChat(state);
+        requestAnimationFrame(layoutStreams);
+        break;
+      case "drawer_select_chat":
+        if (id) send("set_drawer_chat", { chat_id: id });
+        break;
+      case "call_host_game":
+        if (state?.call?.lobby?.isSelf) {
+          send("select_server", { server_id: null });
+          send("close_chat");
+          go("play");
+        } else {
+          send("call_host_game");
+        }
+        break;
+      case "call_join_game":
+        save();
+        send("call_join_game", { options: options() });
+        break;
+      case "open_play_from_call":
+        send("select_server", { server_id: null });
+        send("close_chat");
+        go("play");
+        break;
       case "invite_to_server": {
         const srv = activeServerObj(state);
         if (srv && id) send("invite_to_server", { server_id: srv.id, id });
@@ -3666,18 +3892,39 @@ document.addEventListener("click", (e) => {
       case "watch_stream_tile": {
         const nextStream = b.dataset.stream || null;
         const snap = captureCallStageSnapshot(nextStream);
-        focusedStreamId = nextStream;
+        watchedStreamIds = nextStream ? [nextStream] : [];
+        focusedStreamId = watchedStreamIds[0] || null;
         if (state) renderCall(state);
         layoutStreams();
         animateCallStageFromSnapshot(snap, 250);
         requestAnimationFrame(layoutStreams);
         break;
       }
+      case "watch_stream_add": {
+        const addStream = b.dataset.stream || null;
+        if (addStream && !watchedStreamIds.includes(addStream) && watchedStreamIds.length < 4) {
+          const snap = captureCallStageSnapshot(addStream);
+          watchedStreamIds = [...watchedStreamIds, addStream];
+          focusedStreamId = watchedStreamIds[0] || null;
+          if (state) renderCall(state);
+          layoutStreams();
+          animateCallStageFromSnapshot(snap, 250);
+          requestAnimationFrame(layoutStreams);
+        }
+        break;
+      }
       case "tile_unfocus": {
-        const snap = captureCallStageSnapshot(focusedStreamId);
-        focusedStreamId = null;
-        stripCollapsed = false;
+        const rem = b.dataset.stream || null;
+        const snap = captureCallStageSnapshot(rem || focusedStreamId);
+        if (rem && watchedStreamIds.length > 1) {
+          watchedStreamIds = watchedStreamIds.filter((x) => x !== rem);
+        } else {
+          watchedStreamIds = [];
+          stripCollapsed = false;
+        }
+        focusedStreamId = watchedStreamIds[0] || null;
         if (state) renderCall(state);
+        layoutStreams();
         animateCallStageFromSnapshot(snap, 235);
         break;
       }
@@ -3773,6 +4020,7 @@ document.addEventListener("click", (e) => {
           const s = state?.call?.streams?.find((x) => x.id === peerMenuId);
           if (s) {
             const snap = captureCallStageSnapshot(s.streamId);
+            watchedStreamIds = [s.streamId];
             focusedStreamId = s.streamId;
             if (state) renderCall(state);
             layoutStreams();
@@ -3822,8 +4070,9 @@ document.addEventListener("click", (e) => {
   if (liveCard && liveCard.dataset.peerId) {
     const s = state?.call?.streams?.find((x) => x.id === liveCard.dataset.peerId);
     if (s) {
-      if (focusedStreamId !== s.streamId) {
+      if (!watchedStreamIds.includes(s.streamId)) {
         const snap = captureCallStageSnapshot(s.streamId);
+        watchedStreamIds = [s.streamId];
         focusedStreamId = s.streamId;
         if (state) renderCall(state);
         layoutStreams();
@@ -4130,12 +4379,13 @@ document.addEventListener("keydown", (e) => {
     else setStageFullscreen(null);
     return;
   }
-  if (!focusedStreamId) return;
+  if (watchedStreamIds.length === 0) return;
   if (fsZoom > 1.01) {
     setFsZoom(1);
     return;
   }
-  const snap = captureCallStageSnapshot(focusedStreamId);
+  const snap = captureCallStageSnapshot(watchedStreamIds[0]);
+  watchedStreamIds = [];
   focusedStreamId = null;
   if (state) renderCall(state);
   animateCallStageFromSnapshot(snap, 235);
@@ -4563,6 +4813,7 @@ function pushVoicePrefs() {
       outputId: $("voice-output").value,
       noiseMode: $("voice-noise").value,
       agc: $("voice-agc").checked,
+      ducking: $("voice-ducking").checked,
       aec: $("voice-aec").checked,
       ptt: $("voice-ptt").checked,
       micGain: gainPct / 100,
@@ -4571,12 +4822,21 @@ function pushVoicePrefs() {
     },
   });
 }
-for (const id of ["voice-input", "voice-output", "voice-noise", "voice-agc", "voice-aec", "voice-ptt", "voice-auto-sens"]) {
+for (const id of ["voice-input", "voice-output", "voice-noise", "voice-agc", "voice-ducking", "voice-aec", "voice-ptt", "voice-auto-sens"]) {
   $(id).addEventListener("change", pushVoicePrefs);
 }
 for (const id of ["voice-gain", "voice-sens"]) {
   $(id).addEventListener("input", pushVoicePrefs);
 }
+
+$("drawer-composer")?.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const body = $("drawer-input").value.trim();
+  if (!body || !state?.drawerChat) return;
+  if ([...body].length > 4000) return toast(tr("Сообщение слишком длинное."));
+  $("drawer-input").value = "";
+  send("send_message", { chat_id: state.drawerChat, body, reply_to: null });
+});
 
 $("chat-composer").addEventListener("submit", (e) => {
   e.preventDefault();

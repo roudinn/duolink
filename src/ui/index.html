@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>DuoLink</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.59">
-  <script src="/i18n.js?v=1.16.59" defer></script>
-  <script src="/sounds.js?v=1.16.59" defer></script>
-  <script src="/app.js?v=1.16.59" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.60">
+  <script src="/i18n.js?v=1.16.60" defer></script>
+  <script src="/sounds.js?v=1.16.60" defer></script>
+  <script src="/app.js?v=1.16.60" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -215,58 +215,85 @@
             <button type="button" id="chat-call-btn" class="btn small primary chat-cta" data-action="chat_call" title="Позвонить"><svg aria-hidden="true"><use href="#i-phone"/></svg><span>Позвонить</span></button>
             <button type="button" id="chat-game-btn" class="btn small chat-cta" data-action="chat_invite_game" title="Позвать в игру"><svg aria-hidden="true"><use href="#i-gamepad"/></svg><span>Играть</span></button>
             <button type="button" id="chat-leave-group" class="round" data-action="chat_leave_group" title="Выйти из группы" aria-label="Выйти из группы" hidden><svg aria-hidden="true"><use href="#i-logout"/></svg></button>
+            <button type="button" id="voice-drawer-btn" class="round voice-drawer-btn" data-action="toggle_voice_drawer" title="Открыть чат сервера" aria-label="Открыть чат сервера" aria-pressed="false" hidden><svg aria-hidden="true"><use href="#i-chat"/></svg></button>
           </div>
         </header>
 
-        <div id="call-stage" class="call-stage" hidden>
-          <button type="button" id="call-add-peer" class="round stage-corner-btn stage-corner-tl" data-action="open_add_to_call" title="Добавить друга в звонок" aria-label="Добавить друга в звонок"><svg aria-hidden="true"><use href="#i-user-plus"/></svg></button>
-          <div id="stage-note" class="stage-note" hidden>
-            <span class="dot live"></span>
-            <span>Вы показываете экран</span>
-            <button type="button" class="btn small" data-action="tile_show_preview">Показать</button>
-          </div>
-          <div id="screen-grid" class="screen-grid" hidden></div>
-          <div id="call-strip-wrap" class="call-strip-wrap">
-            <button type="button" id="toggle-strip-btn" class="strip-toggle" data-action="toggle_participants_strip" title="Скрыть участников" aria-label="Скрыть участников" hidden>
-              <svg aria-hidden="true"><use href="#i-chevron-down"/></svg>
-            </button>
-            <div id="call-grid" class="call-grid"></div>
-          </div>
-          <div class="call-controls">
-            <div class="call-controls-pill">
-              <button type="button" id="call-mute" class="round" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
-              <button type="button" id="call-deafen" class="round" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
-              <button type="button" id="call-screen" class="round" data-action="open_screen_picker" title="Демонстрация экрана" aria-label="Демонстрация экрана"><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
+        <div class="chat-body-split">
+          <div class="chat-primary">
+            <div id="call-stage" class="call-stage" hidden>
+              <button type="button" id="call-add-peer" class="round stage-corner-btn stage-corner-tl" data-action="open_add_to_call" title="Добавить друга в звонок" aria-label="Добавить друга в звонок"><svg aria-hidden="true"><use href="#i-user-plus"/></svg></button>
+              <div id="call-lobby-banner" class="call-lobby-banner" hidden>
+                <span class="call-lobby-ico" aria-hidden="true"><svg aria-hidden="true"><use href="#i-gamepad"/></svg></span>
+                <span id="call-lobby-text" class="call-lobby-text"></span>
+                <div class="call-lobby-actions">
+                  <button type="button" id="call-lobby-join" class="btn small primary" data-action="call_join_game" hidden>Подключиться</button>
+                  <button type="button" id="call-lobby-open" class="btn small" data-action="open_play_from_call" hidden>Открыть</button>
+                  <button type="button" id="call-lobby-stop" class="btn small danger-btn" data-action="host_stop" hidden>Завершить</button>
+                </div>
+              </div>
+              <div id="stage-note" class="stage-note" hidden>
+                <span class="dot live"></span>
+                <span>Вы показываете экран</span>
+                <button type="button" class="btn small" data-action="tile_show_preview">Показать</button>
+              </div>
+              <div id="screen-grid" class="screen-grid" hidden></div>
+              <div id="call-strip-wrap" class="call-strip-wrap">
+                <button type="button" id="toggle-strip-btn" class="strip-toggle" data-action="toggle_participants_strip" title="Скрыть участников" aria-label="Скрыть участников" hidden>
+                  <svg aria-hidden="true"><use href="#i-chevron-down"/></svg>
+                </button>
+                <div id="call-grid" class="call-grid"></div>
+              </div>
+              <div class="call-controls">
+                <div class="call-controls-pill">
+                  <button type="button" id="call-mute" class="round" data-action="call_toggle_mute" title="Микрофон" aria-label="Микрофон"><svg aria-hidden="true"><use href="#i-mic"/></svg></button>
+                  <button type="button" id="call-deafen" class="round" data-action="call_toggle_deafen" title="Звук" aria-label="Звук"><svg aria-hidden="true"><use href="#i-headset"/></svg></button>
+                  <button type="button" id="call-screen" class="round" data-action="open_screen_picker" title="Демонстрация экрана" aria-label="Демонстрация экрана"><svg aria-hidden="true"><use href="#i-screen"/></svg></button>
+                  <button type="button" id="call-coop" class="round" data-action="call_host_game" title="Запустить игру для канала" aria-label="Запустить игру для канала"><svg aria-hidden="true"><use href="#i-gamepad"/></svg></button>
+                </div>
+                <button type="button" class="round call-hangup-btn" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
+              </div>
+              <button type="button" id="call-toggle-chat" class="round stage-corner-btn stage-corner-br" data-action="call_toggle_chat" title="Развернуть зону звонка" aria-label="Развернуть зону звонка"><svg aria-hidden="true"><use href="#i-expand"/></svg></button>
+              <div id="call-resizer" class="call-resizer" title="Потяните, чтобы изменить размер области звонка"><span></span></div>
             </div>
-            <button type="button" class="round call-hangup-btn" data-action="call_leave" title="Завершить звонок" aria-label="Завершить звонок"><svg aria-hidden="true"><use href="#i-hangup"/></svg></button>
-          </div>
-          <button type="button" id="call-toggle-chat" class="round stage-corner-btn stage-corner-br" data-action="call_toggle_chat" title="Развернуть зону звонка" aria-label="Развернуть зону звонка"><svg aria-hidden="true"><use href="#i-expand"/></svg></button>
-          <div id="call-resizer" class="call-resizer" title="Потяните, чтобы изменить размер области звонка"><span></span></div>
-        </div>
 
-        <div class="chat-messages-wrap">
-          <div id="chat-messages" class="chat-messages"></div>
-          <button type="button" id="chat-scroll-bottom" class="scroll-bottom-btn" data-action="scroll_chat_bottom" title="К последним сообщениям" aria-label="Вниз" aria-hidden="true" tabindex="-1">
-            <svg aria-hidden="true"><use href="#i-arrow-down"/></svg>
-          </button>
-        </div>
-        <div id="chat-typing" class="chat-typing" hidden></div>
-
-        <div id="composer-banner-wrap" class="collapse-wrap collapse-from-bottom" inert>
-          <div class="collapse-inner">
-            <div id="composer-banner" class="composer-banner">
-              <span id="composer-banner-text" class="composer-banner-text"></span>
-              <button type="button" class="round small" data-action="cancel_composer_mode" title="Отмена" aria-label="Отмена"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+            <div class="chat-messages-wrap">
+              <div id="chat-messages" class="chat-messages"></div>
+              <button type="button" id="chat-scroll-bottom" class="scroll-bottom-btn" data-action="scroll_chat_bottom" title="К последним сообщениям" aria-label="Вниз" aria-hidden="true" tabindex="-1">
+                <svg aria-hidden="true"><use href="#i-arrow-down"/></svg>
+              </button>
             </div>
-          </div>
-        </div>
+            <div id="chat-typing" class="chat-typing" hidden></div>
 
-        <form id="chat-composer" class="chat-composer">
-          <input id="chat-file" type="file" hidden>
-          <button type="button" class="round small" data-action="pick_file" title="Отправить файл или картинку" aria-label="Прикрепить файл"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
-          <input id="chat-input" class="chat-input" placeholder="Сообщение…" autocomplete="off" maxlength="4000">
-          <button type="submit" id="chat-send" class="round small primary-icon" title="Отправить" aria-label="Отправить"><svg aria-hidden="true"><use href="#i-send"/></svg></button>
-        </form>
+            <div id="composer-banner-wrap" class="collapse-wrap collapse-from-bottom" inert>
+              <div class="collapse-inner">
+                <div id="composer-banner" class="composer-banner">
+                  <span id="composer-banner-text" class="composer-banner-text"></span>
+                  <button type="button" class="round small" data-action="cancel_composer_mode" title="Отмена" aria-label="Отмена"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+                </div>
+              </div>
+            </div>
+
+            <form id="chat-composer" class="chat-composer">
+              <input id="chat-file" type="file" hidden>
+              <button type="button" class="round small" data-action="pick_file" title="Отправить файл или картинку" aria-label="Прикрепить файл"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
+              <input id="chat-input" class="chat-input" placeholder="Сообщение…" autocomplete="off" maxlength="4000">
+              <button type="submit" id="chat-send" class="round small primary-icon" title="Отправить" aria-label="Отправить"><svg aria-hidden="true"><use href="#i-send"/></svg></button>
+            </form>
+          </div>
+
+          <aside id="voice-drawer" class="voice-drawer" aria-label="Чат сервера" hidden>
+            <div class="voice-drawer-head">
+              <div id="voice-drawer-tabs" class="voice-drawer-tabs"></div>
+              <button type="button" class="round small" data-action="close_voice_drawer" title="Закрыть чат" aria-label="Закрыть чат"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+            </div>
+            <div id="drawer-messages" class="chat-messages drawer-messages"></div>
+            <form id="drawer-composer" class="chat-composer drawer-composer">
+              <input id="drawer-input" class="chat-input" placeholder="Сообщение…" autocomplete="off" maxlength="4000">
+              <button type="submit" class="round small primary-icon" title="Отправить" aria-label="Отправить"><svg aria-hidden="true"><use href="#i-send"/></svg></button>
+            </form>
+          </aside>
+        </div>
       </section>
 
       <!-- Play -->
@@ -603,6 +630,7 @@
             <input id="voice-sens" class="slider" type="range" min="-60" max="-10" value="-45" aria-label="Порог чувствительности">
           </div>
           <label class="row"><span class="row-text"><span class="label">Авторегулировка громкости</span><small>Выравнивает громкость речи</small></span><input id="voice-agc" type="checkbox" role="switch" checked></label>
+          <label class="row"><span class="row-text"><span class="label">Приглушать демку при речи</span><small>Делает звук трансляции тише, когда говорят</small></span><input id="voice-ducking" type="checkbox" role="switch" checked></label>
           <label class="row"><span class="row-text"><span class="label">Эхоподавление</span><small>Убирает звук колонок из микрофона</small></span><input id="voice-aec" type="checkbox" role="switch"></label>
           <label class="row"><span class="row-text"><span class="label">Push-to-Talk</span><small id="voice-ptt-hint">Клавиша: V</small></span><input id="voice-ptt" type="checkbox" role="switch"></label>
         </div>

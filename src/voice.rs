@@ -71,6 +71,9 @@ pub struct VoicePrefs {
     /// Manual gate threshold in dBFS (-60.0 .. -10.0) when `auto_sensitivity == false`.
     #[serde(default = "default_sens_db")]
     pub sensitivity_db: f32,
+    /// Softly ducks screen-share audio while anyone in the call is speaking.
+    #[serde(default = "default_true")]
+    pub ducking: bool,
 }
 
 fn default_true() -> bool {
@@ -99,6 +102,7 @@ impl Default for VoicePrefs {
             mic_gain: 1.0,
             auto_sensitivity: true,
             sensitivity_db: default_sens_db(),
+            ducking: true,
         }
     }
 }
@@ -786,9 +790,9 @@ struct VoiceState {
     screen_audio: HashMap<[u8; 32], PeerAudio>,
     peer_screen_volumes: HashMap<[u8; 32], f32>,
     screen_volume: f32,
-    /// Only play screen-share audio for the stream the user is actively watching
-    /// (Discord behavior: prevents double audio & unwanted background stream noise).
-    watched_screen: Option<[u8; 32]>,
+    /// Only play screen-share audio for the stream(s) the user is actively watching
+    /// (supports split-view multi-stream while preventing unwanted background stream noise).
+    watched_screens: HashSet<[u8; 32]>,
     far_ref: VecDeque<[f32; FRAME_10MS]>,
 }
 
@@ -816,7 +820,7 @@ impl VoiceEngine {
             screen_audio: HashMap::new(),
             peer_screen_volumes: HashMap::new(),
             screen_volume: 1.0,
-            watched_screen: None,
+            watched_screens: HashSet::new(),
             far_ref: VecDeque::with_capacity(8),
         }));
         let running = Arc::new(AtomicBool::new(true));
@@ -830,7 +834,7 @@ impl VoiceEngine {
                 return;
             }
             if is_screen {
-                if guard.watched_screen != Some(from) {
+                if !guard.watched_screens.contains(&from) {
                     return;
                 }
                 let screen_vol = guard
@@ -1001,11 +1005,24 @@ impl VoiceEngine {
     }
 
     pub fn set_watched_screen(&self, peer: Option<[u8; 32]>) {
+        let mut set = HashSet::new();
+        if let Some(p) = peer {
+            set.insert(p);
+        }
+        self.set_watched_screens(set);
+    }
+
+    pub fn set_watched_screens(&self, peers: HashSet<[u8; 32]>) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.watched_screen != peer {
-            s.watched_screen = peer;
-            for (&k, sa) in s.screen_audio.iter_mut() {
-                if Some(k) != peer {
+        if s.watched_screens != peers {
+            s.watched_screens = peers;
+            let VoiceState {
+                screen_audio,
+                watched_screens,
+                ..
+            } = &mut *s;
+            for (&k, sa) in screen_audio.iter_mut() {
+                if !watched_screens.contains(&k) {
                     sa.queue.clear();
                     sa.primed = false;
                     sa.next_seq = None;
@@ -1778,6 +1795,7 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                     continue;
                 }
 
+                let mut duck_gain = 1.0f32;
                 while running.load(Ordering::Relaxed) {
                     if state
                         .lock()
@@ -1822,14 +1840,32 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                             }
                             s.far_ref.push_back(*chunk);
                         }
-                        if !s.deafened
-                            && let Some(watched) = s.watched_screen
-                            && let Some(sa) = s.screen_audio.get_mut(&watched)
-                            && sa.pop_20ms(&mut peer_buf)
-                        {
-                            any = true;
-                            for (m, &p) in mix.iter_mut().zip(peer_buf.iter()) {
-                                *m += p;
+                        // Smart Auto-Ducking: softly lower watched stream audio while anyone
+                        // is speaking so voices stay effortlessly clear over game/video sound.
+                        let voice_energy: f32 =
+                            mix.iter().map(|v| v * v).sum::<f32>() / (FRAME_20MS as f32);
+                        let voice_speaking = voice_energy.sqrt() > 0.012
+                            || s.peer_audio.values().any(|p| p.speaking);
+                        let duck_target = if s.prefs.ducking && voice_speaking {
+                            0.42f32
+                        } else {
+                            1.0f32
+                        };
+                        let duck_alpha = if duck_target < duck_gain { 0.35 } else { 0.06 };
+                        duck_gain += (duck_target - duck_gain) * duck_alpha;
+
+                        if !s.deafened && !s.watched_screens.is_empty() {
+                            let watched_list: Vec<[u8; 32]> =
+                                s.watched_screens.iter().copied().collect();
+                            for watched in watched_list {
+                                if let Some(sa) = s.screen_audio.get_mut(&watched)
+                                    && sa.pop_20ms(&mut peer_buf)
+                                {
+                                    any = true;
+                                    for (m, &p) in mix.iter_mut().zip(peer_buf.iter()) {
+                                        *m += p * duck_gain;
+                                    }
+                                }
                             }
                         }
                     }

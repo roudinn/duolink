@@ -474,6 +474,146 @@ pub fn inbox_topic(key: &[u8; 32]) -> String {
     topic("inbox", key)
 }
 
+/* ----------------------------------------------------- server cloud sync */
+
+const SERVER_CLOUD_PREFIX: &str = "DLS1:";
+const SERVER_CLOUD_AAD: &[u8] = b"duolink/server-cloud/v1";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ServerCloudEvent {
+    Snapshot {
+        server_id: String,
+        name: String,
+        owner: String,
+        rev: u64,
+        channels: Vec<crate::chat::ServerChannel>,
+        members: Vec<crate::chat::ServerMember>,
+        at: u64,
+    },
+    Join {
+        server_id: String,
+        pubkey: String,
+        name: String,
+        at: u64,
+    },
+    Leave {
+        server_id: String,
+        pubkey: String,
+        at: u64,
+    },
+    Kick {
+        server_id: String,
+        target: String,
+        by: String,
+        at: u64,
+    },
+    Msg {
+        server_id: String,
+        channel_id: String,
+        id: String,
+        sender_pubkey: String,
+        sender_name: String,
+        body: String,
+        at: u64,
+        #[serde(default)]
+        reply_to: Option<String>,
+    },
+}
+
+pub fn server_cloud_topic(server_key: &[u8; 32]) -> String {
+    topic("server", server_key)
+}
+
+fn server_cloud_cipher(server_key: &[u8; 32]) -> LessSafeKey {
+    let k = digest(SERVER_CLOUD_AAD, server_key);
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &k).unwrap())
+}
+
+pub fn seal_server_event(server_key: &[u8; 32], ev: &ServerCloudEvent) -> Result<String> {
+    let cipher = server_cloud_cipher(server_key);
+    let mut body = serde_json::to_vec(ev)?;
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    cipher
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(SERVER_CLOUD_AAD),
+            &mut body,
+        )
+        .map_err(|_| anyhow::anyhow!("seal failed"))?;
+    let mut raw = Vec::with_capacity(12 + body.len());
+    raw.extend_from_slice(&nonce);
+    raw.extend_from_slice(&body);
+    Ok(format!("{SERVER_CLOUD_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw)))
+}
+
+pub fn open_server_event(server_key: &[u8; 32], text: &str) -> Option<ServerCloudEvent> {
+    let payload = text.trim().strip_prefix(SERVER_CLOUD_PREFIX)?;
+    let mut raw = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    if raw.len() <= 12 + 16 {
+        return None;
+    }
+    let nonce: [u8; 12] = raw[..12].try_into().ok()?;
+    let cipher = server_cloud_cipher(server_key);
+    let plain = cipher
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(SERVER_CLOUD_AAD),
+            &mut raw[12..],
+        )
+        .ok()?;
+    serde_json::from_slice(plain).ok()
+}
+
+/// Publishes one E2E-encrypted server event to the shared zero-cost server topic
+/// (replicated across public ntfy mirrors, plus optional `DUOLINK_SYNC_URL` Cloudflare Worker).
+pub fn publish_server_event(server_key: &[u8; 32], ev: &ServerCloudEvent) {
+    let Ok(envelope) = seal_server_event(server_key, ev) else {
+        return;
+    };
+    if envelope.len() > 3800 {
+        return;
+    }
+    let t = server_cloud_topic(server_key);
+    thread::spawn(move || {
+        let _ = post(&t, &envelope);
+        if let Ok(base) = std::env::var("DUOLINK_SYNC_URL") {
+            let base = base.trim().trim_end_matches('/').to_owned();
+            if base.starts_with("https://") {
+                let _ = crate::infra::post_custom(&base, &t, &envelope, "6");
+            }
+        }
+    });
+}
+
+/// Fetches and decrypts all recent E2E-encrypted events for a server from free public mirrors
+/// (and optional `DUOLINK_SYNC_URL` Cloudflare Worker). Safe to call off the UI thread.
+pub fn fetch_server_events(server_key: &[u8; 32]) -> Result<Vec<(u64, ServerCloudEvent)>> {
+    let t = server_cloud_topic(server_key);
+    let mut raw_events = infra::history(&t, "10").unwrap_or_default();
+    if let Ok(base) = std::env::var("DUOLINK_SYNC_URL") {
+        let base = base.trim().trim_end_matches('/').to_owned();
+        if base.starts_with("https://")
+            && let Ok(mut extra) = crate::infra::history_custom(&base, &t, "8")
+        {
+            raw_events.append(&mut extra);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for ev in raw_events {
+        if !seen.insert(ev.message.clone()) {
+            continue;
+        }
+        if let Some(decoded) = open_server_event(server_key, &ev.message) {
+            out.push((ev.time, decoded));
+        }
+    }
+    out.sort_by_key(|(ts, _)| *ts);
+    Ok(out)
+}
+
 /// Decodes a base64url public key from storage.
 pub fn parse_public(text: &str) -> Option<[u8; 32]> {
     let bytes = URL_SAFE_NO_PAD.decode(text.trim()).ok()?;
@@ -989,6 +1129,23 @@ mod tests {
         let reloaded = Outbox::load(dir.path());
         assert_eq!(reloaded.entries.len(), 1);
         assert_eq!(reloaded.entries[0].envelope, "fresh");
+    }
+
+    #[test]
+    fn server_cloud_seal_open_roundtrip() {
+        let key = [42u8; 32];
+        let wrong_key = [43u8; 32];
+        let ev = ServerCloudEvent::Join {
+            server_id: "srv123".into(),
+            pubkey: URL_SAFE_NO_PAD.encode([7u8; 32]),
+            name: "roud".into(),
+            at: 123456,
+        };
+        let env = seal_server_event(&key, &ev).unwrap();
+        assert!(env.starts_with("DLS1:"));
+        assert_eq!(open_server_event(&key, &env), Some(ev));
+        assert!(open_server_event(&wrong_key, &env).is_none());
+        assert!(open_server_event(&key, "garbage").is_none());
     }
 
     /// Two identities: directory lookup and friend requests through the VPS.

@@ -433,6 +433,15 @@ const EN = Object.freeze({
   "Неверный код или ссылка сервера.": "Invalid server invite code or link.",
   "Название сервера обновлено.": "Server name updated.",
   "На сервере должен остаться хотя бы один текстовый канал.": "A server must have at least one text channel.",
+  "Ссылка в голосовой канал скопирована": "Voice channel link copied",
+  "Приглушать демку при речи": "Auto-duck stream on speech",
+  "Делает звук трансляции тише, когда говорят": "Softly lowers stream audio while someone speaks",
+  "Открыть чат сервера": "Open server chat",
+  "Закрыть чат": "Close chat",
+  "Чат сервера": "Server chat",
+  "Запустить игру для канала": "Start co-op game for channel",
+  "Завершить": "End",
+  "Рядом": "Side-by-side",
 });
 
 const language = document.getElementById("language");
