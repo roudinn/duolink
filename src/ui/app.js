@@ -710,17 +710,31 @@ function canAnimate() {
   return !reduceMotion.matches && document.visibilityState === "visible";
 }
 
-function runAnim(el, keyframes, options) {
-  if (!el || !el.animate) return null;
+function cancelAnims(el) {
+  if (!el) return;
   const prev = activeAnims.get(el);
   if (prev) {
     try { prev.cancel(); } catch {}
     activeAnims.delete(el);
   }
+  if (typeof el.getAnimations === "function") {
+    for (const a of el.getAnimations()) {
+      if (a.effect?.target === el) {
+        try { a.cancel(); } catch {}
+      }
+    }
+  }
+}
+
+function runAnim(el, keyframes, options) {
+  if (!el || !el.animate) return null;
+  cancelAnims(el);
   const anim = el.animate(keyframes, options);
   activeAnims.set(el, anim);
   anim.addEventListener("finish", () => {
-    if (activeAnims.get(el) === anim) activeAnims.delete(el);
+    // Keep fill:"forwards" animations tracked until explicitly cancelled so callers
+    // (closeDialogAnimated, closeMenuAnimated) never leave a stuck opacity:0 layer behind.
+    if (options?.fill !== "forwards" && activeAnims.get(el) === anim) activeAnims.delete(el);
   });
   anim.addEventListener("cancel", () => {
     if (activeAnims.get(el) === anim) activeAnims.delete(el);
@@ -890,6 +904,7 @@ function openDialogFrom(dlg, triggerEl = null) {
   }
   dlg.dataset.closing = "";
   dlg.classList.remove("is-closing");
+  cancelAnims(dlg);
   dlg._originEl = triggerEl || dlg._originEl || null;
   if (!dlg.open) dlg.showModal();
   if (document.activeElement && dlg.contains(document.activeElement) && document.activeElement.matches('[data-action^="close_"]')) {
@@ -926,9 +941,8 @@ function closeDialogAnimated(dlg) {
     if (dlg.dataset.closing !== "1") return;
     dlg.dataset.closing = "";
     dlg.classList.remove("is-closing", "is-open");
-    const prev = activeAnims.get(dlg);
-    if (prev) { try { prev.cancel(); } catch {} }
     if (dlg.open) dlg.close();
+    cancelAnims(dlg);
   };
   const anim = runAnim(dlg, [
     { opacity: 1, transform: "none" },
@@ -962,9 +976,8 @@ function closeMenuAnimated(menu) {
     if (menu.dataset.closing !== "1") return;
     menu.dataset.closing = "";
     menu.style.pointerEvents = "";
-    const prev = activeAnims.get(menu);
-    if (prev) { try { prev.cancel(); } catch {} }
     menu.hidden = true;
+    cancelAnims(menu);
   };
   anim?.addEventListener("finish", done);
   setTimeout(done, 150);
