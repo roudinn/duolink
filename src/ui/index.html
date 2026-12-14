@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>Lineup</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.72">
-  <script src="/i18n.js?v=1.16.72" defer></script>
-  <script src="/sounds.js?v=1.16.72" defer></script>
-  <script src="/app.js?v=1.16.72" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.73">
+  <script src="/i18n.js?v=1.16.73" defer></script>
+  <script src="/sounds.js?v=1.16.73" defer></script>
+  <script src="/app.js?v=1.16.73" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -61,10 +61,12 @@
     <symbol id="i-crown" viewBox="0 0 24 24"><path d="m3 18 2-10 4.5 4L12 6l2.5 6L19 8l2 10z"/></symbol>
     <symbol id="i-cam" viewBox="0 0 24 24"><rect x="2.5" y="6.5" width="13.5" height="11" rx="2.5"/><path d="m16 10.5 5.5-3v9l-5.5-3"/></symbol>
     <symbol id="i-cam-off" viewBox="0 0 24 24"><g mask="url(#m-slash)"><rect x="2.5" y="6.5" width="13.5" height="11" rx="2.5"/><path d="m16 10.5 5.5-3v9l-5.5-3"/></g><path d="M3 21 21 3"/></symbol>
+    <symbol id="i-lineup" viewBox="0 0 64 64"><path fill="currentColor" stroke="none" fill-rule="evenodd" d="M13.8 11.4C12.5 10.2 10.4 11.1 10.7 12.9L12.6 26.2C11.6 28.9 11.1 31.8 11.1 35.2V40.2C11.1 49.4 19.6 55.2 32 55.2C44.4 55.2 52.9 49.4 52.9 40.2V35.2C52.9 31.8 52.4 28.9 51.4 26.2L53.3 12.9C53.6 11.1 51.5 10.2 50.2 11.4L40.8 19.2C38 18.4 35.1 18 32 18C28.9 18 26 18.4 23.2 19.2ZM17.2 33.6C17.2 32.4 18.3 31.6 19.5 31.9L28.4 34.4C29.4 34.7 30 35.5 30 36.6V39.2C30 40.7 28.8 41.8 27.3 41.8H20.6C18.7 41.8 17.2 40.3 17.2 38.4ZM46.8 33.6C46.8 32.4 45.7 31.6 44.5 31.9L35.6 34.4C34.6 34.7 34 35.5 34 36.6V39.2C34 40.7 35.2 41.8 36.7 41.8H43.4C45.3 41.8 46.8 40.3 46.8 38.4Z"/><path fill="currentColor" stroke="none" d="M8.5 30C4.8 30.9 2.8 33.6 2.8 37.3V40.5C2.8 44.1 4.9 46.8 8.6 47.6C8.4 45.2 8.3 42.8 8.3 40.2V35.2C8.3 33.4 8.4 31.6 8.5 30Z"/><path fill="currentColor" stroke="none" d="M55.5 30C59.2 30.9 61.2 33.6 61.2 37.3V40.5C61.2 44.1 59.1 46.8 55.4 47.6C55.6 45.2 55.7 42.8 55.7 40.2V35.2C55.7 33.4 55.6 31.6 55.5 30Z"/></symbol>
   </svg>
 
   <div id="titlebar" class="titlebar">
     <div id="titlebar-drag" class="titlebar-drag">
+      <svg class="titlebar-logo" aria-hidden="true"><use href="#i-lineup"/></svg>
       <span class="titlebar-title">Lineup</span>
     </div>
     <div class="titlebar-controls">
@@ -98,7 +100,7 @@
         <span class="server-rail-pill" aria-hidden="true"></span>
         <span class="server-icon-anchor">
           <button type="button" id="rail-home-btn" class="server-icon-btn is-home is-active" data-action="select_server" data-id="" title="Личные сообщения и игра" aria-label="Личные сообщения и игра">
-            <svg aria-hidden="true"><use href="#i-chat"/></svg>
+            <svg aria-hidden="true"><use href="#i-lineup"/></svg>
           </button>
           <span id="rail-home-badge" class="srv-unread-badge" hidden></span>
         </span>
