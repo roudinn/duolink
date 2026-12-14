@@ -729,6 +729,7 @@ struct PeerCallState {
     deafened: bool,
     sharing: bool,
     last_join_ack: Instant,
+    last_seen: Instant,
 }
 
 struct ActiveCall {
@@ -754,6 +755,7 @@ struct ActiveCall {
     remote_lobby: Option<([u8; 32], String, String)>,
     started_at: Instant,
     last_retry: Instant,
+    last_call_hb: Instant,
 }
 
 #[derive(Clone, Serialize)]
@@ -1953,11 +1955,11 @@ impl App {
             if peer == self.identity.public {
                 continue;
             }
-            let sent_p2p = self
-                .mesh
-                .as_ref()
-                .is_some_and(|m| m.send_packet(peer, packet.clone()));
-            if !sent_p2p && let Some(msg) = &invite_msg {
+            let direct = self.mesh.as_ref().is_some_and(|m| m.is_direct(&peer));
+            if let Some(m) = &self.mesh {
+                m.send_packet(peer, packet.clone());
+            }
+            if !direct && let Some(msg) = &invite_msg {
                 self.tell(&peer, msg);
             }
         }
@@ -2284,8 +2286,8 @@ impl App {
             return;
         }
         let Some(mesh) = &self.mesh else { return };
-        if mesh.is_online(&peer) {
-            // Connected: forget past attempts so a later disconnect knocks at once.
+        if mesh.is_direct(&peer) {
+            // Directly connected over QUIC: forget past attempts so a later disconnect knocks at once.
             self.last_knock.remove(&peer);
             return;
         }
@@ -2476,6 +2478,7 @@ impl App {
             remote_lobby: None,
             started_at: now,
             last_retry: now,
+            last_call_hb: now,
         });
         if is_voice_channel {
             self.broadcast_voice_presence();
@@ -3780,7 +3783,8 @@ impl App {
                     let recipients = self.chat_recipients(&chat_id);
                     let mut any_server_offline = false;
                     for peer in recipients {
-                        let sent_p2p = self.mesh.as_ref().is_some_and(|m| {
+                        let direct = self.mesh.as_ref().is_some_and(|m| m.is_direct(&peer));
+                        if let Some(m) = &self.mesh {
                             m.send_packet(
                                 peer,
                                 MeshPacket::Chat {
@@ -3790,12 +3794,12 @@ impl App {
                                     ts,
                                     reply_to: reply_clean.clone(),
                                 },
-                            )
-                        });
-                        if !sent_p2p {
+                            );
+                        }
+                        // Always persist to D1 mailbox / server cloud whenever there is no confirmed
+                        // direct QUIC link, so offline peers NEVER lose messages even if Cloud WS is open.
+                        if !direct {
                             if parse_server_chat_id(&chat_id).is_some() {
-                                // Publish 1 single encrypted event to the shared server cloud topic
-                                // below instead of burning N separate mailbox posts.
                                 any_server_offline = true;
                             } else if let Some(gid) = chat_id.strip_prefix("grp:") {
                                 self.tell(
@@ -3852,7 +3856,8 @@ impl App {
                         .unwrap_or(false)
                 {
                     for peer in self.chat_recipients(&chat_id) {
-                        let sent_p2p = self.mesh.as_ref().is_some_and(|m| {
+                        let direct = self.mesh.as_ref().is_some_and(|m| m.is_direct(&peer));
+                        if let Some(m) = &self.mesh {
                             m.send_packet(
                                 peer,
                                 MeshPacket::ChatEdit {
@@ -3860,9 +3865,9 @@ impl App {
                                     chat_id: chat_id.clone(),
                                     body: body.clone(),
                                 },
-                            )
-                        });
-                        if !sent_p2p {
+                            );
+                        }
+                        if !direct {
                             self.tell(
                                 &peer,
                                 &Message::ChatEdit {
@@ -3881,16 +3886,17 @@ impl App {
                 let my_id = friends::short_id(&self.identity.public);
                 if self.chat.delete_message(&chat_id, &id, &my_id).unwrap_or(false) {
                     for peer in self.chat_recipients(&chat_id) {
-                        let sent_p2p = self.mesh.as_ref().is_some_and(|m| {
+                        let direct = self.mesh.as_ref().is_some_and(|m| m.is_direct(&peer));
+                        if let Some(m) = &self.mesh {
                             m.send_packet(
                                 peer,
                                 MeshPacket::ChatDelete {
                                     id: id.clone(),
                                     chat_id: chat_id.clone(),
                                 },
-                            )
-                        });
-                        if !sent_p2p {
+                            );
+                        }
+                        if !direct {
                             self.tell(
                                 &peer,
                                 &Message::ChatDelete {
@@ -3911,7 +3917,8 @@ impl App {
                     && let Ok(on) = self.chat.toggle_reaction(&chat_id, &id, &my_id, &emoji)
                 {
                     for peer in self.chat_recipients(&chat_id) {
-                        let sent_p2p = self.mesh.as_ref().is_some_and(|m| {
+                        let direct = self.mesh.as_ref().is_some_and(|m| m.is_direct(&peer));
+                        if let Some(m) = &self.mesh {
                             m.send_packet(
                                 peer,
                                 MeshPacket::ChatReact {
@@ -3920,9 +3927,9 @@ impl App {
                                     emoji: emoji.clone(),
                                     on,
                                 },
-                            )
-                        });
-                        if !sent_p2p {
+                            );
+                        }
+                        if !direct {
                             self.tell(
                                 &peer,
                                 &Message::ChatReact {
@@ -3977,17 +3984,18 @@ impl App {
                         let mut delivered = 0usize;
                         for peer in self.chat_recipients(&chat_id) {
                             if self.mesh.as_ref().is_some_and(|m| {
-                                m.send_packet(
-                                    peer,
-                                    MeshPacket::File {
-                                        id: id.clone(),
-                                        chat_id: chat_id.clone(),
-                                        name: name.clone(),
-                                        mime: mime.clone(),
-                                        ts,
-                                        data_b64: data_b64.clone(),
-                                    },
-                                )
+                                m.is_online(&peer)
+                                    && m.send_packet(
+                                        peer,
+                                        MeshPacket::File {
+                                            id: id.clone(),
+                                            chat_id: chat_id.clone(),
+                                            name: name.clone(),
+                                            mime: mime.clone(),
+                                            ts,
+                                            data_b64: data_b64.clone(),
+                                        },
+                                    )
                             }) {
                                 delivered += 1;
                             }
@@ -5540,28 +5548,46 @@ impl App {
                         friends_dirty = true;
                         structural = true;
                         self.p2p_avatar_peers.remove(&peer);
-                        self.voice_presence.retain(|(_, pk), _| *pk != peer);
-                        let dm = dm_chat_id(&peer);
-                        self.remote_active_calls.remove(&dm);
-                        if self.incoming_call.as_ref().is_some_and(|ic| ic.chat_id == dm) {
-                            self.incoming_call = None;
+                        let has_relay = mesh.has_relay_path(&peer);
+                        if !has_relay {
+                            self.voice_presence.retain(|(_, pk), _| *pk != peer);
+                            let dm = dm_chat_id(&peer);
+                            self.remote_active_calls.remove(&dm);
+                            if self.incoming_call.as_ref().is_some_and(|ic| ic.chat_id == dm) {
+                                self.incoming_call = None;
+                            }
                         }
+                        let mut reknock_call: Option<(String, String)> = None;
                         if let Some(call) = self.active_call.as_mut() {
-                            if call.peers.remove(&peer).is_some() {
+                            if has_relay && call.peers.contains_key(&peer) {
+                                // Direct QUIC hiccupped while a relay path is available: keep peer in
+                                // the call seamlessly, re-handshake over relay, and try upgrading back to P2P!
+                                mesh.send_packet(
+                                    peer,
+                                    MeshPacket::CallJoin {
+                                        call_id: call.call_id.clone(),
+                                        chat_id: call.chat_id.clone(),
+                                    },
+                                );
+                                reknock_call = Some((call.call_id.clone(), call.chat_id.clone()));
+                            } else if call.peers.remove(&peer).is_some() {
                                 let list: Vec<[u8; 32]> = call.peers.keys().copied().collect();
                                 call.voice.set_peers(list.clone());
                                 if let Some(s) = &call.sharer {
                                     s.set_viewers(list);
                                 }
-                            }
-                            if call.remote_lobby.as_ref().is_some_and(|(hk, _, _)| *hk == peer) {
-                                call.remote_lobby = None;
+                                if call.remote_lobby.as_ref().is_some_and(|(hk, _, _)| *hk == peer) {
+                                    call.remote_lobby = None;
+                                }
                             }
                             if call.streams.remove(&peer).is_some()
                                 && let Some(bridge) = &self.screen_bridge
                             {
                                 bridge.remove_stream(stream_id_for(&peer));
                             }
+                        }
+                        if let Some((cid, chat_id)) = reknock_call {
+                            self.knock_peer_urgent(peer, Some(cid), Some(chat_id), false);
                         }
                     }
                     MeshEvent::CloudStatus(connected) => {
@@ -5859,6 +5885,7 @@ impl App {
                                     let already_sharing = call.streams.contains_key(&from);
                                     call.ringing_peers.remove(&from);
                                     call.declined_peers.remove(&from);
+                                    let now_call = Instant::now();
                                     let should_ack = if is_new {
                                         call.peers.insert(
                                             from,
@@ -5866,15 +5893,19 @@ impl App {
                                                 muted: false,
                                                 deafened: false,
                                                 sharing: already_sharing,
-                                                last_join_ack: Instant::now(),
+                                                last_join_ack: now_call,
+                                                last_seen: now_call,
                                             },
                                         );
                                         true
-                                    } else if let Some(st) = call.peers.get_mut(&from)
-                                        && st.last_join_ack.elapsed() >= Duration::from_secs(2)
-                                    {
-                                        st.last_join_ack = Instant::now();
-                                        true
+                                    } else if let Some(st) = call.peers.get_mut(&from) {
+                                        st.last_seen = now_call;
+                                        if st.last_join_ack.elapsed() >= Duration::from_secs(2) {
+                                            st.last_join_ack = now_call;
+                                            true
+                                        } else {
+                                            false
+                                        }
                                     } else {
                                         false
                                     };
@@ -6054,10 +6085,14 @@ impl App {
                                     && call.call_id == call_id
                                     && let Some(p) = call.peers.get_mut(&from)
                                 {
+                                    let changed = p.muted != muted || p.deafened != deafened || p.sharing != sharing;
                                     p.muted = muted;
                                     p.deafened = deafened;
                                     p.sharing = sharing;
-                                    structural = true;
+                                    p.last_seen = Instant::now();
+                                    if changed {
+                                        structural = true;
+                                    }
                                 }
                             }
                             MeshPacket::ScreenStart { call_id, width, height, fps } => {
@@ -6392,10 +6427,10 @@ impl App {
                     }
                     continue;
                 }
-                // After 2 s of direct P2P hole-punching, also try hybrid send_packet
+                // After 1.4 s of direct P2P hole-punching, also try hybrid send_packet
                 // (1-hop Peer Relay or E2E Cloud WSS Relay) so cross-country / dual-strict-NAT
-                // calls ALWAYS connect while still trying to upgrade to direct P2P!
-                if online || elapsed >= Duration::from_secs(2) {
+                // calls ALWAYS connect on the very first 1.5s retry tick while still upgrading to P2P!
+                if online || elapsed >= Duration::from_millis(1400) {
                     if let Some(mesh) = &self.mesh {
                         mesh.send_packet(
                             peer,
@@ -6421,6 +6456,51 @@ impl App {
                         false,
                     );
                 }
+            }
+        }
+
+        // Periodic 10 s CallState heartbeat & 30 s silent-relayed-peer liveness reaper:
+        // - Keeps relayed_peers alive forever even when both sides are muted/silent.
+        // - Cleans up ghost relayed-only peers if their PC crashes without sending CallLeave.
+        if let (Some(mesh), Some(call)) = (&self.mesh, self.active_call.as_mut())
+            && call.last_call_hb.elapsed() >= Duration::from_secs(10)
+        {
+            call.last_call_hb = Instant::now();
+            let now_hb = Instant::now();
+            let hb_pkt = MeshPacket::CallState {
+                call_id: call.call_id.clone(),
+                muted: call.muted,
+                deafened: call.deafened,
+                sharing: call.sharer.is_some(),
+            };
+            let mut stale_peers = Vec::new();
+            for (&pk, st) in call.peers.iter_mut() {
+                if mesh.is_direct(&pk) || mesh.is_relayed(&pk) {
+                    st.last_seen = now_hb;
+                } else if st.last_seen.elapsed() > Duration::from_secs(30) {
+                    stale_peers.push(pk);
+                    continue;
+                }
+                mesh.send_packet(pk, hb_pkt.clone());
+            }
+            if !stale_peers.is_empty() {
+                for pk in stale_peers {
+                    call.peers.remove(&pk);
+                    if call.remote_lobby.as_ref().is_some_and(|(hk, _, _)| *hk == pk) {
+                        call.remote_lobby = None;
+                    }
+                    if call.streams.remove(&pk).is_some()
+                        && let Some(bridge) = &self.screen_bridge
+                    {
+                        bridge.remove_stream(stream_id_for(&pk));
+                    }
+                }
+                let list: Vec<[u8; 32]> = call.peers.keys().copied().collect();
+                call.voice.set_peers(list.clone());
+                if let Some(s) = &call.sharer {
+                    s.set_viewers(list);
+                }
+                structural = true;
             }
         }
 

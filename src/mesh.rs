@@ -532,6 +532,10 @@ impl PeerMesh {
         self.shared.cloud_connected.load(Ordering::Relaxed)
     }
 
+    pub fn has_relay_path(&self, peer: &[u8; 32]) -> bool {
+        self.shared.pick_relay_helper(peer).is_some() || self.is_cloud_connected()
+    }
+
     /// Connects (or disconnects if `None`) the persistent DuoLink Cloud WebSocket for
     /// 50ms push delivery + zero-knowledge E2E voice/control fallback relay.
     pub fn set_cloud_url(&self, url: Option<String>) {
@@ -667,8 +671,18 @@ impl PeerMesh {
             .map(|e| e.conn.rtt().as_secs_f64() * 1000.0)
     }
 
-    /// Closes and removes any active P2P connection to `peer` (e.g. when unfriended).
+    /// Closes and removes any active P2P connection and relay state for `peer` (e.g. when unfriended).
     pub fn disconnect(&self, peer: &[u8; 32]) {
+        self.shared
+            .relayed_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer);
+        self.shared
+            .allowed_peers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer);
         let removed = self
             .shared
             .peers
@@ -1575,13 +1589,26 @@ async fn run_cloud_ws_loop(shared: Arc<Shared>, ws_url: String) {
                 let _ = ws_write.send(WsMessage::Text(sub_txt.into())).await;
             }
 
-            let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
+            let mut ping_iv = tokio::time::interval(Duration::from_secs(15));
             ping_iv.tick().await;
+            let mut watchdog_iv = tokio::time::interval(Duration::from_secs(2));
+            watchdog_iv.tick().await;
+            let mut awaiting_pong: Option<Instant> = None;
 
             loop {
                 tokio::select! {
                     _ = ping_iv.tick() => {
+                        if awaiting_pong.is_none() {
+                            awaiting_pong = Some(Instant::now());
+                        }
                         if ws_write.send(WsMessage::Text("{\"t\":\"ping\"}".into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = watchdog_iv.tick() => {
+                        // Detect silent half-open TCP stalls (e.g. ISP DPI cut or Wi-Fi drop)
+                        // within 6 seconds instead of hanging for minutes.
+                        if awaiting_pong.is_some_and(|sent| sent.elapsed() > Duration::from_secs(6)) {
                             break;
                         }
                     }
@@ -1603,9 +1630,11 @@ async fn run_cloud_ws_loop(shared: Arc<Shared>, ws_url: String) {
                     incoming = ws_read.next() => {
                         match incoming {
                             Some(Ok(WsMessage::Binary(data))) => {
+                                awaiting_pong = None;
                                 handle_cloud_binary(&shared, &data);
                             }
                             Some(Ok(WsMessage::Text(txt))) => {
+                                awaiting_pong = None;
                                 if let Ok(ev) = serde_json::from_str::<CloudPushMsg>(txt.as_str())
                                     && ev.t == "ev"
                                     && !ev.topic.is_empty()
@@ -1619,7 +1648,11 @@ async fn run_cloud_ws_loop(shared: Arc<Shared>, ws_url: String) {
                                 }
                             }
                             Some(Ok(WsMessage::Ping(p))) => {
+                                awaiting_pong = None;
                                 let _ = ws_write.send(WsMessage::Pong(p)).await;
+                            }
+                            Some(Ok(WsMessage::Pong(_))) => {
+                                awaiting_pong = None;
                             }
                             Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
                             _ => {}
@@ -1703,6 +1736,317 @@ mod tests {
         );
         // Intermediate helper C cannot decrypt traffic between A and B.
         assert!(relay_open(&sc.to_bytes(), &pa, &sealed).is_none());
+
+        // Bit-flip tamper tests on nonce, ciphertext, and AEAD tag must all be rejected.
+        for flip_idx in [0usize, 11, 12, sealed.len() / 2, sealed.len() - 1] {
+            let mut tampered = sealed.clone();
+            tampered[flip_idx] ^= 0x01;
+            assert!(
+                relay_open(&sb.to_bytes(), &pa, &tampered).is_none(),
+                "tampered byte at {flip_idx} was not rejected"
+            );
+        }
+        // Truncated ciphertexts must be rejected cleanly without panic.
+        assert!(relay_open(&sb.to_bytes(), &pa, &sealed[..10]).is_none());
+        assert!(relay_open(&sb.to_bytes(), &pa, &[]).is_none());
+    }
+
+    #[test]
+    fn relay_blocks_unauthorized_stranger_and_nested_relay_bomb() {
+        let sa = StaticSecret::random_from_rng(OsRng);
+        let pa = PublicKey::from(&sa).to_bytes();
+        let sb = StaticSecret::random_from_rng(OsRng);
+        let pb = PublicKey::from(&sb).to_bytes();
+        let sc = StaticSecret::random_from_rng(OsRng);
+        let pc = PublicKey::from(&sc).to_bytes();
+
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let ma = PeerMesh::start(sa.to_bytes(), pa, wake.clone()).unwrap();
+        let mb = PeerMesh::start(sb.to_bytes(), pb, wake.clone()).unwrap();
+        let mc = PeerMesh::start(sc.to_bytes(), pc, wake).unwrap();
+
+        // A <-> C and B <-> C are connected, but B does NOT allow stranger A!
+        ma.set_allowed_peers([pc].into());
+        mb.set_allowed_peers([pc].into());
+        mc.set_allowed_peers([pa, pb].into());
+
+        let (addrs_c, fp_c) = mc.local_candidates();
+        ma.connect(pc, addrs_c.clone(), fp_c.clone());
+        mb.connect(pc, addrs_c, fp_c);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ma.is_direct(&pc) || !mb.is_direct(&pc) || !mc.is_direct(&pa) || !mc.is_direct(&pb) {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        ma.set_relay_helpers([(pb, vec![pc])].into());
+        let voice_leak = Arc::new(AtomicBool::new(false));
+        let v_flag = voice_leak.clone();
+        mb.set_voice_sink(Some(Arc::new(move |from, _, _, _, _| {
+            if from == pa {
+                v_flag.store(true, Ordering::Relaxed);
+            }
+        })));
+
+        // Stranger A attempts to inject chat + voice to B via mutual helper C.
+        let _ = ma.send_packet(
+            pb,
+            MeshPacket::Chat {
+                id: "evil-1".into(),
+                chat_id: "dm:x".into(),
+                body: "spam".into(),
+                ts: 1,
+                reply_to: None,
+            },
+        );
+        ma.send_voice(&[pb], 1, 1, b"evil-opus");
+        thread::sleep(Duration::from_millis(350));
+        for ev in mb.drain_events() {
+            if let MeshEvent::Packet { from, .. } = ev {
+                assert_ne!(from, pa, "unauthorized stranger packet leaked through relay");
+            }
+        }
+        assert!(!voice_leak.load(Ordering::Relaxed), "unauthorized stranger voice leaked");
+
+        // Now allow A, and verify a nested Relay inside a Relay is rejected (anti-amplification).
+        mb.set_allowed_peers([pa, pc].into());
+        let nested_inner = MeshPacket::Relay {
+            to: URL_SAFE_NO_PAD.encode(pb),
+            from: URL_SAFE_NO_PAD.encode(pa),
+            payload: "AAAA".into(),
+        };
+        let sealed = relay_seal(
+            &sa.to_bytes(),
+            &pb,
+            &serde_json::to_vec(&nested_inner).unwrap(),
+        )
+        .unwrap();
+        let outer = MeshPacket::Relay {
+            to: URL_SAFE_NO_PAD.encode(pb),
+            from: URL_SAFE_NO_PAD.encode(pa),
+            payload: URL_SAFE_NO_PAD.encode(sealed),
+        };
+        assert!(ma.send_packet(pc, outer));
+        thread::sleep(Duration::from_millis(300));
+        for ev in mb.drain_events() {
+            if let MeshEvent::Packet { packet: MeshPacket::Relay { .. }, .. } = ev {
+                panic!("nested Relay packet should have been rejected");
+            }
+        }
+    }
+
+    #[test]
+    fn relay_upgrades_to_direct_p2p_and_survives_helper_death() {
+        let sa = StaticSecret::random_from_rng(OsRng);
+        let pa = PublicKey::from(&sa).to_bytes();
+        let sb = StaticSecret::random_from_rng(OsRng);
+        let pb = PublicKey::from(&sb).to_bytes();
+        let sc = StaticSecret::random_from_rng(OsRng);
+        let pc = PublicKey::from(&sc).to_bytes();
+
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let ma = PeerMesh::start(sa.to_bytes(), pa, wake.clone()).unwrap();
+        let mb = PeerMesh::start(sb.to_bytes(), pb, wake.clone()).unwrap();
+        let mc = PeerMesh::start(sc.to_bytes(), pc, wake).unwrap();
+
+        ma.set_allowed_peers([pb, pc].into());
+        mb.set_allowed_peers([pa, pc].into());
+        mc.set_allowed_peers([pa, pb].into());
+
+        let (addrs_c, fp_c) = mc.local_candidates();
+        ma.connect(pc, addrs_c.clone(), fp_c.clone());
+        mb.connect(pc, addrs_c, fp_c);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ma.is_direct(&pc) || !mb.is_direct(&pc) || !mc.is_direct(&pa) || !mc.is_direct(&pb) {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        ma.set_relay_helpers([(pb, vec![pc])].into());
+        mb.set_relay_helpers([(pa, vec![pc])].into());
+
+        // 1. Start over 1-hop relay
+        assert!(ma.send_packet(
+            pb,
+            MeshPacket::Chat {
+                id: "m-relay".into(),
+                chat_id: "dm:ab".into(),
+                body: "via-relay".into(),
+                ts: 1,
+                reply_to: None,
+            }
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !mb.is_relayed(&pa) {
+            let _ = mb.drain_events();
+            assert!(std::time::Instant::now() < deadline, "did not enter relayed state");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // 2. Upgrade seamlessly to Direct P2P QUIC (Priority #1)
+        let (addrs_b, fp_b) = mb.local_candidates();
+        ma.connect(pb, addrs_b, fp_b);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ma.is_direct(&pb) || !mb.is_direct(&pa) {
+            assert!(std::time::Instant::now() < deadline, "did not upgrade to direct P2P");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!mb.is_relayed(&pa), "upgraded peer must switch from relayed to direct");
+
+        // 3. Kill helper C mid-call -> direct P2P A <-> B must keep working cleanly!
+        drop(mc);
+        thread::sleep(Duration::from_millis(150));
+        assert!(ma.send_packet(
+            pb,
+            MeshPacket::Chat {
+                id: "m-direct".into(),
+                chat_id: "dm:ab".into(),
+                body: "after-helper-died".into(),
+                ts: 2,
+                reply_to: None,
+            }
+        ));
+        let mut got_direct = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            for ev in mb.drain_events() {
+                if let MeshEvent::Packet {
+                    from,
+                    packet: MeshPacket::Chat { body, .. },
+                } = ev
+                    && from == pa
+                    && body == "after-helper-died"
+                {
+                    got_direct = true;
+                }
+            }
+            if got_direct {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got_direct, "direct P2P did not survive helper C death");
+    }
+
+    #[test]
+    fn cloud_ws_e2e_relay_push_and_direct_upgrade_chaos() {
+        // Spin up our standalone zero-dep cloud server on a free localhost port.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = std::process::Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/server/duolink-node/server.mjs"))
+            .env("PORT", port.to_string())
+            .env("DATA_DIR", tmp.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("node must be installed to run cloud WS chaos test");
+
+        struct KillGuard(std::process::Child);
+        impl Drop for KillGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _guard = KillGuard(server);
+        thread::sleep(Duration::from_millis(350));
+
+        let url = format!("http://127.0.0.1:{port}");
+        let sa = StaticSecret::random_from_rng(OsRng);
+        let pa = PublicKey::from(&sa).to_bytes();
+        let sb = StaticSecret::random_from_rng(OsRng);
+        let pb = PublicKey::from(&sb).to_bytes();
+
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let ma = PeerMesh::start(sa.to_bytes(), pa, wake.clone()).unwrap();
+        let mb = PeerMesh::start(sb.to_bytes(), pb, wake).unwrap();
+        ma.set_allowed_peers([pb].into());
+        mb.set_allowed_peers([pa].into());
+
+        let topic = "qa_rust_ws_push_topic_12345";
+        mb.set_cloud_topics(vec![topic.to_owned()]);
+        ma.set_cloud_url(Some(url.clone()));
+        mb.set_cloud_url(Some(url.clone()));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ma.is_cloud_connected() || !mb.is_cloud_connected() {
+            assert!(std::time::Instant::now() < deadline, "PeerMesh did not connect to Cloud WS");
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!ma.is_direct(&pb));
+
+        let voice_got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let v_clone = voice_got.clone();
+        mb.set_voice_sink(Some(Arc::new(move |from, is_screen, _hash, seq, data| {
+            if from == pa && !is_screen && seq == 99 {
+                *v_clone.lock().unwrap() = data.to_vec();
+            }
+        })));
+
+        // 1. E2E Chat + Voice over Cloud WS with ZERO direct QUIC link!
+        assert!(ma.send_packet(
+            pb,
+            MeshPacket::Chat {
+                id: "ws-1".into(),
+                chat_id: "dm:ab".into(),
+                body: "через облако".into(),
+                ts: 100,
+                reply_to: None,
+            }
+        ));
+        ma.send_voice(&[pb], 42, 99, b"cloud-opus-frame");
+
+        // 2. Live HTTP POST -> Cloud WS Push to B's subscribed topic!
+        let post_status = crate::infra::post_custom(&url, topic, "sealed-push-body", "3").unwrap();
+        assert_eq!(post_status, 200);
+
+        let (mut got_chat, mut got_push) = (false, false);
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            for ev in mb.drain_events() {
+                match ev {
+                    MeshEvent::Packet {
+                        from,
+                        packet: MeshPacket::Chat { body, .. },
+                    } if from == pa && body == "через облако" => got_chat = true,
+                    MeshEvent::CloudEvent { topic: t, message, .. }
+                        if t == topic && message == "sealed-push-body" =>
+                    {
+                        got_push = true
+                    }
+                    _ => {}
+                }
+            }
+            if got_chat && got_push && voice_got.lock().unwrap().as_slice() == b"cloud-opus-frame" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got_chat, "Cloud WS E2E chat not delivered");
+        assert!(got_push, "Cloud WS live push event not delivered");
+        assert_eq!(voice_got.lock().unwrap().as_slice(), b"cloud-opus-frame");
+        assert!(mb.is_relayed(&pa));
+
+        // 3. Upgrade to Direct P2P QUIC while Cloud WS is active
+        let (addrs_b, fp_b) = mb.local_candidates();
+        ma.connect(pb, addrs_b, fp_b);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ma.is_direct(&pb) || !mb.is_direct(&pa) {
+            assert!(std::time::Instant::now() < deadline, "did not upgrade from Cloud WS to Direct P2P");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // 4. Unfriend/disconnect clears direct, relayed, and allowed state completely
+        mb.disconnect(&pa);
+        assert!(!mb.is_direct(&pa));
+        assert!(!mb.is_relayed(&pa));
+        assert!(!mb.is_online(&pa));
     }
 
     #[test]

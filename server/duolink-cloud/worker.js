@@ -101,17 +101,25 @@ export default {
         .all();
 
       const ordered = (results || []).reverse();
-      const ndjson = ordered
-        .map((r) =>
-          JSON.stringify({
-            id: String(r.id),
-            time: r.time,
-            event: "message",
-            topic,
-            message: r.body,
-          })
-        )
-        .join("\n");
+      // Keep GET response <= 11.5 KB so ISP middleboxes that stall Cloudflare TCP at 16 KB
+      // never cut history sync short (newest messages are always preserved).
+      const MAX_GET_BYTES = 11500;
+      const picked = [];
+      let totalBytes = 0;
+      for (let i = ordered.length - 1; i >= 0; i--) {
+        const r = ordered[i];
+        const line = JSON.stringify({
+          id: String(r.id),
+          time: r.time,
+          event: "message",
+          topic,
+          message: r.body,
+        });
+        if (picked.length > 0 && totalBytes + line.length + 1 > MAX_GET_BYTES) break;
+        picked.push(line);
+        totalBytes += line.length + 1;
+      }
+      const ndjson = picked.reverse().join("\n");
 
       return new Response(ndjson ? ndjson + "\n" : "", {
         status: 200,
