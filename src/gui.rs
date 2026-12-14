@@ -7368,9 +7368,6 @@ pub fn run(hidden: bool) -> Result<()> {
         if on_screen {
             window.set_inner_size(tao::dpi::PhysicalSize::new(saved.w, saved.h));
             window.set_outer_position(PhysicalPosition::new(saved.x, saved.y));
-            if saved.maximized {
-                window.set_maximized(true);
-            }
         }
     } else if let Some(monitor) = window.current_monitor() {
         let screen = monitor.size();
@@ -7387,6 +7384,7 @@ pub fn run(hidden: bool) -> Result<()> {
         let y = screen.height.saturating_sub(size.height) / 2;
         window.set_outer_position(PhysicalPosition::new(origin.x + x as i32, origin.y + y as i32));
     }
+    window.set_maximized(true);
     let proxy = event_loop.create_proxy();
     let waker = event_loop.create_proxy();
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
