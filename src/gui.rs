@@ -328,9 +328,14 @@ enum Action {
     CallSetPreview { on: bool },
     /// Enter or leave native borderless fullscreen for the screen-share stage.
     SetFullscreen { on: bool },
+    WinMinimize,
+    WinToggleMax,
+    WinClose,
+    WinDrag,
     CallPeerVolume { id: String, volume: f32 },
     CallPeerMute { id: String, muted: bool },
     CallToggleScreen,
+    CallToggleCamera,
     CallScreenVolume { #[serde(default)] id: Option<String>, volume: f32 },
     SetVoicePrefs { prefs: VoicePrefs },
     SetHotkeys { hotkeys: HotkeyMap },
@@ -645,6 +650,8 @@ struct CallView {
     muted: bool,
     deafened: bool,
     sharing: bool,
+    camera_on: bool,
+    has_camera: bool,
     screen_url: Option<String>,
     screen_sharer: Option<String>,
     watching_id: Option<String>,
@@ -1141,6 +1148,8 @@ struct App {
     #[serde(skip)]
     thumb_gen: u64,
     #[serde(skip)]
+    has_camera: bool,
+    #[serde(skip)]
     data: PathBuf,
 }
 
@@ -1304,6 +1313,7 @@ impl App {
             session_active,
             thumb_cache,
             thumb_gen: 0,
+            has_camera: crate::screenshare::has_camera(),
             data,
         };
         if app.identity.chosen {
@@ -1858,7 +1868,9 @@ impl App {
             title: call.title.clone(),
             muted: call.muted,
             deafened: call.deafened,
-            sharing: call.sharer.is_some(),
+            sharing: call.sharer.as_ref().is_some_and(|s| !s.is_camera),
+            camera_on: call.sharer.as_ref().is_some_and(|s| s.is_camera),
+            has_camera: self.has_camera,
             screen_url,
             screen_sharer,
             watching_id,
@@ -2458,6 +2470,7 @@ impl App {
         let now = Instant::now();
         self.voice_joined_at = friends::now();
         self.last_voice_presence_hb = now;
+        self.has_camera = crate::screenshare::has_camera();
         self.active_call = Some(ActiveCall {
             call_id,
             call_hash,
@@ -2519,6 +2532,7 @@ impl App {
         let preview_self = call.preview_self;
         let viewers: Vec<[u8; 32]> = call.peers.keys().copied().collect();
         let self_sid = stream_id_for(&self.identity.public);
+        let is_camera = cfg.source_id.starts_with("camera");
         match ScreenSharer::start(mesh.clone(), bridge.clone(), call.call_hash, self_sid, cfg, viewers) {
             Ok(sharer) => {
                 let (w, h, fps) = (sharer.width, sharer.height, sharer.fps);
@@ -2550,7 +2564,8 @@ impl App {
                         );
                     }
                 }
-                toast(view, &format!("Не удалось запустить демку: {error:#}"))?;
+                let prefix = if is_camera { "Не удалось включить камеру" } else { "Не удалось запустить демку" };
+                toast(view, &format!("{prefix}: {error:#}"))?;
             }
         }
         self.broadcast_voice_presence();
@@ -3431,7 +3446,14 @@ impl App {
             self.interacted = true;
         }
         match action {
-            Action::Ready | Action::Wake | Action::Show | Action::SetFullscreen { .. } => {}
+            Action::Ready
+            | Action::Wake
+            | Action::Show
+            | Action::SetFullscreen { .. }
+            | Action::WinMinimize
+            | Action::WinToggleMax
+            | Action::WinClose
+            | Action::WinDrag => {}
             Action::SetLanguage { lang } => {
                 self.english = lang == "en";
                 if let Some(presence) = &self.presence {
@@ -4998,10 +5020,31 @@ impl App {
                 self.sync_call_view();
             }
             Action::CallToggleScreen => {
-                if self.active_call.as_ref().is_some_and(|c| c.sharer.is_some()) {
+                if self.active_call.as_ref().is_some_and(|c| c.sharer.as_ref().is_some_and(|s| !s.is_camera)) {
                     self.stop_screen_share();
                 } else {
                     self.start_screen_share(ShareConfig::default(), view)?;
+                }
+            }
+            Action::CallToggleCamera => {
+                if self.active_call.as_ref().is_some_and(|c| c.sharer.as_ref().is_some_and(|s| s.is_camera)) {
+                    self.stop_screen_share();
+                } else {
+                    self.has_camera = crate::screenshare::has_camera();
+                    if !self.has_camera {
+                        toast(view, "Камера не найдена.")?;
+                        self.sync_call_view();
+                    } else {
+                        self.start_screen_share(
+                            ShareConfig {
+                                source_id: "camera:0".into(),
+                                max_height: 720,
+                                fps: 30,
+                                audio: false,
+                            },
+                            view,
+                        )?;
+                    }
                 }
             }
             Action::CallScreenVolume { id, volume } => {
@@ -5066,6 +5109,8 @@ impl App {
                 let (ins, outs) = crate::voice::list_devices();
                 self.audio_inputs = ins;
                 self.audio_outputs = outs;
+                self.has_camera = crate::screenshare::has_camera();
+                self.sync_call_view();
             }
             Action::OpenAttachment { file } => {
                 if safe_attachment_filename(&file) {
@@ -7137,12 +7182,29 @@ pub fn run(hidden: bool) -> Result<()> {
     let event_loop = EventLoopBuilder::<Action>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("DuoLink")
+        .with_decorations(false)
         .with_theme(Some(Theme::Dark))
         .with_window_icon(Icon::from_resource(1, None).ok())
         .with_inner_size(LogicalSize::new(880.0, 580.0))
         .with_min_inner_size(LogicalSize::new(420.0, 520.0))
         .with_visible(false)
         .build(&event_loop)?;
+    // Apply native Windows 11 rounded corners + dark frame shadow on our frameless window.
+    {
+        use tao::platform::windows::WindowExtWindows;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+        let hwnd = HWND(window.hwnd() as *mut _);
+        let pref = DWMWCP_ROUND;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                std::ptr::from_ref(&pref).cast(),
+                std::mem::size_of_val(&pref) as u32,
+            );
+        }
+    }
     if let Some(saved) = load_window_bounds(&data)
         && saved.w >= 420
         && saved.h >= 520
@@ -7272,6 +7334,26 @@ pub fn run(hidden: bool) -> Result<()> {
                     app.dirty = true;
                 }
                 app.flush_ui_if_dirty(&view);
+            }
+            WindowEvent::UserEvent(Action::WinMinimize) => {
+                window.set_minimized(true);
+            }
+            WindowEvent::UserEvent(Action::WinToggleMax) => {
+                window.set_maximized(!window.is_maximized());
+            }
+            WindowEvent::UserEvent(Action::WinDrag) => {
+                let _ = window.drag_window();
+            }
+            WindowEvent::UserEvent(Action::WinClose) => {
+                if let Some(b) = last_normal_bounds {
+                    save_window_bounds(&bounds_data, b);
+                }
+                window.set_visible(false);
+                app.window_visible = false;
+                app.window_focused = false;
+                hotkey_shared.window_focused.store(false, Ordering::Relaxed);
+                set_webview_visible(&view, false);
+                memory_level(&view, true);
             }
             WindowEvent::UserEvent(Action::SetFullscreen { on }) => {
                 in_stream_fs = on;

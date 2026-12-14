@@ -668,6 +668,7 @@ pub struct ScreenSharer {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub is_camera: bool,
 }
 
 impl ScreenSharer {
@@ -776,6 +777,7 @@ impl ScreenSharer {
             None
         };
 
+        let is_camera = cfg.source_id.starts_with("camera");
         Ok(Self {
             running,
             force_keyframe,
@@ -786,6 +788,7 @@ impl ScreenSharer {
             width,
             height,
             fps,
+            is_camera,
         })
     }
 
@@ -842,7 +845,253 @@ fn resolve_window_pid(source_id: &str) -> Option<u32> {
     }
 }
 
+/// Returns true if at least one video capture device (webcam) is available on Windows.
+pub fn has_camera() -> bool {
+    use windows::Win32::{
+        Media::MediaFoundation::{
+            IMFActivate, IMFAttributes, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_VERSION, MFCreateAttributes,
+            MFEnumDeviceSources, MFShutdown, MFStartup, MFSTARTUP_NOSOCKET,
+        },
+        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+    };
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok();
+        let found = if mf_ok {
+            let mut attrs: Option<IMFAttributes> = None;
+            if MFCreateAttributes(&mut attrs, 1).is_ok()
+                && let Some(attrs) = attrs
+                && attrs
+                    .SetGUID(
+                        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+                    )
+                    .is_ok()
+            {
+                let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+                let mut count = 0u32;
+                let ok = MFEnumDeviceSources(&attrs, &mut ptr, &mut count).is_ok();
+                if !ptr.is_null() {
+                    let slice = std::slice::from_raw_parts_mut(ptr, count as usize);
+                    for slot in slice {
+                        let _ = slot.take();
+                    }
+                    CoTaskMemFree(Some(ptr as *const _));
+                }
+                ok && count > 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if mf_ok {
+            let _ = MFShutdown();
+        }
+        if com_ok {
+            CoUninitialize();
+        }
+        found
+    }
+}
+
+struct CameraCapture {
+    source: windows::Win32::Media::MediaFoundation::IMFMediaSource,
+    reader: windows::Win32::Media::MediaFoundation::IMFSourceReader,
+    width: u32,
+    height: u32,
+    stride: i32,
+    scratch: Vec<u8>,
+}
+
+impl CameraCapture {
+    /// Opens the first available webcam using Media Foundation `IMFSourceReader`
+    /// with automatic video processing (MJPEG/YUY2/NV12 -> RGB32).
+    /// Caller must have initialized COM and Media Foundation on the current thread.
+    unsafe fn open() -> Result<Self> {
+        use windows::Win32::{
+            Media::MediaFoundation::{
+                IMFActivate, IMFAttributes, IMFMediaSource, IMFSourceReader,
+                MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_MT_DEFAULT_STRIDE,
+                MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+                MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
+                MFEnumDeviceSources, MFMediaType_Video, MFVideoFormat_RGB32,
+            },
+            System::Com::CoTaskMemFree,
+        };
+
+        unsafe {
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 1).context("MFCreateAttributes")?;
+            let attrs = attrs.context("MFCreateAttributes returned null")?;
+            attrs
+                .SetGUID(
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+                )
+                .context("SetGUID VIDCAP")?;
+
+            let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count = 0u32;
+            MFEnumDeviceSources(&attrs, &mut ptr, &mut count)
+                .context("Не удалось получить список камер")?;
+
+            let mut first: Option<IMFActivate> = None;
+            if !ptr.is_null() {
+                let slice = std::slice::from_raw_parts_mut(ptr, count as usize);
+                if let Some(slot) = slice.first_mut() {
+                    first = slot.take();
+                }
+                for slot in slice.iter_mut().skip(1) {
+                    let _ = slot.take();
+                }
+                CoTaskMemFree(Some(ptr as *const _));
+            }
+            let activate = first.ok_or_else(|| anyhow!("Камера не найдена"))?;
+            let source: IMFMediaSource = activate
+                .ActivateObject()
+                .context("Камера занята другим приложением или недоступна")?;
+
+            let mut reader_attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut reader_attrs, 1).context("MFCreateAttributes reader")?;
+            let reader_attrs = reader_attrs.context("reader_attrs null")?;
+            let _ = reader_attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+
+            let reader: IMFSourceReader =
+                MFCreateSourceReaderFromMediaSource(&source, Some(&reader_attrs))
+                    .context("Не удалось открыть поток камеры")?;
+
+            let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let mt = MFCreateMediaType().context("MFCreateMediaType")?;
+            mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+            reader
+                .SetCurrentMediaType(stream_idx, None, &mt)
+                .context("Камера не поддерживает вывод видео")?;
+
+            let cur_mt = reader
+                .GetCurrentMediaType(stream_idx)
+                .context("GetCurrentMediaType")?;
+            let packed = cur_mt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or((1280u64 << 32) | 720u64);
+            let width = ((packed >> 32) as u32).max(2);
+            let height = ((packed & 0xFFFF_FFFF) as u32).max(2);
+            let stride = cur_mt
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map(|v| v as i32)
+                .unwrap_or((width as i32) * 4);
+
+            Ok(Self {
+                source,
+                reader,
+                width,
+                height,
+                stride,
+                scratch: Vec::new(),
+            })
+        }
+    }
+
+    unsafe fn grab(&mut self, nv12_buf: &mut [u8], out_w: usize, out_h: usize) -> Result<bool> {
+        use windows::Win32::Media::MediaFoundation::{
+            IMFSample, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM,
+            MF_SOURCE_READERF_ERROR,
+        };
+        unsafe {
+            let mut flags = 0u32;
+            let mut sample: Option<IMFSample> = None;
+            self.reader
+                .ReadSample(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    None,
+                    Some(&mut sample),
+                )
+                .context("Ошибка чтения кадра камеры")?;
+
+            if (flags & (MF_SOURCE_READERF_ERROR.0 as u32 | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32))
+                != 0
+            {
+                return Err(anyhow!("Камера отключена"));
+            }
+
+            let Some(sample) = sample else {
+                return Ok(false);
+            };
+            let buf = sample.ConvertToContiguousBuffer()?;
+            let mut data_ptr: *mut u8 = std::ptr::null_mut();
+            let mut cur_len = 0u32;
+            buf.Lock(&mut data_ptr, None, Some(&mut cur_len))?;
+            let res = (|| -> bool {
+                if data_ptr.is_null() {
+                    return false;
+                }
+                let abs_stride = self.stride.unsigned_abs() as usize;
+                let row_bytes = (self.width as usize) * 4;
+                if abs_stride < row_bytes {
+                    return false;
+                }
+                let needed = abs_stride * (self.height as usize);
+                if (cur_len as usize) < needed {
+                    return false;
+                }
+                let raw = std::slice::from_raw_parts(data_ptr, needed);
+                if self.stride < 0 {
+                    // Bottom-up RGB32: flip rows into scratch buffer.
+                    let h = self.height as usize;
+                    if self.scratch.len() != h * row_bytes {
+                        self.scratch.resize(h * row_bytes, 0);
+                    }
+                    for y in 0..h {
+                        let src_off = (h - 1 - y) * abs_stride;
+                        let dst_off = y * row_bytes;
+                        self.scratch[dst_off..dst_off + row_bytes]
+                            .copy_from_slice(&raw[src_off..src_off + row_bytes]);
+                    }
+                    bgra_to_nv12(
+                        &self.scratch,
+                        row_bytes,
+                        self.width as usize,
+                        self.height as usize,
+                        nv12_buf,
+                        out_w,
+                        out_h,
+                    );
+                } else {
+                    bgra_to_nv12(
+                        raw,
+                        abs_stride,
+                        self.width as usize,
+                        self.height as usize,
+                        nv12_buf,
+                        out_w,
+                        out_h,
+                    );
+                }
+                true
+            })();
+            let _ = buf.Unlock();
+            Ok(res)
+        }
+    }
+}
+
+impl Drop for CameraCapture {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.source.Shutdown();
+        }
+    }
+}
+
 fn resolve_source_size(source_id: &str) -> Result<(u32, u32)> {
+    if source_id.starts_with("camera") {
+        return Ok((1280, 720));
+    }
     if let Some(rest) = source_id.strip_prefix("window:") {
         let raw: usize = rest.parse().context("Неверный ID окна")?;
         use windows::Win32::{
@@ -1877,13 +2126,35 @@ fn run_share_loop(
             }
         };
 
-        // Determine capture mode: monitor (DXGI + GDI fallback) or window (PrintWindow).
-        let window_hwnd: Option<HWND> = source_id
-            .strip_prefix("window:")
-            .and_then(|s| s.parse::<usize>().ok())
-            .map(|raw| HWND(raw as *mut _));
+        // Determine capture mode: webcam, monitor (DXGI + GDI fallback), or window (PrintWindow).
+        let is_camera = source_id.starts_with("camera");
+        let mut camera = if is_camera {
+            match CameraCapture::open() {
+                Ok(cam) => Some(cam),
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    drop(encoder);
+                    let _ = MFShutdown();
+                    if com_ok {
+                        CoUninitialize();
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
-        let monitor_info: Option<MonitorInfo> = if window_hwnd.is_none() {
+        let window_hwnd: Option<HWND> = if is_camera {
+            None
+        } else {
+            source_id
+                .strip_prefix("window:")
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|raw| HWND(raw as *mut _))
+        };
+
+        let monitor_info: Option<MonitorInfo> = if !is_camera && window_hwnd.is_none() {
             let idx: u32 = source_id
                 .strip_prefix("screen:")
                 .and_then(|s| s.parse().ok())
@@ -1990,7 +2261,16 @@ fn run_share_loop(
             let tick_start = Instant::now();
             let mut captured_new = false;
 
-            if let Some(hwnd) = window_hwnd {
+            if let Some(ref mut cam) = camera {
+                match cam.grab(&mut nv12_buf, out_w as usize, out_h as usize) {
+                    Ok(true) => {
+                        captured_new = true;
+                        have_frame = true;
+                    }
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+            } else if let Some(hwnd) = window_hwnd {
                 if !IsWindow(Some(hwnd)).as_bool() {
                     break;
                 }
@@ -2149,8 +2429,11 @@ fn run_share_loop(
                 }
             }
 
-            let (cursor_moved, cursor_pos) =
-                cursor.poll(cap_origin.0, cap_origin.1, cap_size.0, cap_size.1);
+            let (cursor_moved, cursor_pos) = if is_camera {
+                (false, None)
+            } else {
+                cursor.poll(cap_origin.0, cap_origin.1, cap_size.0, cap_size.1)
+            };
             if cursor_moved && have_frame {
                 captured_new = true;
             }

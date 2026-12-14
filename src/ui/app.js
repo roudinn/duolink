@@ -2228,6 +2228,22 @@ function renderCall(next) {
   setToggleIcon("call-screen", c.sharing, "#i-screen", "#i-screen-off",
     tr("Демонстрация экрана"),
     pick("Остановить демонстрацию экрана", "Stop screen sharing"));
+  const camBtn = $("call-cam");
+  if (camBtn) {
+    const camUnavailable = !c.hasCamera && !c.cameraOn;
+    camBtn.disabled = camUnavailable;
+    camBtn.classList.toggle("cam-disabled", camUnavailable);
+    if (camUnavailable) {
+      setToggleIcon("call-cam", true, "#i-cam", "#i-cam-off",
+        pick("Камера недоступна", "Camera unavailable"),
+        pick("Камера недоступна", "Camera unavailable"));
+      camBtn.classList.remove("danger");
+    } else {
+      setToggleIcon("call-cam", !!c.cameraOn, "#i-cam", "#i-cam-off",
+        pick("Включить камеру", "Turn on camera"),
+        pick("Выключить камеру", "Turn off camera"));
+    }
+  }
 
   // Flicker-free unified 16:9 grid: participants + non-watched active stream preview tiles!
   const previewStreams = hasStreams
@@ -3858,14 +3874,7 @@ document.addEventListener("click", (e) => {
           if (p.isSelf) $("avatar-file").click();
           break;
         }
-        const dlg = $("profile-modal");
-        const srcEl = $("profile-avatar");
-        if (dlg?.open) {
-          dlg.classList.remove("is-open", "is-closing");
-          dlg.close();
-          cancelAnims(dlg);
-        }
-        openLightbox(`/avatar/${encodeURIComponent(p.id)}.img?v=${encodeURIComponent(ver)}`, p.name, null, srcEl);
+        openLightbox(`/av/${encodeURIComponent(p.id)}?v=${encodeURIComponent(ver)}`, p.name, null, $("profile-avatar"));
         break;
       }
       case "copy_profile_handle": {
@@ -4301,6 +4310,16 @@ document.addEventListener("click", (e) => {
     if (m?.sender) openUserProfile(m.sender, msgSenderClick);
     return;
   }
+  const settingsAv = e.target.closest("#settings-avatar");
+  if (settingsAv && state?.me?.id) {
+    const ver = state.avatars?.[state.me.id];
+    if (ver) {
+      openLightbox(`/av/${encodeURIComponent(state.me.id)}?v=${encodeURIComponent(ver)}`, state.me.name, null, settingsAv);
+    } else {
+      $("avatar-file").click();
+    }
+    return;
+  }
   const chatAv = e.target.closest("#chat-avatar");
   if (chatAv && state?.activeChat?.startsWith("dm:")) {
     const f = (state.friends || []).find((x) => x.chatId === state.activeChat);
@@ -4397,7 +4416,11 @@ function openLightbox(src, caption, file, sourceEl = null) {
   img.src = src;
   img.classList.remove("is-zoomed");
   text("lightbox-caption", caption || "");
+  const openExt = $("img-lightbox")?.querySelector('[data-action="lightbox_open"]');
+  if (openExt) openExt.hidden = !file;
+  try { if (lb.matches(":popover-open")) lb.hidePopover(); } catch {}
   lb.hidden = false;
+  try { lb.showPopover?.(); } catch {}
   requestAnimationFrame(() => {
     lb.classList.add("is-open");
     if (fromRect && canAnimate()) {
@@ -4415,6 +4438,7 @@ function closeLightbox() {
   lightboxFile = null;
   if (!canAnimate() || !img) {
     lb.classList.remove("is-open", "is-closing");
+    try { if (lb.matches(":popover-open")) lb.hidePopover(); } catch {}
     lb.hidden = true;
     if (img) {
       img.src = "";
@@ -4451,6 +4475,7 @@ function closeLightbox() {
     }
     if (!lb.classList.contains("is-closing")) return;
     lb.classList.remove("is-closing", "is-open");
+    try { if (lb.matches(":popover-open")) lb.hidePopover(); } catch {}
     lb.hidden = true;
     cancelAnims(img);
     img.src = "";
@@ -4935,6 +4960,10 @@ $("cloud-url-form")?.addEventListener("submit", (e) => {
   e.preventDefault();
   send("set_cloud_url", { url: ($("cloud-url-input")?.value || "").trim() });
 });
+$("titlebar-drag")?.addEventListener("mousedown", (e) => {
+  if (e.button === 0 && e.detail === 1) send("win_drag");
+});
+$("titlebar-drag")?.addEventListener("dblclick", () => send("win_toggle_max"));
 $("profile-modal")?.addEventListener("click", (e) => { if (e.target === $("profile-modal")) closeDialogAnimated($("profile-modal")); });
 $("screen-picker").addEventListener("click", (e) => { if (e.target === $("screen-picker")) closeDialogAnimated($("screen-picker")); });
 $("add-to-call-modal").addEventListener("click", (e) => { if (e.target === $("add-to-call-modal")) closeDialogAnimated($("add-to-call-modal")); });

@@ -7,6 +7,7 @@
 
 :root {
   color-scheme: dark;
+  accent-color: #22c55e;
   --bg: #0b0b0c;
   --surface: #151517;
   --raised: #1d1d20;
@@ -20,10 +21,10 @@
   --text: #f4f4f5;
   --muted: #b6b6bc;
   --faint: #a1a1aa;
-  --accent: #f4f4f5;
-  --accent-ink: #111113;
-  --accent-hover: #e4e4e7;
-  --accent-press: #d4d4d8;
+  --accent: #22c55e;
+  --accent-ink: #041f0e;
+  --accent-hover: #2dd46a;
+  --accent-press: #16a34a;
   --danger: #f87171;
   --online: #4ade80;
   --r-sm: 8px;
@@ -58,6 +59,77 @@ button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
 svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 .muted { color: var(--muted); }
 .mono, kbd { font-family: "Cascadia Mono", Consolas, monospace; letter-spacing: 0; }
+
+/* Sleek frameless custom titlebar */
+.titlebar {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  flex: none;
+  background: var(--bg);
+  user-select: none;
+}
+.titlebar-drag {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 14px;
+}
+.titlebar-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.titlebar-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: .01em;
+}
+.titlebar-controls {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  flex: none;
+}
+.win-btn {
+  width: 42px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 140ms, color 140ms;
+}
+.win-btn svg {
+  width: 11px;
+  height: 11px;
+  stroke-width: 1.35;
+}
+.win-btn:hover {
+  background: rgb(255 255 255 / .08);
+  color: var(--text);
+}
+.win-btn:active {
+  background: rgb(255 255 255 / .12);
+}
+.win-btn.win-close:hover {
+  background: #e11d48;
+  color: #fff;
+}
+.win-btn.win-close:active {
+  background: #be123c;
+  color: #fff;
+}
+body.is-stage-fullscreen .titlebar { display: none !important; }
 
 /* bar (mobile/narrow only — on desktop, Settings & Update live cleanly in the left rail to maximize workspace) */
 .bar { position: relative; display: flex; align-items: center; height: 52px; padding: 0 14px 0 20px; flex: none; }
@@ -241,6 +313,10 @@ main > #play { margin-block: auto; width: 100%; }
 }
 .call-controls-pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px; border-radius: var(--pill); background: rgb(18 18 22 / .9); backdrop-filter: blur(12px); border: 1px solid var(--rim); box-shadow: 0 8px 24px rgb(0 0 0 / .45); }
 .call-controls-pill .round { width: 42px; height: 42px; }
+.call-controls-pill .round.cam-disabled,
+.call-controls-pill .round:disabled { color: var(--ink-3); opacity: .45; background: transparent; cursor: not-allowed; }
+.call-controls-pill .round.cam-disabled:hover,
+.call-controls-pill .round:disabled:hover { background: transparent; color: var(--ink-3); transform: none; }
 .call-hangup-btn {
   width: 54px;
   height: 54px;
@@ -378,7 +454,8 @@ dialog.profile-modal { width: min(390px, calc(100vw - 28px)); }
 .profile-actions .btn { flex: 1; height: 38px; font-size: 13.5px; }
 .msg-gutter .avatar,
 .msg-meta b,
-#chat-avatar.is-clickable { cursor: pointer; }
+#chat-avatar.is-clickable,
+#settings-avatar.has-photo { cursor: pointer; }
 .msg-meta b:hover { text-decoration: underline; }
 .msg-img { align-self: flex-start; width: auto; height: auto; max-width: min(400px, 100%); max-height: 360px; object-fit: contain; border-radius: var(--r-md); margin-top: 4px; border: 1px solid var(--sep); cursor: pointer; display: block; }
 .msg-card { display: inline-flex; align-items: center; gap: 10px; margin-top: 4px; padding: 8px 14px; border-radius: var(--r-md); background: var(--raised); border: 1px solid var(--sep); align-self: flex-start; font-size: 13px; }
@@ -2196,6 +2273,13 @@ body.is-stage-fullscreen .screen-tile.is-fs .tile-vol { width: 96px; opacity: 1;
 .lightbox {
   position: fixed;
   inset: 0;
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  color: var(--text);
   z-index: 200;
   display: flex;
   flex-direction: column;
@@ -2206,6 +2290,7 @@ body.is-stage-fullscreen .screen-tile.is-fs .tile-vol { width: 96px; opacity: 1;
   backdrop-filter: blur(0px);
   transition: background-color 220ms ease, backdrop-filter 220ms ease;
 }
+.lightbox::backdrop { display: none; }
 .lightbox.is-open {
   background: rgb(8 8 10 / .88);
   backdrop-filter: blur(14px);
