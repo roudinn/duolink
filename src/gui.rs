@@ -119,7 +119,7 @@ impl TrayHandle {
             return;
         }
         self.english = english;
-        self.open.set_text(if english { "Open DuoLink" } else { "Открыть DuoLink" });
+        self.open.set_text(if english { "Open Lineup" } else { "Открыть Lineup" });
         self.quit.set_text(if english { "Quit" } else { "Выйти" });
     }
 
@@ -138,7 +138,7 @@ fn tray(proxy: tao::event_loop::EventLoopProxy<Action>) -> Result<TrayHandle> {
         MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
         menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     };
-    let open = MenuItem::new("Открыть DuoLink", true, None);
+    let open = MenuItem::new("Открыть Lineup", true, None);
     let quit = MenuItem::new("Выйти", true, None);
     let menu = Menu::new();
     menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit])?;
@@ -163,7 +163,7 @@ fn tray(proxy: tao::event_loop::EventLoopProxy<Action>) -> Result<TrayHandle> {
     }));
     let icon = TrayIconBuilder::new()
         .with_icon(tray_icon::Icon::from_resource(1, None)?)
-        .with_tooltip("DuoLink")
+        .with_tooltip("Lineup")
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()?;
@@ -172,7 +172,7 @@ fn tray(proxy: tao::event_loop::EventLoopProxy<Action>) -> Result<TrayHandle> {
         open,
         quit,
         english: false,
-        last_tooltip: "DuoLink".into(),
+        last_tooltip: "Lineup".into(),
     })
 }
 
@@ -233,10 +233,10 @@ fn append_log(data: &Path, name: &str, line: &str) {
 fn confirm_identity_reset(path: &Path, error: &anyhow::Error) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW};
     let text = format!(
-        "Не удалось прочитать профиль DuoLink ({}).\n\nПричина: {error:#}\n\nПереименовать повреждённый файл в me.json.bak и создать новый профиль?",
+        "Не удалось прочитать профиль Lineup ({}).\n\nПричина: {error:#}\n\nПереименовать повреждённый файл в me.json.bak и создать новый профиль?",
         path.display()
     );
-    let title = "DuoLink — восстановление профиля";
+    let title = "Lineup — восстановление профиля";
     let wide_text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     let wide_title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
     unsafe { MessageBoxW(std::ptr::null_mut(), wide_text.as_ptr(), wide_title.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES }
@@ -485,7 +485,7 @@ fn encode_server_invite(server: &Server, my_public: &[u8; 32]) -> String {
         vc: None,
     };
     let json = serde_json::to_vec(&payload).unwrap_or_default();
-    format!("duolink://server/{}", URL_SAFE_NO_PAD.encode(json))
+    format!("lineup://server/{}", URL_SAFE_NO_PAD.encode(json))
 }
 
 fn decode_server_invite(raw: &str) -> Result<ServerInvitePayload> {
@@ -503,7 +503,8 @@ fn decode_server_invite(raw: &str) -> Result<ServerInvitePayload> {
         None => (trimmed, None),
     };
     let encoded = main_part
-        .strip_prefix("duolink://server/")
+        .strip_prefix("lineup://server/")
+        .or_else(|| main_part.strip_prefix("duolink://server/"))
         .or_else(|| main_part.strip_prefix("DLS-"))
         .unwrap_or(main_part)
         .trim();
@@ -3428,17 +3429,17 @@ impl App {
 
     fn tray_tooltip(&self) -> String {
         if self.guest.phase == Phase::Live {
-            return if self.english { "DuoLink — In game" } else { "DuoLink — В игре" }.into();
+            return if self.english { "Lineup — In game" } else { "Lineup — В игре" }.into();
         }
         if matches!(self.host.phase, Phase::Invite | Phase::Live) && !self.host.code.is_empty() {
             let playing = self.host.players.iter().filter(|p| p.state == PlayerState::Playing).count() + 1;
             return if self.english {
-                format!("DuoLink — Lobby ({playing})")
+                format!("Lineup — Lobby ({playing})")
             } else {
-                format!("DuoLink — Лобби ({playing})")
+                format!("Lineup — Лобби ({playing})")
             };
         }
-        "DuoLink".into()
+        "Lineup".into()
     }
 
     fn action(&mut self, action: Action, view: &WebView, tray: &mut Option<TrayHandle>) -> Result<()> {
@@ -7004,7 +7005,7 @@ $b = [System.Security.SecurityElement]::Escape($env:DUOLINK_TOAST_BODY);
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument;
 $xml.LoadXml("<toast><visual><binding template=`"ToastGeneric`"><text>$t</text><text>$b</text></binding></visual><audio silent=`"true`"/></toast>");
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml);
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('DuoLink').Show($toast);
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Lineup').Show($toast);
 "#;
             let _ = std::process::Command::new(ps)
                 .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", SCRIPT])
@@ -7181,7 +7182,7 @@ pub fn run(hidden: bool) -> Result<()> {
     let mut context = WebContext::new(Some(data.join("interface")));
     let event_loop = EventLoopBuilder::<Action>::with_user_event().build();
     let window = WindowBuilder::new()
-        .with_title("DuoLink")
+        .with_title("Lineup")
         .with_decorations(false)
         .with_theme(Some(Theme::Dark))
         .with_window_icon(Icon::from_resource(1, None).ok())
@@ -7277,7 +7278,7 @@ pub fn run(hidden: bool) -> Result<()> {
         })
         .with_url(VIEW)
         .build(&window)
-        .context("Не удалось открыть окно DuoLink.")?;
+        .context("Не удалось открыть окно Lineup.")?;
     let prefetch_cancel = Arc::new(AtomicBool::new(false));
     let session_active = Arc::new(AtomicBool::new(false));
     prefetch_engines(data.clone(), prefetch_cancel.clone(), session_active.clone());
@@ -7547,7 +7548,7 @@ mod tests {
             created_at: 100,
         };
         let link = encode_server_invite(&srv, &member_key);
-        assert!(link.starts_with("duolink://server/"));
+        assert!(link.starts_with("lineup://server/"));
         let decoded = decode_server_invite(&link).unwrap();
         assert_eq!(decoded.id, srv.id);
         assert_eq!(decoded.n, "Squad HQ");
@@ -7556,9 +7557,10 @@ mod tests {
         assert_eq!(decoded.b.len(), 2);
         assert_eq!(decoded.b[0], URL_SAFE_NO_PAD.encode(member_key));
         assert_eq!(decoded.b[1], URL_SAFE_NO_PAD.encode(owner_key));
-        // Also works without the prefix (raw code pasted).
-        let raw = link.strip_prefix("duolink://server/").unwrap();
+        // Also works without the prefix (raw code pasted) and legacy duolink:// links.
+        let raw = link.strip_prefix("lineup://server/").unwrap();
         assert_eq!(decode_server_invite(raw).unwrap(), decoded);
+        assert_eq!(decode_server_invite(&format!("duolink://server/{raw}")).unwrap(), decoded);
         // Direct voice-channel link preserves `#vc=<channel_id>` target.
         let vc_link = format!("{link}#vc=voice-1");
         let vc_decoded = decode_server_invite(&vc_link).unwrap();
