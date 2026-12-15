@@ -5048,6 +5048,9 @@ $("server-channels")?.addEventListener("contextmenu", (e) => {
   const peer = state?.call?.participants?.find((p) => p.id === pid && !p.isSelf);
   if (peer) {
     e.preventDefault();
+    e.stopPropagation();
+    closeFriendMenu();
+    closeMsgMenu();
     openPeerMenu(peer, e.clientX, e.clientY);
   }
 });
