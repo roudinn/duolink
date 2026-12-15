@@ -1874,51 +1874,62 @@ impl H264Encoder {
             CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
             CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
             CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
-            CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoMaxQP, CODECAPI_AVLowLatencyMode,
-            ICodecAPI, eAVEncCommonRateControlMode_UnconstrainedVBR,
+            CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncNumWorkerThreads, CODECAPI_AVEncVideoMaxQP,
+            CODECAPI_AVLowLatencyMode, ICodecAPI,
+            eAVEncCommonRateControlMode_PeakConstrainedVBR,
         };
         use windows::Win32::System::Variant::VARIANT;
         use windows::core::Interface;
         if let Ok(api) = mft.cast::<ICodecAPI>() {
-            // Keep AVLowLatencyMode=true so MS H.264 MFT emits every frame immediately (0-frame
-            // lookahead), while UnconstrainedVBR + MaxQP=28 + Quality=85 + 2s VBV + CABAC prevent
-            // bitrate collapse and macroblock artefacts during fast 3D motion.
+            // Keep AVLowLatencyMode=true (0-frame lookahead), while PeakConstrainedVBR (1.5x peak)
+            // + MaxQP=28 + Quality=85 + 1s VBV + CABAC preserve crisp text/motion clarity without
+            // massive 2x bursts that stall poor connections.
             let low_lat = VARIANT::from(true);
             let _ = unsafe { api.SetValue(&CODECAPI_AVLowLatencyMode, &low_lat) };
             let zero_b = VARIANT::from(0u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &zero_b) };
-            let gop = VARIANT::from(fps * 3);
+            let gop = VARIANT::from(fps * 8);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop) };
             let cabac = VARIANT::from(true);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncH264CABACEnable, &cabac) };
-            let rc = VARIANT::from(eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32);
+            let rc = VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc) };
             let mean_br = VARIANT::from(bitrate);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br) };
-            let max_br = VARIANT::from(bitrate.saturating_mul(2));
+            let max_br = VARIANT::from((bitrate as u64 * 3 / 2).min(u32::MAX as u64) as u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br) };
-            let vbv = VARIANT::from(bitrate.saturating_mul(2));
+            let vbv = VARIANT::from(bitrate);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv) };
             let qual = VARIANT::from(85u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonQuality, &qual) };
             let max_qp = VARIANT::from(28u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncVideoMaxQP, &max_qp) };
-            let qvs = VARIANT::from(65u32);
+            // Cap CPU encoder worker threads & use fast motion-estimation (30) so rapid mouse
+            // flicks in 3D games never starve the game's render/input threads on CPU.
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(4);
+            let workers = VARIANT::from((cores / 2).clamp(2, 4));
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncNumWorkerThreads, &workers) };
+            let qvs = VARIANT::from(30u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs) };
         }
     }
 
     unsafe fn set_bitrate(&self, bitrate: u32) {
         use windows::Win32::Media::MediaFoundation::{
-            CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, ICodecAPI,
+            CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
+            CODECAPI_AVEncCommonMeanBitRate, ICodecAPI,
         };
         use windows::Win32::System::Variant::VARIANT;
         use windows::core::Interface;
         if let Ok(api) = self.mft.cast::<ICodecAPI>() {
             let mean_br = VARIANT::from(bitrate);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_br) };
-            let max_br = VARIANT::from(bitrate.saturating_mul(2));
+            let max_br = VARIANT::from((bitrate as u64 * 3 / 2).min(u32::MAX as u64) as u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_br) };
+            let vbv = VARIANT::from(bitrate);
+            let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv) };
         }
     }
 
@@ -2168,12 +2179,21 @@ fn run_share_loop(
             None
         };
 
-        // Optional fast DXGI duplication for monitor mode.
+        // Lower this capture/encode worker below the process's ABOVE_NORMAL class so it
+        // never preempts foreground games or high-polling-rate mouse input threads.
+        // platform: windows
+        let _ = windows::Win32::System::Threading::SetThreadPriority(
+            windows::Win32::System::Threading::GetCurrentThread(),
+            windows::Win32::System::Threading::THREAD_PRIORITY_LOWEST,
+        );
+
+        // Optional fast DXGI duplication for monitor mode (double-buffered staging to avoid
+        // synchronous GPU pipeline stalls against active 3D games).
         struct DxgiState {
             device: ID3D11Device,
             context: ID3D11DeviceContext,
             dupl: IDXGIOutputDuplication,
-            staging: Option<(ID3D11Texture2D, u32, u32)>,
+            staging: Option<([ID3D11Texture2D; 2], usize, bool, u32, u32)>,
         }
         fn create_dxgi(mon: MonitorInfo) -> Option<DxgiState> {
             (|| -> Result<DxgiState> {
@@ -2248,12 +2268,18 @@ fn run_share_loop(
         let mut have_frame = false;
         let started = Instant::now();
         let mut last_kf_at = Instant::now() - Duration::from_secs(10);
-        let mut last_drop_at = Instant::now() - Duration::from_secs(10);
-        let mut drop_window_start = Instant::now();
-        let mut drops_in_window = 0u32;
-        let mut last_br_change = Instant::now();
+        let mut last_congestion_at = Instant::now() - Duration::from_secs(10);
+        let mut last_adapt_at = Instant::now();
+        let mut congested_ticks = 0u32;
         let target_bitrate = encoder.target_bitrate;
         let mut cur_bitrate = target_bitrate;
+        let min_bitrate: u32 = if out_h >= 1000 && fps >= 50 {
+            3_500_000
+        } else if out_h >= 1000 || fps >= 50 {
+            2_500_000
+        } else {
+            2_000_000
+        };
         let mut frame_id = 0u32;
         let mut encode_errors = 0u32;
 
@@ -2316,7 +2342,12 @@ fn run_share_loop(
                     match d.dupl.AcquireNextFrame(16, &mut info, &mut resource) {
                         Ok(()) => {
                             let mut hdr_mismatch = false;
-                            if let Some(res) = resource
+                            // Skip expensive GPU copy + CPU NV12 conversion when AcquireNextFrame
+                            // woke up only for a hardware cursor move (no desktop frame update).
+                            let frame_updated =
+                                info.LastPresentTime != 0 || info.AccumulatedFrames > 0 || !have_frame;
+                            if frame_updated
+                                && let Some(res) = resource
                                 && let Ok(tex) = res.cast::<ID3D11Texture2D>()
                             {
                                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -2328,7 +2359,7 @@ fn run_share_loop(
                                     // instead of recreating D3D11 every 2 seconds.
                                     hdr_mismatch = true;
                                 } else {
-                                    if d.staging.as_ref().is_none_or(|(_, sw, sh)| {
+                                    if d.staging.as_ref().is_none_or(|(_, _, _, sw, sh)| {
                                         *sw != desc.Width || *sh != desc.Height
                                     }) {
                                         d.staging = None;
@@ -2338,20 +2369,31 @@ fn run_share_loop(
                                         sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
                                         sdesc.MiscFlags = 0;
                                         sdesc.Format = desc.Format;
-                                        let mut stex = None;
+                                        let mut stex0 = None;
+                                        let mut stex1 = None;
                                         if d.device
-                                            .CreateTexture2D(&sdesc, None, Some(&mut stex))
+                                            .CreateTexture2D(&sdesc, None, Some(&mut stex0))
                                             .is_ok()
-                                            && let Some(stex) = stex
+                                            && d.device
+                                                .CreateTexture2D(&sdesc, None, Some(&mut stex1))
+                                                .is_ok()
+                                            && let (Some(t0), Some(t1)) = (stex0, stex1)
                                         {
-                                            d.staging = Some((stex, desc.Width, desc.Height));
+                                            d.staging =
+                                                Some(([t0, t1], 0, false, desc.Width, desc.Height));
                                         }
                                     }
-                                    if let Some((ref stex, sw, sh)) = d.staging {
-                                        d.context.CopyResource(stex, &tex);
+                                    if let Some((ref stex, ref mut idx, ref mut has_prev, sw, sh)) =
+                                        d.staging
+                                    {
+                                        let write_idx = *idx;
+                                        let read_idx = if *has_prev { write_idx ^ 1 } else { write_idx };
+                                        // Enqueue async DMA copy into write_idx, then read the
+                                        // already-completed previous frame from read_idx (0 GPU stall).
+                                        d.context.CopyResource(&stex[write_idx], &tex);
                                         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                                         if d.context
-                                            .Map(stex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                            .Map(&stex[read_idx], 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                                             .is_ok()
                                         {
                                             let pitch = mapped.RowPitch as usize;
@@ -2375,8 +2417,10 @@ fn run_share_loop(
                                                 captured_new = true;
                                                 have_frame = true;
                                             }
-                                            d.context.Unmap(stex, 0);
+                                            d.context.Unmap(&stex[read_idx], 0);
                                         }
+                                        *idx = write_idx ^ 1;
+                                        *has_prev = true;
                                     }
                                 }
                             }
@@ -2438,20 +2482,21 @@ fn run_share_loop(
                 captured_new = true;
             }
 
-            let periodic_kf = last_kf_at.elapsed() >= Duration::from_secs(3);
-            // Cooldown forced keyframes to >= 750 ms so packet congestion never triggers an
-            // IDR death-spiral (flooding 60 keyframes/sec into a saturated link).
-            let kf_cooldown_ok = frame_id == 0 || last_kf_at.elapsed() >= Duration::from_millis(750);
+            let periodic_kf = last_kf_at.elapsed() >= Duration::from_secs(8);
+            // Cooldown forced keyframes to >= 600 ms so recovery after a drop is fast (~0.6s)
+            // without triggering an IDR death-spiral on a saturated link.
+            let kf_cooldown_ok = frame_id == 0 || last_kf_at.elapsed() >= Duration::from_millis(600);
             let want_kf = periodic_kf || (kf_cooldown_ok && force_keyframe.load(Ordering::Relaxed));
 
-            // AIMD recovery: after 3 seconds with zero congestion drops, ramp bitrate back up.
+            // Smooth AIMD recovery: after 2.5 s with zero congestion, ramp bitrate back up
+            // to target while always keeping the user's selected FPS locked.
             if cur_bitrate < target_bitrate
-                && last_drop_at.elapsed() >= Duration::from_secs(3)
-                && last_br_change.elapsed() >= Duration::from_millis(2500)
+                && last_congestion_at.elapsed() >= Duration::from_millis(2500)
+                && last_adapt_at.elapsed() >= Duration::from_millis(1500)
             {
                 cur_bitrate = ((cur_bitrate as u64 * 115) / 100).min(target_bitrate as u64) as u32;
                 encoder.set_bitrate(cur_bitrate);
-                last_br_change = Instant::now();
+                last_adapt_at = Instant::now();
             }
 
             if have_frame && (captured_new || want_kf) {
@@ -2500,43 +2545,51 @@ fn run_share_loop(
                                     &data,
                                 );
                             }
-                            // Remote viewers over ordered QUIC stream; adapt bitrate on congestion
-                            // and schedule a single rate-limited IDR instead of spamming keyframes.
-                            if !targets.is_empty()
-                                && mesh.send_video_frame(
+                            // Remote viewers over ordered QUIC stream; shed FPS first on
+                            // congestion so per-frame clarity stays high and stalls never happen.
+                            if !targets.is_empty() {
+                                let status = mesh.send_video_frame(
                                     &targets,
                                     call_hash,
                                     frame_id,
                                     keyframe,
                                     ts_ms,
                                     Bytes::from(data),
-                                )
-                            {
-                                let now_d = Instant::now();
-                                if now_d.duration_since(drop_window_start) > Duration::from_secs(2) {
-                                    drop_window_start = now_d;
-                                    drops_in_window = 0;
-                                }
-                                drops_in_window = drops_in_window.saturating_add(1);
-                                last_drop_at = now_d;
-                                if last_kf_at.elapsed() >= Duration::from_millis(1500) {
+                                );
+                                if status.dropped {
+                                    let now_d = Instant::now();
+                                    last_congestion_at = now_d;
+                                    congested_ticks = 0;
+                                    // Always arm keyframe recovery; kf_cooldown_ok prevents IDR floods.
                                     force_keyframe.store(true, Ordering::Relaxed);
-                                }
-                                // Only reduce bitrate on sustained congestion (>= 4 drops in 2 s),
-                                // never on a single heavy 3D camera-pan burst.
-                                if drops_in_window >= 4
-                                    && last_br_change.elapsed() >= Duration::from_secs(2)
-                                {
-                                    let min_br = (target_bitrate / 2).max(3_000_000);
-                                    let next_br =
-                                        ((cur_bitrate as u64 * 88) / 100).max(min_br as u64) as u32;
-                                    if next_br != cur_bitrate {
-                                        cur_bitrate = next_br;
-                                        encoder.set_bitrate(cur_bitrate);
+                                    if last_adapt_at.elapsed() >= Duration::from_millis(800) {
+                                        let next_br = ((cur_bitrate as u64 * 88) / 100)
+                                            .max(min_bitrate as u64) as u32;
+                                        if next_br != cur_bitrate {
+                                            cur_bitrate = next_br;
+                                            encoder.set_bitrate(cur_bitrate);
+                                        }
+                                        last_adapt_at = now_d;
                                     }
-                                    drops_in_window = 0;
-                                    drop_window_start = now_d;
-                                    last_br_change = now_d;
+                                } else if status.congested {
+                                    let now_d = Instant::now();
+                                    last_congestion_at = now_d;
+                                    congested_ticks = congested_ticks.saturating_add(1);
+                                    // Gentle early trim BEFORE the queue overflows and drops a GOP.
+                                    if congested_ticks >= 4
+                                        && last_adapt_at.elapsed() >= Duration::from_millis(1000)
+                                    {
+                                        let next_br = ((cur_bitrate as u64 * 92) / 100)
+                                            .max(min_bitrate as u64) as u32;
+                                        if next_br != cur_bitrate {
+                                            cur_bitrate = next_br;
+                                            encoder.set_bitrate(cur_bitrate);
+                                        }
+                                        congested_ticks = 0;
+                                        last_adapt_at = now_d;
+                                    }
+                                } else {
+                                    congested_ticks = 0;
                                 }
                             }
                             frame_id = frame_id.wrapping_add(1);

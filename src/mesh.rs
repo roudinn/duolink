@@ -34,9 +34,18 @@ const MAX_VIDEO_FRAME: usize = 4 * 1024 * 1024;
 const MAX_PEER_RELAY_FRAME: usize = 512 * 1024;
 const MAX_CLOUD_CTRL_FRAME: usize = 60 * 1024;
 const RELAY_PEER_TTL: Duration = Duration::from_secs(20);
-/// Per-peer video queue: absorbs large 3D-motion I-frames & camera pans without false drops
-/// while still bounding latency tightly (< 260 ms at 60 FPS).
-const VIDEO_QUEUE_CAP: usize = 16;
+/// Tight per-peer video queue: bounds latency tightly (< 135 ms at 60 FPS) so congestion
+/// triggers smooth FPS adaptation before multi-second buffering or GOP drops occur.
+const VIDEO_QUEUE_CAP: usize = 8;
+
+/// Result of queueing a video frame across active viewers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VideoSendStatus {
+    /// True if at least one viewer dropped this frame due to a full queue.
+    pub dropped: bool,
+    /// True if at least one viewer's queue is under pressure (>= 50% full) or awaiting a keyframe.
+    pub congested: bool,
+}
 
 const TAG_VOICE: u8 = 0x01;
 const TAG_SCREEN_AUDIO: u8 = 0x02;
@@ -1070,7 +1079,7 @@ impl PeerMesh {
 
     /// Sends an encoded H.264 Annex-B video frame to viewers over an ordered per-peer QUIC
     /// stream queue (one uni-stream per GOP: 0% out-of-order, 0% multi-second buffering).
-    /// Returns `true` if any viewer dropped this frame due to congestion (caller should adapt/IDR).
+    /// Returns congestion/drop signals so the encoder can adapt FPS smoothly while keeping crispness.
     pub fn send_video_frame(
         &self,
         peers: &[[u8; 32]],
@@ -1079,9 +1088,9 @@ impl PeerMesh {
         keyframe: bool,
         ts_ms: u64,
         data: Bytes,
-    ) -> bool {
+    ) -> VideoSendStatus {
         if peers.is_empty() || data.is_empty() || data.len() > MAX_VIDEO_FRAME {
-            return false;
+            return VideoSendStatus::default();
         }
         let targets: Vec<(tokio::sync::mpsc::Sender<VideoOutFrame>, Arc<AtomicBool>)> = {
             let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
@@ -1094,12 +1103,16 @@ impl PeerMesh {
                 })
                 .collect()
         };
-        let mut dropped = false;
+        let mut status = VideoSendStatus::default();
         for (tx, need_kf) in targets {
             // Once a P-frame was dropped, skip all remaining P-frames of the broken GOP so we
             // don't flood the link with undecodable frames before the next clean IDR.
             if !keyframe && need_kf.load(Ordering::Relaxed) {
+                status.congested = true;
                 continue;
+            }
+            if tx.capacity() <= VIDEO_QUEUE_CAP / 2 {
+                status.congested = true;
             }
             let frame = VideoOutFrame {
                 call_hash,
@@ -1116,12 +1129,13 @@ impl PeerMesh {
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                     need_kf.store(true, Ordering::Relaxed);
-                    dropped = true;
+                    status.dropped = true;
+                    status.congested = true;
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
             }
         }
-        dropped
+        status
     }
 }
 
@@ -1504,14 +1518,20 @@ async fn register_and_pump(
             if frame.keyframe
                 && let Some(mut old) = cur_stream.take()
             {
-                let _ = old.finish();
+                if nk_vid.load(Ordering::Relaxed) || !video_rx.is_empty() {
+                    // Abort stalled/superseded GOP immediately so QUIC stops retransmitting
+                    // stale frames and gives 100% bandwidth to the fresh keyframe.
+                    let _ = old.reset(VarInt::from_u32(0));
+                } else {
+                    let _ = old.finish();
+                }
             }
             if cur_stream.is_none() {
                 if !frame.keyframe {
                     nk_vid.store(true, Ordering::Relaxed);
                     continue;
                 }
-                match tokio::time::timeout(Duration::from_millis(1200), c_vid.open_uni()).await {
+                match tokio::time::timeout(Duration::from_millis(600), c_vid.open_uni()).await {
                     Ok(Ok(s)) => cur_stream = Some(s),
                     _ => {
                         nk_vid.store(true, Ordering::Relaxed);
@@ -1528,7 +1548,7 @@ async fn register_and_pump(
             header[18..22].copy_from_slice(&(frame.data.len() as u32).to_be_bytes());
 
             let stream = cur_stream.as_mut().unwrap();
-            let write_res = tokio::time::timeout(Duration::from_millis(1200), async {
+            let write_res = tokio::time::timeout(Duration::from_millis(450), async {
                 stream.write_all(&header).await?;
                 stream.write_all(&frame.data).await
             })
