@@ -830,7 +830,7 @@ impl VoiceEngine {
         let sink_state = state.clone();
         mesh.set_voice_sink(Some(Arc::new(move |from, is_screen, hash, seq, data| {
             let mut guard = sink_state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.call_hash != hash || guard.deafened {
+            if guard.call_hash != hash {
                 return;
             }
             if is_screen {
@@ -855,6 +855,9 @@ impl VoiceEngine {
                 entry.volume = screen_vol;
                 entry.push(seq, data.to_vec());
             } else {
+                if guard.deafened {
+                    return;
+                }
                 let vol = guard.peer_volumes.get(&from).copied().unwrap_or(1.0);
                 let muted = guard.peer_mutes.contains(&from);
                 let entry = match guard.peer_audio.entry(from) {
@@ -927,12 +930,6 @@ impl VoiceEngine {
                 pa.primed = false;
                 pa.next_seq = None;
                 pa.speaking = false;
-            }
-            for sa in s.screen_audio.values_mut() {
-                sa.queue.clear();
-                sa.primed = false;
-                sa.next_seq = None;
-                sa.speaking = false;
             }
         }
     }
@@ -1854,7 +1851,7 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                         let duck_alpha = if duck_target < duck_gain { 0.35 } else { 0.06 };
                         duck_gain += (duck_target - duck_gain) * duck_alpha;
 
-                        if !s.deafened && !s.watched_screens.is_empty() {
+                        if !s.watched_screens.is_empty() {
                             let watched_list: Vec<[u8; 32]> =
                                 s.watched_screens.iter().copied().collect();
                             for watched in watched_list {
