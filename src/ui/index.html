@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>Lineup</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=1.16.76">
-  <script src="/i18n.js?v=1.16.76" defer></script>
-  <script src="/sounds.js?v=1.16.76" defer></script>
-  <script src="/app.js?v=1.16.76" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.16.77">
+  <script src="/i18n.js?v=1.16.77" defer></script>
+  <script src="/sounds.js?v=1.16.77" defer></script>
+  <script src="/app.js?v=1.16.77" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -115,6 +115,7 @@
 
     <!-- Left Rail: Play + Groups + Friends OR Server Channels + Call Dock -->
     <aside id="friends" class="panel" aria-labelledby="friends-title" hidden>
+      <div id="panel-resizer" class="panel-resizer" aria-hidden="true"></div>
       <div id="dm-rail-head" class="rail-head">
         <button type="button" id="play-nav" class="nav-pill is-active" data-action="go_play">
           <svg aria-hidden="true"><use href="#i-gamepad"/></svg><span>Играть</span>

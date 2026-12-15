@@ -5397,6 +5397,67 @@ window.duo = {
 };
 
 restore();
+
+(() => {
+  const resizer = $("panel-resizer");
+  const layout = document.querySelector(".layout");
+  const panel = $("friends");
+  if (!resizer || !layout || !panel) return;
+  const KEY = "duolink_sidebar_w";
+  const MIN_W = 200;
+  const MAX_W = 480;
+  const clamp = (w) => {
+    const dynMax = Math.max(MIN_W, Math.min(MAX_W, Math.floor(window.innerWidth * 0.48)));
+    return Math.round(Math.max(MIN_W, Math.min(dynMax, w)));
+  };
+  const applyWidth = (w) => {
+    const clamped = clamp(w);
+    layout.style.setProperty("--sidebar-w", `${clamped}px`);
+    return clamped;
+  };
+  try {
+    const saved = Number(localStorage.getItem(KEY));
+    if (Number.isFinite(saved) && saved >= MIN_W) applyWidth(saved);
+  } catch { /* storage unavailable */ }
+
+  let dragging = false;
+  let startX = 0;
+  let startW = 284;
+
+  resizer.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    dragging = true;
+    startX = e.clientX;
+    startW = panel.getBoundingClientRect().width + 10; // include right margin
+    document.body.classList.add("is-resizing-sidebar");
+    resizer.setPointerCapture(e.pointerId);
+  });
+
+  resizer.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    applyWidth(startW + (e.clientX - startX));
+  });
+
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    document.body.classList.remove("is-resizing-sidebar");
+    if (e && resizer.hasPointerCapture?.(e.pointerId)) {
+      resizer.releasePointerCapture(e.pointerId);
+    }
+    const finalW = applyWidth(panel.getBoundingClientRect().width + 10);
+    try { localStorage.setItem(KEY, String(finalW)); } catch { /* ignore */ }
+  };
+
+  resizer.addEventListener("pointerup", endDrag);
+  resizer.addEventListener("pointercancel", endDrag);
+  resizer.addEventListener("dblclick", () => {
+    layout.style.removeProperty("--sidebar-w");
+    try { localStorage.removeItem(KEY); } catch { /* ignore */ }
+  });
+})();
+
 send("ready");
 send("set_language", { lang: language.value });
 send("set_hotkeys", { hotkeys });
