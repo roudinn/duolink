@@ -5423,13 +5423,18 @@ restore();
   let dragging = false;
   let startX = 0;
   let startW = 284;
+  const panelTrackWidth = () => {
+    const cs = getComputedStyle(panel);
+    const mx = (parseFloat(cs.marginLeft) || 0) + (parseFloat(cs.marginRight) || 0);
+    return panel.getBoundingClientRect().width + mx;
+  };
 
   resizer.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
     e.preventDefault();
     dragging = true;
     startX = e.clientX;
-    startW = panel.getBoundingClientRect().width + 10; // include right margin
+    startW = panelTrackWidth();
     document.body.classList.add("is-resizing-sidebar");
     resizer.setPointerCapture(e.pointerId);
   });
@@ -5446,7 +5451,7 @@ restore();
     if (e && resizer.hasPointerCapture?.(e.pointerId)) {
       resizer.releasePointerCapture(e.pointerId);
     }
-    const finalW = applyWidth(panel.getBoundingClientRect().width + 10);
+    const finalW = applyWidth(panelTrackWidth());
     try { localStorage.setItem(KEY, String(finalW)); } catch { /* ignore */ }
   };
 

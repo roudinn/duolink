@@ -1677,8 +1677,8 @@ body.is-stage-fullscreen .stage-corner-tl-group { display: none !important; }
   :root { font-size: 16px; }
   .bar { height: 58px; padding: 0 18px 0 24px; }
   .brand { font-size: 17.5px; }
-  .layout { grid-template-columns: 68px 298px minmax(0, 1fr); }
-  .layout:has(> #server-rail[hidden]) { grid-template-columns: 326px minmax(0, 1fr); }
+  .layout { grid-template-columns: 68px var(--sidebar-w, 298px) minmax(0, 1fr); }
+  .layout:has(> #server-rail[hidden]) { grid-template-columns: var(--sidebar-w, 326px) minmax(0, 1fr); }
   .nav-pill { height: 44px; font-size: 15px; padding: 0 16px; }
   .nav-pill svg { width: 20px; height: 20px; }
   .friend { padding: 10px 12px; gap: 12px; }
@@ -1727,8 +1727,8 @@ body.is-stage-fullscreen .stage-corner-tl-group { display: none !important; }
   .brand { font-size: 19px; }
   .round { width: 40px; height: 40px; }
   .round svg { width: 22px; height: 22px; }
-  .layout { grid-template-columns: 72px 308px minmax(0, 1fr); }
-  .layout:has(> #server-rail[hidden]) { grid-template-columns: 356px minmax(0, 1fr); }
+  .layout { grid-template-columns: 72px var(--sidebar-w, 308px) minmax(0, 1fr); }
+  .layout:has(> #server-rail[hidden]) { grid-template-columns: var(--sidebar-w, 356px) minmax(0, 1fr); }
   .nav-pill { height: 48px; font-size: 16px; }
   .friend { padding: 11px 14px; gap: 14px; }
   .friend .avatar { width: 44px; height: 44px; font-size: 17px; }

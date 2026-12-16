@@ -28,7 +28,8 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use crate::platform::{Process, ProcessLock, system_tool};
 
 const REPOSITORY: &str = "roudinn/duolink";
-const ASSET: &str = "DuoLink.exe";
+const ASSET: &str = "Lineup.exe";
+const LEGACY_ASSET: &str = "DuoLink.exe";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const RECHECK: Duration = Duration::from_secs(30 * 60);
 
@@ -80,7 +81,9 @@ pub fn cleanup() {
         {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_lowercase();
-                if name.starts_with("duolink.old") && name.ends_with(".exe") {
+                if (name.starts_with("duolink.old") || name.starts_with("lineup.old"))
+                    && name.ends_with(".exe")
+                {
                     let _ = fs::remove_file(entry.path());
                 } else if name.starts_with(".update-") && entry.path().is_dir() {
                     let _ = fs::remove_dir_all(entry.path());
@@ -101,7 +104,7 @@ fn updatable(exe: &Path) -> bool {
 fn curl() -> Result<Command> {
     let mut command = Command::new(system_tool("curl.exe")?);
     command.args(["-q", "--fail", "--location", "--silent", "--show-error", "--proto", "=https"])
-        .args(["--proto-redir", "=https", "--connect-timeout", "10", "--user-agent", "DuoLink-updater"])
+        .args(["--proto-redir", "=https", "--connect-timeout", "10", "--user-agent", "Lineup-updater"])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null());
     Ok(command)
@@ -159,12 +162,18 @@ fn latest_from_api(stopping: &Mutex<bool>) -> Result<Release> {
     ensure!(ok, "{}", String::from_utf8_lossy(&stderr).trim());
     let release: serde_json::Value = serde_json::from_slice(&stdout)?;
     let version = release["tag_name"].as_str().context("Нет версии в релизе.")?.to_string();
-    let asset = release["assets"]
-        .as_array()
+    let assets_arr = release["assets"].as_array();
+    let asset = assets_arr
         .into_iter()
         .flatten()
         .find(|asset| asset["name"] == ASSET)
-        .context("В релизе нет DuoLink.exe.")?;
+        .or_else(|| {
+            assets_arr
+                .into_iter()
+                .flatten()
+                .find(|asset| asset["name"] == LEGACY_ASSET)
+        })
+        .context("В релизе нет Lineup.exe.")?;
     let url = asset["browser_download_url"].as_str().context("Нет ссылки на файл.")?;
     ensure!(
         url.starts_with(&format!("https://github.com/{REPOSITORY}/releases/download/")),
@@ -183,17 +192,29 @@ fn latest_from_api(stopping: &Mutex<bool>) -> Result<Release> {
     })
 }
 
-fn manifest_digest(manifest: &str) -> Result<String> {
+fn manifest_digest_for(manifest: &str, asset_name: &str) -> Result<Option<String>> {
     let mut digests = manifest.lines().filter_map(|line| {
         let (digest, file) = line.split_once(char::is_whitespace)?;
-        (file.trim_start() == ASSET).then_some(digest)
+        (file.trim_start() == asset_name).then_some(digest)
     });
-    let digest = digests.next().context("В списке контрольных сумм нет DuoLink.exe.")?;
+    let Some(digest) = digests.next() else {
+        return Ok(None);
+    };
     ensure!(
         digests.next().is_none() && digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "Неверная контрольная сумма DuoLink.exe."
+        "Неверная контрольная сумма {asset_name}."
     );
-    Ok(digest.to_ascii_lowercase())
+    Ok(Some(digest.to_ascii_lowercase()))
+}
+
+fn manifest_digest(manifest: &str) -> Result<(String, &'static str)> {
+    if let Some(d) = manifest_digest_for(manifest, ASSET)? {
+        return Ok((d, ASSET));
+    }
+    if let Some(d) = manifest_digest_for(manifest, LEGACY_ASSET)? {
+        return Ok((d, LEGACY_ASSET));
+    }
+    bail!("В списке контрольных сумм нет Lineup.exe.")
 }
 
 fn latest_from_manifest(stopping: &Mutex<bool>) -> Result<Release> {
@@ -217,10 +238,11 @@ fn latest_from_manifest(stopping: &Mutex<bool>) -> Result<Release> {
     man_cmd.args(["--max-time", "20", &format!("{assets}/SHA256SUMS.txt")]);
     let (man_ok, man_stdout, _) = run_curl_capture(man_cmd, stopping)?;
     ensure!(man_ok, "Не удалось скачать список контрольных сумм.");
+    let (sha256, asset_name) = manifest_digest(std::str::from_utf8(&man_stdout)?)?;
     Ok(Release {
         version: version.to_string(),
-        url: format!("{assets}/{ASSET}"),
-        sha256: manifest_digest(std::str::from_utf8(&man_stdout)?)?,
+        url: format!("{assets}/{asset_name}"),
+        sha256,
         size: 0,
     })
 }
@@ -505,9 +527,11 @@ mod tests {
     fn release_manifest_requires_unique_valid_exe_digest() {
         let digest = "A0".repeat(32);
         let entry = format!("{digest}  {ASSET}");
-        let manifest = format!("{}  DuoLink-portable.zip\r\n{entry}\r\n", "b".repeat(64));
-        assert_eq!(manifest_digest(&manifest).unwrap(), digest.to_ascii_lowercase());
-        assert!(manifest_digest("123  DuoLink.exe").is_err());
+        let manifest = format!("{}  Lineup-portable.zip\r\n{entry}\r\n", "b".repeat(64));
+        assert_eq!(manifest_digest(&manifest).unwrap(), (digest.to_ascii_lowercase(), ASSET));
+        let legacy = format!("{digest}  {LEGACY_ASSET}\r\n");
+        assert_eq!(manifest_digest(&legacy).unwrap(), (digest.to_ascii_lowercase(), LEGACY_ASSET));
+        assert!(manifest_digest("123  Lineup.exe").is_err());
         assert!(manifest_digest(&format!("{entry}\n{entry}")).is_err());
         assert!(manifest_digest(&format!("{digest}  Other.exe")).is_err());
     }

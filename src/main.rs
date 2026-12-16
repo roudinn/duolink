@@ -23,7 +23,7 @@ mod voice;
 
 fn message(text: &str, style: u32) -> i32 {
     use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
-    let title: Vec<u16> = "DuoLink\0".encode_utf16().collect();
+    let title: Vec<u16> = "Lineup\0".encode_utf16().collect();
     let body: Vec<u16> = format!("{text}\0").encode_utf16().collect();
     unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), style) }
 }
@@ -56,7 +56,7 @@ fn main() {
     if let Err(error) = gui::run(hidden) {
         if gui::webview_missing() {
             let answer = message(
-                "Для запуска DuoLink нужен Microsoft Edge WebView2. Открыть страницу загрузки Microsoft?",
+                "Для запуска Lineup нужен Microsoft Edge WebView2. Открыть страницу загрузки Microsoft?",
                 MB_YESNO | MB_ICONERROR,
             );
             let download = std::ffi::OsStr::new("https://developer.microsoft.com/microsoft-edge/webview2/#download");

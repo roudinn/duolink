@@ -1,105 +1,76 @@
 [Русский](README.md) | **English**
 
 <div align="center">
-  <h1>DuoLink</h1>
-  <p>Play local co-op and versus games online on Windows.</p>
-  <p><strong>Join by code without an account. No built-in caps on FPS or resolution.</strong></p>
-  <p>Direct QUIC connection. Hardware AV1, HEVC, or H.264 video and adaptive bitrate.</p>
+  <img src="docs/lineup.svg" width="76" height="76" alt="Lineup">
+  <h1>Lineup</h1>
+  <p>Lightweight Windows app for voice chat, servers, screen sharing, and online local co-op.</p>
+  <p><strong>No accounts or subscriptions. Works without a VPN. No built-in FPS or resolution caps.</strong></p>
+  <p>Hybrid E2E transport (Direct P2P QUIC → 1-hop Peer Relay → Cloud WSS), RNNoise suppression, up to 1080p60 screen sharing with app audio and webcam.</p>
   <p>
     <img alt="Windows 10 and 11, x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-303036?style=flat-square">
-    <a href="https://github.com/roudinn/duolink/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/roudinn/duolink?style=flat-square&amp;color=303036"></a>
+    <a href="https://github.com/roudinn/duolink/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/roudinn/duolink?style=flat-square&amp;color=22c55e"></a>
     <img alt="Rust 1.88+" src="https://img.shields.io/badge/Rust-1.88%2B-303036?style=flat-square">
     <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-303036?style=flat-square"></a>
   </p>
-  <h3><a href="https://github.com/roudinn/duolink/releases/latest/download/DuoLink.exe">Download DuoLink for Windows</a></h3>
-  <p><strong><a href="https://pay.cloudtips.ru/p/2d792cfa">Support DuoLink</a></strong></p>
-  <p><a href="https://roudinn.github.io/duolink/en.html">Official DuoLink website</a></p>
-  <p><a href="https://github.com/roudinn/duolink/releases/latest">Portable build and release notes</a></p>
-  <img src="docs/preview.en.png" width="1000" alt="DuoLink lobby with a guest and the join-by-code form">
+  <h3><a href="https://github.com/roudinn/duolink/releases/latest/download/Lineup.exe">Download Lineup 2.0 for Windows</a></h3>
+  <p><strong><a href="https://pay.cloudtips.ru/p/2d792cfa">Support the project</a></strong></p>
+  <p><a href="https://roudinn.github.io/duolink/en.html">Official Lineup website</a> · <a href="https://github.com/roudinn/duolink/releases/latest">Portable build and release notes</a></p>
 </div>
 
-## What you can play
+> *Formerly known as DuoLink. In **2.0**, the app is rebranded to **Lineup** and expands into a full voice, server, and screen-sharing hub alongside local co-op streaming. Existing DuoLink 1.x profiles, friends, invite codes, and auto-updates remain fully compatible.*
 
-Play local multiplayer games online with up to 4 players, including split-screen games, fighting games, and emulators that support multiple controllers. DuoLink streams the host's game and audio, and each guest joins with a separate gamepad.
+## What's in Lineup 2.0
 
-## How DuoLink compares
+- **Servers & channels** — Discord-style servers with text and voice channels, invite links, live presence, and E2E offline message sync.
+- **Voice calls** — 1:1 and group voice with low latency, RNNoise suppression, automatic stream audio ducking while speaking, per-user volume/mute controls, and global over-game hotkeys.
+- **Screen sharing & webcam** — Share a monitor or a specific window up to 1080p60 with per-app audio capture, live source thumbnails, split-view multi-stream grid, and fullscreen zoom/pan.
+- **E2E encrypted chat** — Direct messages, groups, and server channels with local SQLite history, replies, edits, deletes, reactions, images, and avatars.
+- **Online local co-op** — Up to 4 players in split-screen games, fighters, and emulators with separate guest gamepads (Sunshine + Moonlight + ViGEmBus, hardware AV1 / HEVC / H.264, no FPS or resolution caps).
+- **Works without a VPN** — 3-tier hybrid transport (Direct P2P QUIC → 1-hop E2E Peer Relay → Cloud WSS fallback) plus automatic physical adapter pinning for VPN bypass.
 
-<table>
-  <tr>
-    <td>Feature</td>
-    <td><strong>DuoLink</strong></td>
-    <td>Parsec</td>
-    <td>Steam Remote Play Together</td>
-  </tr>
-  <tr>
-    <td>Play without an account on either side</td>
-    <td><strong>Yes, with a session code</strong></td>
-    <td>No</td>
-    <td>No, the host needs Steam</td>
-  </tr>
-  <tr>
-    <td>Non-Steam games and emulators</td>
-    <td><strong>Yes</strong></td>
-    <td>Yes</td>
-    <td>Games with Remote Play Together support</td>
-  </tr>
-  <tr>
-    <td>FPS and resolution caps</td>
-    <td><strong>No built-in caps</strong></td>
-    <td>Limited</td>
-    <td>Limited</td>
-  </tr>
-  <tr>
-    <td>Play without a VPN or manual port forwarding</td>
-    <td><strong>Yes, if direct UDP works</strong></td>
-    <td>Yes, if direct UDP works</td>
-    <td>Yes</td>
-  </tr>
-</table>
+## Quick start
 
-## First session
-
-1. Download and run `DuoLink.exe` on both PCs.
-2. Start the game on the host and select **Create session**.
-3. Send the code to your friend. They select **Connect**, and the host selects **Allow**. Add the second player in the game.
+1. Download and run `Lineup.exe`.
+2. Pick a nickname — no sign-up, email, or password required.
+3. Add friends via `nickname#tag`, create a server, or start a co-op session by code.
 
 > [!IMPORTANT]
-> DuoLink needs WebView2. If it is missing, DuoLink offers to open [Microsoft's download page](https://developer.microsoft.com/microsoft-edge/webview2/#download). On first launch DuoLink automatically downloads pinned, SHA-256-verified builds of Sunshine and Moonlight, and on the first host session Windows may prompt to install ViGEmBus (needed for guest gamepads).
+> Lineup requires Microsoft Edge WebView2 (if missing, it offers [Microsoft's download page](https://developer.microsoft.com/microsoft-edge/webview2/#download)). For co-op game streaming, pinned SHA-256-verified builds of Sunshine and Moonlight download automatically on first use, and Windows may prompt to install ViGEmBus for guest gamepads.
 
-The main download is the installer. Extract the ZIP with `portable` in its name to run DuoLink from its own folder.
+The download link above provides the self-installing `.exe` with auto-updates. Extract `Lineup-2.0.0-portable.zip` to run from a folder.
 
 > [!WARNING]
-> The release EXE is unsigned, so Windows may show a SmartScreen warning. DuoLink’s source is public. With the [build prerequisites](docs/SELF_HOSTING.md#windows-клиент) installed, run `cargo build --release --locked` to build it yourself.
+> Release binaries are unsigned, so Windows SmartScreen may show a warning. Source code is open — install the [build prerequisites](docs/SELF_HOSTING.md#windows-клиент) and run `cargo build --release --locked` to build yourself.
 >
-> Compare `Get-FileHash .\DuoLink.exe -Algorithm SHA256` with `SHA256SUMS.txt` in the release assets. If Defender quarantines a file, check the detection name in Protection history and [submit the file to Microsoft for analysis](https://www.microsoft.com/en-us/wdsi/filesubmission).
+> Verify `Get-FileHash .\Lineup.exe -Algorithm SHA256` against `SHA256SUMS.txt` in the release assets.
 
 ## FAQ
 
 <details>
-<summary>Does my friend need a copy of the game?</summary>
+<summary>Do I need an account or subscription?</summary>
 
-The host's copy is enough. The guest needs DuoLink and a gamepad to play as a second player.
-
-</details>
-
-<details>
-<summary>Can I join without a gamepad?</summary>
-
-Yes, as a spectator. XInput games can see up to four controllers, including the host's. If the game supports controller changes during play, one guest can free a slot for another while staying in the stream.
+No. Your X25519 identity is generated locally and protected with Windows DPAPI. There are no artificial caps on FPS, resolution, or friends.
 
 </details>
 
 <details>
-<summary>What if both networks have strict NAT?</summary>
+<summary>Will existing DuoLink 1.x installations update automatically?</summary>
 
-DuoLink connects directly. If the connection fails, try switching hosts. A public IPv4 address on either side or an open UDP port on the router can help. The release has no built-in relay, though you can run an optional [self-hosted relay (Russian)](docs/SELF_HOSTING.md#свой-ретранслятор).
+Yes. Release 2.0 ships a backward-compatible update asset so existing DuoLink 1.x users auto-update seamlessly to Lineup 2.0 while keeping all friends, settings, and keys.
 
 </details>
 
 <details>
-<summary>How do I invite a friend without copying a session code each time?</summary>
+<summary>Does my friend need a copy of the game for co-op?</summary>
 
-Open **Friends**, save a nickname and add your friend by their nickname and tag or the friend code in Settings. Once they accept, use **Invite**.
+Only the host needs the game. Guests only need Lineup and a gamepad to play (up to 4 XInput controllers, or join as a spectator).
+
+</details>
+
+<details>
+<summary>What if both sides have strict NAT or a VPN enabled?</summary>
+
+Lineup pins direct UDP traffic to the physical adapter to bypass VPNs and uses a 3-tier hybrid transport: direct P2P QUIC first, 1-hop E2E peer relay next, and an E2E cloud WSS fallback when direct UDP is blocked.
 
 </details>
 

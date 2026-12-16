@@ -1,4 +1,4 @@
-﻿# Per-user registration of an installed DuoLink.exe: shortcuts and the Apps & Features entry.
+﻿# Per-user registration of an installed Lineup executable: shortcuts and the Apps & Features entry.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [string]$Version = '',
@@ -10,6 +10,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $links = @(
+    (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Lineup.lnk'),
+    (Join-Path ([Environment]::GetFolderPath('Programs')) 'Lineup.lnk')
+)
+$legacyLinks = @(
     (Join-Path ([Environment]::GetFolderPath('Desktop')) 'DuoLink.lnk'),
     (Join-Path ([Environment]::GetFolderPath('Programs')) 'DuoLink.lnk')
 )
@@ -71,46 +75,50 @@ if ($Remove) {
             $parent = Get-Process -Id $ParentId -ErrorAction SilentlyContinue
             if ($parent) { Wait-Process -InputObject $parent -Timeout 15 }
         }
-        $running = Get-Process -Name 'DuoLink' -ErrorAction SilentlyContinue | Where-Object {
+        $running = Get-Process -Name 'DuoLink', 'Lineup' -ErrorAction SilentlyContinue | Where-Object {
             try { $_.Path -ieq $Exe } catch { $false }
         }
-        if ($running) { throw 'Закройте DuoLink через значок в трее и повторите.' }
+        if ($running) { throw 'Закройте Lineup через значок в трее и повторите.' }
 
         Remove-DuoLinkFiles ([Environment]::GetFolderPath('LocalApplicationData')) $Exe
-        foreach ($link in $links) {
+        foreach ($link in ($links + $legacyLinks)) {
             if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force }
         }
         $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
         if (Test-Path -LiteralPath $runKey) {
             Remove-ItemProperty -Path $runKey -Name 'DuoLink' -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $runKey -Name 'Lineup' -ErrorAction SilentlyContinue
         }
         if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }
-        [void][System.Windows.Forms.MessageBox]::Show('DuoLink удалён.', 'DuoLink', 'OK', 'Information')
+        [void][System.Windows.Forms.MessageBox]::Show('Lineup удалён.', 'Lineup', 'OK', 'Information')
         exit 0
     }
     catch {
-        $message = "Не удалось удалить DuoLink.`r`n$($_.Exception.Message)"
-        [void][System.Windows.Forms.MessageBox]::Show($message, 'DuoLink', 'OK', 'Error')
+        $message = "Не удалось удалить Lineup.`r`n$($_.Exception.Message)"
+        [void][System.Windows.Forms.MessageBox]::Show($message, 'Lineup', 'OK', 'Error')
         exit 1
     }
 }
 
 $folder = Split-Path -LiteralPath $Exe
 $shell = New-Object -ComObject WScript.Shell
+foreach ($old in $legacyLinks) {
+    if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
+}
 foreach ($link in $links) {
     $shortcut = $shell.CreateShortcut($link)
     $shortcut.TargetPath = $Exe
     $shortcut.WorkingDirectory = $folder
     $shortcut.IconLocation = "$Exe,0"
-    $shortcut.Description = 'Локальный кооп по сети'
+    $shortcut.Description = 'Голос, серверы, демонстрация экрана и локальный кооп'
     $shortcut.Save()
 }
 
 New-Item -Path $key -Force | Out-Null
 $values = @{
-    DisplayName     = 'DuoLink'
+    DisplayName     = 'Lineup'
     DisplayVersion  = $Version
-    Publisher       = 'DuoLink'
+    Publisher       = 'Lineup'
     DisplayIcon     = "$Exe,0"
     InstallLocation = $folder
     UninstallString = "`"$Exe`" --uninstall"
