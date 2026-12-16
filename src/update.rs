@@ -31,7 +31,6 @@ const REPOSITORY: &str = "roudinn/duolink";
 const ASSET: &str = "Lineup.exe";
 const LEGACY_ASSET: &str = "DuoLink.exe";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const RECHECK: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "snake_case", tag = "state", content = "version")]
@@ -430,7 +429,7 @@ pub struct Updater {
 }
 
 impl Updater {
-    /// Checks shortly after start and then every few hours, or on `check_now`.
+    /// Checks once at startup, and afterwards only when explicitly triggered via `check_now`.
     pub fn start(wake: Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
         if !updatable(&exe) {
@@ -442,12 +441,13 @@ impl Updater {
         let stopping = Arc::new(Mutex::new(false));
         let worker_stopping = stopping.clone();
         let worker = thread::spawn(move || {
-            // Right away: an update found at launch installs before anything starts.
-            let mut wait = Duration::ZERO;
+            // Check once immediately at launch; subsequent checks run only on manual trigger.
+            let mut startup = true;
             loop {
-                match triggers.recv_timeout(wait) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                if startup {
+                    startup = false;
+                } else if triggers.recv().is_err() {
+                    return;
                 }
                 if *worker_stopping.lock().unwrap() {
                     return;
@@ -469,7 +469,6 @@ impl Updater {
                 if ready || *worker_stopping.lock().unwrap() {
                     return;
                 }
-                wait = RECHECK;
             }
         });
         Some(Self { statuses, trigger, stopping, worker: Some(worker), exe })
