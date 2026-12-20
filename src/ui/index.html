@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>Lineup</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=2.0.1">
-  <script src="/i18n.js?v=2.0.1" defer></script>
-  <script src="/sounds.js?v=2.0.1" defer></script>
-  <script src="/app.js?v=2.0.1" defer></script>
+  <link rel="stylesheet" href="/style.css?v=2.0.2">
+  <script src="/i18n.js?v=2.0.2" defer></script>
+  <script src="/sounds.js?v=2.0.2" defer></script>
+  <script src="/app.js?v=2.0.2" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -411,15 +411,19 @@
             </div>
           </div>
           <div class="row">
-            <span class="label">Кадры</span>
+            <span class="label">Частота кадров</span>
             <div class="pill-group">
               <button type="button" class="pill is-active" data-action="picker_fps" data-id="60">60 FPS</button>
               <button type="button" class="pill" data-action="picker_fps" data-id="30">30 FPS</button>
             </div>
           </div>
           <label class="row">
-            <span class="row-text"><span class="label">Передавать звук</span><small>Звук игры и системы без эха голоса</small></span>
+            <span class="row-text"><span class="label">Передавать звук</span><small>Звук выбранного окна или всего компьютера</small></span>
             <input id="picker-audio" type="checkbox" role="switch" checked>
+          </label>
+          <label class="row">
+            <span class="row-text"><span class="label">Показывать курсор</span><small>Выключите, если у игры свой указатель</small></span>
+            <input id="picker-cursor" type="checkbox" role="switch" checked>
           </label>
         </div>
         <div class="picker-actions">
@@ -508,7 +512,7 @@
           <input id="server-invite-link" class="field mono" readonly aria-label="Ссылка-приглашение">
           <button type="button" class="btn primary small" data-action="copy_server_invite"><svg aria-hidden="true"><use href="#i-copy"/></svg><span>Копировать</span></button>
         </div>
-        <p class="hint">Любой пользователь Lineup сможет войти на сервер по этой ссылке.</p>
+        <p class="hint">По ссылке может войти любой пользователь Lineup.</p>
         <p id="server-invite-friends-label" class="section">Пригласить друзей</p>
         <div id="server-invite-friends" class="group"></div>
       </div>
@@ -613,7 +617,7 @@
             <label for="language" class="label">Язык</label>
             <span class="select-wrap"><select id="language" class="inline"><option value="ru">Русский</option><option value="en">English</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
           </div>
-          <label class="row"><span class="row-text"><span class="label">Звуки интерфейса</span><small>Звонки, мут, демка и сообщения</small></span><input id="ui-sounds" type="checkbox" role="switch" checked></label>
+          <label class="row"><span class="row-text"><span class="label">Звуки интерфейса</span><small>Звонки, сообщения и уведомления</small></span><input id="ui-sounds" type="checkbox" role="switch" checked></label>
           <label class="row"><span class="row-text"><span class="label">Не беспокоить</span><small>Отключает звуки, звонки и уведомления</small></span><input id="pref-dnd" type="checkbox" role="switch"></label>
           <label id="discord-row" class="row" hidden><span class="row-text"><span class="label">Статус в Discord</span><small>Только число игроков, без имён</small></span><input id="discord" type="checkbox" role="switch"></label>
           <label class="row"><span class="label">Запускать с Windows</span><input id="autostart" type="checkbox" role="switch"></label>
@@ -655,13 +659,13 @@
             <label for="voice-noise" class="label">Шумоподавление</label>
             <span class="select-wrap wide-select"><select id="voice-noise" class="inline"><option value="strong">Максимальный</option><option value="standard">Мягкий</option><option value="off">Выкл</option></select><svg aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
           </div>
-          <label class="row"><span class="row-text"><span class="label">Авточувствительность</span><small>Сама подстраивает порог тишины</small></span><input id="voice-auto-sens" type="checkbox" role="switch" checked></label>
+          <label class="row"><span class="row-text"><span class="label">Авточувствительность</span><small>Подбирает порог включения микрофона</small></span><input id="voice-auto-sens" type="checkbox" role="switch" checked></label>
           <div id="voice-sens-row" class="row" hidden>
             <span class="row-text"><span class="label">Чувствительность ввода</span><small id="voice-sens-val">-45 дБ</small></span>
             <input id="voice-sens" class="slider" type="range" min="-60" max="-10" value="-45" aria-label="Порог чувствительности">
           </div>
           <label class="row"><span class="row-text"><span class="label">Авторегулировка громкости</span><small>Выравнивает громкость речи</small></span><input id="voice-agc" type="checkbox" role="switch" checked></label>
-          <label class="row"><span class="row-text"><span class="label">Приглушать демку при речи</span><small>Делает звук трансляции тише, когда говорят</small></span><input id="voice-ducking" type="checkbox" role="switch" checked></label>
+          <label class="row"><span class="row-text"><span class="label">Приглушать трансляцию</span><small>Пока кто-то говорит в звонке</small></span><input id="voice-ducking" type="checkbox" role="switch" checked></label>
           <label class="row"><span class="row-text"><span class="label">Эхоподавление</span><small>Убирает звук колонок из микрофона</small></span><input id="voice-aec" type="checkbox" role="switch"></label>
           <label class="row"><span class="row-text"><span class="label">Push-to-Talk</span><small id="voice-ptt-hint">Клавиша: V</small></span><input id="voice-ptt" type="checkbox" role="switch"></label>
         </div>
@@ -696,32 +700,73 @@
         </div>
       </div>
       <div id="settings-pane-hotkeys" class="sheet" hidden>
+        <div class="hotkey-foot">
+          <small class="muted">Выберите действие и нажмите клавиши. Ctrl, Shift и Alt можно назначить отдельно.</small>
+          <button type="button" class="btn small" data-action="reset_hotkeys">Сбросить</button>
+        </div>
         <p class="section">Звонок и голос</p>
-        <div id="hotkeys-list" class="group">
+        <div class="group hotkey-list" id="hotkeys-list">
           <div class="row">
-            <span class="label">Микрофон</span>
-            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="mute">Ctrl+Shift+M</button>
+            <span class="label">Микрофон вкл./выкл.</span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="mute"></button>
+            <button type="button" class="round small" data-action="clear_hotkey" data-id="mute"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
           </div>
           <div class="row">
-            <span class="label">Звук звонка</span>
-            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="deafen">Ctrl+Shift+D</button>
+            <span class="label">Звук вкл./выкл.</span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="deafen"></button>
+            <button type="button" class="round small" data-action="clear_hotkey" data-id="deafen"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
           </div>
           <div class="row">
             <span class="label">Push-to-Talk</span>
-            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="ptt">V</button>
-          </div>
-          <div class="row">
-            <span class="label">Демонстрация экрана</span>
-            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="screen">Ctrl+Shift+S</button>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="ptt"></button>
+            <button type="button" class="round small" data-action="clear_hotkey" data-id="ptt"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
           </div>
           <div class="row">
             <span class="label">Завершить звонок</span>
-            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="leave">Ctrl+Shift+E</button>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="leave"></button>
+            <button type="button" class="round small" data-action="clear_hotkey" data-id="leave"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
           </div>
         </div>
-        <div class="hotkey-foot">
-          <small class="muted">Нажмите на клавишу, чтобы переназначить. Esc — отмена, Backspace — очистить.</small>
-          <button type="button" class="btn small" data-action="reset_hotkeys">Сбросить</button>
+        <p class="section">Микрофон и звук</p>
+        <div class="group hotkey-list">
+          <div class="row">
+            <span class="label">Выключить микрофон</span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="mic_off"></button>
+            <button type="button" class="round small" data-action="clear_hotkey" data-id="mic_off"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+          </div>
+          <div class="row">
+            <span class="label">Включить микрофон</span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="mic_on"></button>
+            <button type="button" class="round small" data-action="clear_hotkey" data-id="mic_on"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+          </div>
+          <div class="row">
+            <span class="label">Выключить звук звонка</span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="sound_off"></button>
+            <button type="button" class="round small" data-action="clear_hotkey" data-id="sound_off"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+          </div>
+          <div class="row">
+            <span class="label">Включить звук звонка</span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="sound_on"></button>
+            <button type="button" class="round small" data-action="clear_hotkey" data-id="sound_on"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+          </div>
+        </div>
+        <p class="section">Видео и трансляция</p>
+        <div class="group hotkey-list">
+          <div class="row">
+            <span class="label">Демонстрация экрана</span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="screen"></button>
+            <button type="button" class="round small" data-action="clear_hotkey" data-id="screen"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+          </div>
+          <div class="row">
+            <span class="label">Камера</span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="camera"></button>
+            <button type="button" class="round small" data-action="clear_hotkey" data-id="camera"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+          </div>
+          <div class="row">
+            <span class="label">Остановить трансляцию</span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="stop_share"></button>
+            <button type="button" class="round small" data-action="clear_hotkey" data-id="stop_share"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+          </div>
         </div>
       </div>
       <p id="settings-feedback" class="dialog-feedback" role="status" hidden></p>
@@ -743,7 +788,7 @@
       </div>
       <input id="peer-menu-vol" class="slider wide" type="range" min="0" max="200" value="100" aria-label="Громкость пользователя">
     </div>
-    <button type="button" id="peer-menu-mute" class="peer-menu-btn" data-action="peer_menu_mute">Замутить для себя</button>
+    <button type="button" id="peer-menu-mute" class="peer-menu-btn" data-action="peer_menu_mute">Выключить звук для себя</button>
     <button type="button" id="peer-menu-watch" class="peer-menu-btn" data-action="peer_menu_watch" hidden>Смотреть экран</button>
     <button type="button" class="peer-menu-btn" data-action="peer_menu_profile">Профиль</button>
   </div>

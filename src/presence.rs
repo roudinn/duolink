@@ -207,33 +207,33 @@ fn activity(status: &Status, started: u64, english: bool) -> Value {
     let body = match (status, english) {
         (Status::Off, _) => None,
         (Status::Idle, false) => Some(json!({
-            "details": "В приложении DuoLink",
+            "details": "В приложении Lineup",
             "state": "Игра с друзьями по сети",
             "timestamps": { "start": started },
         })),
         (Status::Idle, true) => Some(json!({
-            "details": "In DuoLink",
+            "details": "In Lineup",
             "state": "Playing local co-op online",
             "timestamps": { "start": started },
         })),
         (Status::Lobby { players, max }, false) => Some(json!({
-            "details": "Лобби DuoLink",
+            "details": "Лобби Lineup",
             "state": if *players > 1 { "Играют вместе" } else { "Ждёт игроков" },
             "timestamps": { "start": started },
             "party": { "id": "duolink-lobby", "size": [players, max] },
         })),
         (Status::Lobby { players, max }, true) => Some(json!({
-            "details": "DuoLink Lobby",
+            "details": "Lineup Lobby",
             "state": if *players > 1 { "Playing together" } else { "Waiting for players" },
             "timestamps": { "start": started },
             "party": { "id": "duolink-lobby", "size": [players, max] },
         })),
         (Status::Playing, false) => Some(json!({
-            "details": "Играет вместе по DuoLink",
+            "details": "Играет вместе через Lineup",
             "timestamps": { "start": started },
         })),
         (Status::Playing, true) => Some(json!({
-            "details": "Playing together on DuoLink",
+            "details": "Playing together on Lineup",
             "timestamps": { "start": started },
         })),
     };
@@ -315,7 +315,7 @@ mod tests {
         let alone = activity(&Status::Lobby { players: 1, max: 5 }, 100, false).to_string();
         assert!(alone.contains("Ждёт игроков"));
         assert!(activity(&Status::Off, 100, false)["args"]["activity"].is_null());
-        assert!(activity(&Status::Idle, 100, false).to_string().contains("В приложении DuoLink"));
+        assert!(activity(&Status::Idle, 100, false).to_string().contains("В приложении Lineup"));
         assert!(activity(&Status::Playing, 100, false).to_string().contains("Играет вместе"));
         assert!(activity(&Status::Playing, 100, true).to_string().contains("Playing together"));
     }

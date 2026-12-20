@@ -1,11 +1,6 @@
-//! Discord-grade P2P voice call engine:
-//! - WASAPI 48 kHz capture & playback (MMCSS Pro Audio) with live hot-swap when changing devices.
-//! - Clean 48 kHz DSP: 75 Hz HPF -> Clean Echo Suppressor -> RNNoise (`nnnoiseless`) ->
-//!   Input Sensitivity Gate (auto or manual dB threshold, 600 ms hangover so word endings are
-//!   NEVER clipped) -> soft limiter.
-//! - 96 kbps Fullband Opus (48 kHz, 20 ms, in-band FEC, DTX off).
-//! - Ordered `BTreeMap` jitter buffer (40 ms target) + per-peer volume (0–200%) & local mute.
-//! - Standalone `MicTest` loopback so users can hear exactly how they sound in Settings.
+//! Voice capture, Opus transport, playback and local microphone tests.
+//! WASAPI provides 48 kHz mono samples. DSP runs in 10 ms blocks,
+//! with one Opus packet per 20 ms of audio.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -27,7 +22,6 @@ use crate::mesh::PeerMesh;
 const RATE: u32 = 48_000;
 const FRAME_10MS: usize = RNNOISE_FRAME; // 480 samples @ 48 kHz
 const FRAME_20MS: usize = FRAME_10MS * 2; // 960 samples @ 48 kHz
-/// Studio-grade 128 kbps Fullband Opus voice (max clarity & transparency).
 const VOICE_BITRATE: u32 = 128_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,64 +267,88 @@ impl VoiceEnhancer {
     }
 }
 
-/// Clean, zero-artifact acoustic echo suppressor with 260 ms acoustic delay window.
+/// Search for a delayed copy of the actual playback signal, never infer echo
+/// from the relative volume of two people. The reference is voice-only.
 struct EchoSuppressor {
-    far_window: VecDeque<f32>,
-    gain: f32,
-    echo_hold: u32,
+    reference: Vec<f32>,
+    coarse: Vec<f32>,
+    high_pass: HighPass120,
 }
 
 impl EchoSuppressor {
-    const WINDOW_FRAMES: usize = 26; // 260 ms covers WASAPI render+capture+room acoustic path
+    const STRIDE: usize = 6; // search at 8 kHz, then refine at 48 kHz
+    const HISTORY: usize = 27 * FRAME_10MS; // current frame + 260 ms of delay
 
     fn new() -> Self {
         Self {
-            far_window: VecDeque::with_capacity(Self::WINDOW_FRAMES + 2),
-            gain: 1.0,
-            echo_hold: 0,
+            reference: vec![0.0; Self::HISTORY],
+            coarse: vec![0.0; Self::HISTORY / Self::STRIDE],
+            high_pass: HighPass120::new(),
         }
     }
 
-    /// Processes a 10 ms frame in-place. Returns `true` when actively suppressing echo bleed.
-    fn process(&mut self, near: &mut [f32], far_rms: f32) -> bool {
-        if self.far_window.len() >= Self::WINDOW_FRAMES {
-            self.far_window.pop_front();
+    fn downsample(frame: &[f32], output: &mut [f32]) {
+        for (src, dst) in frame.as_chunks::<{ Self::STRIDE }>().0.iter().zip(output) {
+            *dst = src.iter().sum::<f32>() / Self::STRIDE as f32;
         }
-        self.far_window.push_back(far_rms);
+    }
 
-        let far_peak = self.far_window.iter().copied().fold(0.0f32, f32::max);
-        let near_rms = (near.iter().map(|s| s * s).sum::<f32>() / near.len().max(1) as f32).sqrt();
-
-        let target = if far_peak > 0.006 {
-            if near_rms < far_peak * 0.55 {
-                self.echo_hold = 16; // 160 ms acoustic tail hangover
-                0.001 // -60 dB: true silence so RNNoise/AGC never amplify leaked echo
-            } else if near_rms < far_peak * 0.85 {
-                self.echo_hold = self.echo_hold.max(6);
-                0.28
-            } else {
-                // Clear double-talk: user speaking loudly into close mic
-                self.echo_hold = 0;
-                1.0
+    /// Return the best normalized correlation squared, offset and signed gain.
+    fn best_match(near: &[f32], history: &[f32]) -> (f32, usize, f32) {
+        let power = near.iter().map(|x| x * x).sum::<f32>();
+        let min_power = 0.006_f32.powi(2) * near.len() as f32;
+        let mut best = (0.0, 0, 0.0);
+        if power < 1e-8 {
+            return best;
+        }
+        let mut energy = history[..near.len()].iter().map(|x| x * x).sum::<f32>();
+        for (i, candidate) in history.windows(near.len()).enumerate() {
+            if i > 0 {
+                let added = candidate[near.len() - 1];
+                let removed = history[i - 1];
+                energy += added * added - removed * removed;
             }
-        } else if self.echo_hold > 0 {
-            self.echo_hold -= 1;
-            0.005
-        } else {
-            1.0
-        };
-
-        // Per-sample exponential coefficients for 48 kHz (~4 ms fast duck, ~110 ms smooth release).
-        let coeff = if target < self.gain {
-            smooth_coeff(0.004)
-        } else {
-            smooth_coeff(0.110)
-        };
-        for s in near.iter_mut() {
-            self.gain += (target - self.gain) * coeff;
-            *s *= self.gain;
+            if energy < min_power {
+                continue;
+            }
+            let dot = near.iter().zip(candidate).map(|(a, b)| a * b).sum::<f32>();
+            let score = dot * dot / (energy * power);
+            if score > best.0 {
+                best = (score, i, dot / energy);
+            }
         }
-        self.gain < 0.25
+        best
+    }
+
+    fn process(&mut self, near: &mut [f32; FRAME_10MS], far: &[f32; FRAME_10MS]) {
+        const SMALL: usize = FRAME_10MS / EchoSuppressor::STRIDE;
+        self.reference.copy_within(FRAME_10MS.., 0);
+        let last = &mut self.reference[Self::HISTORY - FRAME_10MS..];
+        last.copy_from_slice(far);
+        // Match the phase response already applied to the microphone.
+        self.high_pass.process(last);
+        self.coarse.copy_within(SMALL.., 0);
+        Self::downsample(last, &mut self.coarse[Self::HISTORY / Self::STRIDE - SMALL..]);
+
+        let mut small = [0.0; SMALL];
+        Self::downsample(near, &mut small);
+        let (score, offset, _) = Self::best_match(&small, &self.coarse);
+        if score < 0.45 {
+            return;
+        }
+        let center = offset * Self::STRIDE;
+        let start = center.saturating_sub(Self::STRIDE);
+        let end = (center + FRAME_10MS + Self::STRIDE).min(Self::HISTORY);
+        let (score, offset, gain) = Self::best_match(near, &self.reference[start..end]);
+        if score < 0.64 || gain.abs() > 0.95 {
+            return;
+        }
+        // Subtract only the correlated component. A second speaker can be
+        // much quieter than the echo, and must still reach the speech gate.
+        let reference = &self.reference[start + offset..];
+        for (mic, echo) in near.iter_mut().zip(reference) {
+            *mic -= gain * echo;
+        }
     }
 }
 
@@ -474,11 +492,8 @@ impl MicProcessor {
 
         self.hpf.process(frame);
 
-        let mut echo_suppressed = false;
         if prefs.aec {
-            let far_rms =
-                (far_ref.iter().map(|s| s * s).sum::<f32>() / FRAME_10MS as f32).sqrt();
-            echo_suppressed = self.echo.process(frame, far_rms);
+            self.echo.process(frame, far_ref);
         }
 
         // Apply user mic gain before RNNoise/gate so quiet microphones trigger reliably.
@@ -527,10 +542,7 @@ impl MicProcessor {
         // Hysteresis gate: strict on OPENING (rejects headset bumps & distant TikTok),
         // gentle on HOLDING (preserves natural speech tails & quiet endings).
         let is_currently_open = self.hold_frames > 0;
-        let triggered = if echo_suppressed {
-            self.speech_streak = 0;
-            false
-        } else if prefs.auto_sensitivity {
+        let triggered = if prefs.auto_sensitivity {
             if self.vad_smooth < 0.18 && rms < 0.015 {
                 self.noise_floor = self.noise_floor * 0.97 + rms * 0.03;
             }
@@ -790,10 +802,114 @@ struct VoiceState {
     screen_audio: HashMap<[u8; 32], PeerAudio>,
     peer_screen_volumes: HashMap<[u8; 32], f32>,
     screen_volume: f32,
+    duck_gain: f32,
     /// Only play screen-share audio for the stream(s) the user is actively watching
     /// (supports split-view multi-stream while preventing unwanted background stream noise).
     watched_screens: HashSet<[u8; 32]>,
     far_ref: VecDeque<[f32; FRAME_10MS]>,
+}
+
+impl VoiceState {
+    fn new(call_hash: u32, prefs: VoicePrefs, muted: bool, deafened: bool) -> Self {
+        Self {
+            prefs,
+            peers: Vec::new(),
+            call_hash,
+            muted,
+            deafened,
+            ptt_pressed: false,
+            peer_audio: HashMap::new(),
+            peer_volumes: HashMap::new(),
+            peer_mutes: HashSet::new(),
+            screen_audio: HashMap::new(),
+            peer_screen_volumes: HashMap::new(),
+            screen_volume: 1.0,
+            duck_gain: 1.0,
+            watched_screens: HashSet::new(),
+            far_ref: VecDeque::with_capacity(8),
+        }
+    }
+
+    fn set_controls(&mut self, muted: bool, deafened: bool) {
+        self.muted = muted;
+        self.deafened = deafened;
+        if deafened {
+            // Deafen only the voice channel. A watched stream has its own
+            // volume control and must keep playing without a decoder reset.
+            self.far_ref.clear();
+            self.peer_audio.clear();
+        }
+    }
+
+    fn push_packet(&mut self, from: [u8; 32], screen: bool, hash: u32, seq: u32, data: &[u8]) {
+        if self.call_hash != hash || (self.deafened && !screen) {
+            return;
+        }
+        let (streams, volume, muted) = if screen {
+            if !self.watched_screens.contains(&from) {
+                return;
+            }
+            let volume = self.peer_screen_volumes.get(&from).copied().unwrap_or(self.screen_volume);
+            (&mut self.screen_audio, volume, false)
+        } else {
+            let volume = self.peer_volumes.get(&from).copied().unwrap_or(1.0);
+            (&mut self.peer_audio, volume, self.peer_mutes.contains(&from))
+        };
+        let audio = match streams.entry(from) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let Some(audio) = PeerAudio::new() else { return };
+                e.insert(audio)
+            }
+        };
+        audio.volume = volume;
+        audio.muted = muted;
+        audio.push(seq, data.to_vec());
+    }
+
+    fn mix_20ms(&mut self, mix: &mut [f32; FRAME_20MS]) -> bool {
+        mix.fill(0.0);
+        let mut any = false;
+        let mut samples = [0.0; FRAME_20MS];
+        if !self.deafened {
+            for peer in self.peer_audio.values_mut() {
+                if peer.pop_20ms(&mut samples) {
+                    any = true;
+                    for (dst, src) in mix.iter_mut().zip(&samples) {
+                        *dst += src;
+                    }
+                }
+            }
+        }
+        // Keep the per-peer voice sum independent of screen audio and ducking.
+        // Echo cancellation uses only the voices actually sent to the speakers.
+        for chunk in mix.as_chunks::<FRAME_10MS>().0 {
+            if self.far_ref.len() >= 8 {
+                self.far_ref.pop_front();
+            }
+            self.far_ref.push_back(*chunk);
+        }
+        if self.deafened || self.watched_screens.is_empty() {
+            self.duck_gain = 1.0;
+        } else {
+            let energy = mix.iter().map(|v| v * v).sum::<f32>() / FRAME_20MS as f32;
+            let speaking = energy.sqrt() > 0.012 || self.peer_audio.values().any(|p| p.speaking);
+            let target = if self.prefs.ducking && speaking { 0.42 } else { 1.0 };
+            let alpha = if target < self.duck_gain { 0.35 } else { 0.06 };
+            self.duck_gain += (target - self.duck_gain) * alpha;
+        }
+        for watched in &self.watched_screens {
+            if let Some(stream) = self.screen_audio.get_mut(watched)
+                && stream.pop_20ms(&mut samples)
+            {
+                any = true;
+                for (dst, src) in mix.iter_mut().zip(&samples) {
+                    *dst += src * self.duck_gain;
+                }
+            }
+        }
+        any
+    }
 }
 
 pub struct VoiceEngine {
@@ -806,75 +922,20 @@ pub struct VoiceEngine {
 }
 
 impl VoiceEngine {
-    pub fn start(mesh: Arc<PeerMesh>, call_hash: u32, prefs: VoicePrefs) -> Self {
-        let state = Arc::new(Mutex::new(VoiceState {
-            prefs,
-            peers: Vec::new(),
-            call_hash,
-            muted: false,
-            deafened: false,
-            ptt_pressed: false,
-            peer_audio: HashMap::new(),
-            peer_volumes: HashMap::new(),
-            peer_mutes: HashSet::new(),
-            screen_audio: HashMap::new(),
-            peer_screen_volumes: HashMap::new(),
-            screen_volume: 1.0,
-            watched_screens: HashSet::new(),
-            far_ref: VecDeque::with_capacity(8),
-        }));
+    pub fn start(
+        mesh: Arc<PeerMesh>, call_hash: u32, prefs: VoicePrefs, muted: bool, deafened: bool,
+    ) -> Self {
+        let state = Arc::new(Mutex::new(VoiceState::new(call_hash, prefs, muted, deafened)));
         let running = Arc::new(AtomicBool::new(true));
         let mic_level_bits = Arc::new(AtomicU32::new(0));
         let self_speaking = Arc::new(AtomicBool::new(false));
 
         let sink_state = state.clone();
         mesh.set_voice_sink(Some(Arc::new(move |from, is_screen, hash, seq, data| {
-            let mut guard = sink_state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.call_hash != hash {
-                return;
-            }
-            if is_screen {
-                if !guard.watched_screens.contains(&from) {
-                    return;
-                }
-                let screen_vol = guard
-                    .peer_screen_volumes
-                    .get(&from)
-                    .copied()
-                    .unwrap_or(guard.screen_volume);
-                let entry = match guard.screen_audio.entry(from) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let Some(mut sa) = PeerAudio::new() else {
-                            return;
-                        };
-                        sa.volume = screen_vol;
-                        e.insert(sa)
-                    }
-                };
-                entry.volume = screen_vol;
-                entry.push(seq, data.to_vec());
-            } else {
-                if guard.deafened {
-                    return;
-                }
-                let vol = guard.peer_volumes.get(&from).copied().unwrap_or(1.0);
-                let muted = guard.peer_mutes.contains(&from);
-                let entry = match guard.peer_audio.entry(from) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let Some(mut pa) = PeerAudio::new() else {
-                            return;
-                        };
-                        pa.volume = vol;
-                        pa.muted = muted;
-                        e.insert(pa)
-                    }
-                };
-                entry.volume = vol;
-                entry.muted = muted;
-                entry.push(seq, data.to_vec());
-            }
+            sink_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_packet(from, is_screen, hash, seq, data);
         })));
 
         let cap_state = state.clone();
@@ -916,21 +977,12 @@ impl VoiceEngine {
         s.peers = peers;
     }
 
-    pub fn set_muted(&self, muted: bool) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).muted = muted;
-    }
-
-    pub fn set_deafened(&self, deafened: bool) {
+    pub fn set_controls(&self, muted: bool, deafened: bool) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.deafened = deafened;
-        if deafened {
-            s.far_ref.clear();
-            for pa in s.peer_audio.values_mut() {
-                pa.queue.clear();
-                pa.primed = false;
-                pa.next_seq = None;
-                pa.speaking = false;
-            }
+        s.set_controls(muted, deafened);
+        if muted || deafened {
+            self.self_speaking.store(false, Ordering::Relaxed);
+            self.mic_level_bits.store(0, Ordering::Relaxed);
         }
     }
 
@@ -942,7 +994,11 @@ impl VoiceEngine {
     }
 
     pub fn set_prefs(&self, prefs: VoicePrefs) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).prefs = prefs;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.prefs.ptt != prefs.ptt {
+            state.ptt_pressed = false;
+        }
+        state.prefs = prefs;
     }
 
     pub fn set_peer_volume(&self, peer: [u8; 32], vol: f32) {
@@ -1731,7 +1787,6 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
 
             let mut mix = [0.0f32; FRAME_20MS];
-            let mut peer_buf = [0.0f32; FRAME_20MS];
             let default_ren_changed = Arc::new(AtomicBool::new(false));
             let _watcher = VoiceDeviceWatcherGuard::register(
                 &enumerator,
@@ -1792,7 +1847,6 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                     continue;
                 }
 
-                let mut duck_gain = 1.0f32;
                 while running.load(Ordering::Relaxed) {
                     if state
                         .lock()
@@ -1815,58 +1869,7 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                         continue;
                     }
 
-                    mix.fill(0.0);
-                    let mut any = false;
-                    {
-                        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                        if !s.deafened {
-                            for peer in s.peer_audio.values_mut() {
-                                if peer.pop_20ms(&mut peer_buf) {
-                                    any = true;
-                                    for (m, &p) in mix.iter_mut().zip(peer_buf.iter()) {
-                                        *m += p;
-                                    }
-                                }
-                            }
-                        }
-                        // Feed ONLY peer voice (not screen-share game/video audio) into the AEC
-                        // far-end reference so watching a loud stream never mutes the local mic.
-                        for chunk in mix.as_chunks::<FRAME_10MS>().0 {
-                            if s.far_ref.len() >= 8 {
-                                s.far_ref.pop_front();
-                            }
-                            s.far_ref.push_back(*chunk);
-                        }
-                        // Smart Auto-Ducking: softly lower watched stream audio while anyone
-                        // is speaking so voices stay effortlessly clear over game/video sound.
-                        let voice_energy: f32 =
-                            mix.iter().map(|v| v * v).sum::<f32>() / (FRAME_20MS as f32);
-                        let voice_speaking = voice_energy.sqrt() > 0.012
-                            || s.peer_audio.values().any(|p| p.speaking);
-                        let duck_target = if s.prefs.ducking && voice_speaking {
-                            0.42f32
-                        } else {
-                            1.0f32
-                        };
-                        let duck_alpha = if duck_target < duck_gain { 0.35 } else { 0.06 };
-                        duck_gain += (duck_target - duck_gain) * duck_alpha;
-
-                        if !s.watched_screens.is_empty() {
-                            let watched_list: Vec<[u8; 32]> =
-                                s.watched_screens.iter().copied().collect();
-                            for watched in watched_list {
-                                if let Some(sa) = s.screen_audio.get_mut(&watched)
-                                    && sa.pop_20ms(&mut peer_buf)
-                                {
-                                    any = true;
-                                    for (m, &p) in mix.iter_mut().zip(peer_buf.iter()) {
-                                        *m += p * duck_gain;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
+                    let any = state.lock().unwrap_or_else(|e| e.into_inner()).mix_20ms(&mut mix);
                     if let Ok(ptr) = render.GetBuffer(FRAME_20MS as u32) {
                         let out =
                             std::slice::from_raw_parts_mut(ptr as *mut f32, FRAME_20MS * 2);
@@ -1989,6 +1992,78 @@ impl Drop for VoiceDeviceWatcherGuard {
 mod tests {
     use super::*;
 
+    fn opus_tone(hz: f32, level: f32) -> Vec<Vec<u8>> {
+        let mut encoder = Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Audio).unwrap();
+        encoder.set_bitrate(Bitrate::Value(VOICE_BITRATE)).unwrap();
+        (0..6).map(|frame| {
+            let samples: [u16; FRAME_20MS] = std::array::from_fn(|i| {
+                (tone(frame * FRAME_20MS + i, hz) * level * 32767.0) as i16 as u16
+            });
+            let mut buf = [0u8; 512];
+            let n = encoder.encode_to_slice(&samples, &mut buf).unwrap();
+            buf[..n].to_vec()
+        }).collect()
+    }
+
+    #[test]
+    fn two_opus_voices_keep_their_solo_levels() {
+        let mut quiet = VoiceState::new(42, VoicePrefs::default(), false, false);
+        let mut loud = VoiceState::new(42, VoicePrefs::default(), false, false);
+        let mut both = VoiceState::new(42, VoicePrefs::default(), false, false);
+        for (peer, single, packets) in [
+            ([1; 32], &mut quiet, opus_tone(425.0, 0.03)),
+            ([2; 32], &mut loud, opus_tone(761.0, 0.3)),
+        ] {
+            for (seq, packet) in packets.iter().enumerate() {
+                single.push_packet(peer, false, 42, seq as u32, packet);
+                both.push_packet(peer, false, 42, seq as u32, packet);
+            }
+        }
+        for _ in 0..6 {
+            let mut a = [0.0; FRAME_20MS];
+            let mut b = a;
+            let mut sum = a;
+            assert!(quiet.mix_20ms(&mut a) && loud.mix_20ms(&mut b) && both.mix_20ms(&mut sum));
+            assert!(a.iter().any(|s| s.abs() > 0.015));
+            assert!(b.iter().any(|s| s.abs() > 0.15));
+            for i in 0..FRAME_20MS {
+                assert!((soft_limit(sum[i], 0.92) - b[i] - a[i]).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn watched_stream_keeps_playing_through_mute_and_deafen() {
+        let mut state = VoiceState::new(42, VoicePrefs::default(), false, false);
+        let mut reference = VoiceState::new(42, VoicePrefs::default(), false, false);
+        let peer = [7; 32];
+        let packets = opus_tone(810.0, 0.2);
+        for s in [&mut state, &mut reference] {
+            s.watched_screens.insert(peer);
+            s.peer_volumes.insert(peer, 0.7);
+            s.peer_screen_volumes.insert(peer, 0.4);
+            s.push_packet(peer, true, 42, 0, &packets[0]);
+        }
+        let controls = [(false, false), (true, false), (true, true), (false, true), (false, false)];
+        for (i, (mute, deafen)) in controls.into_iter().enumerate() {
+            state.set_controls(mute, deafen);
+            if deafen {
+                state.push_packet(peer, false, 42, i as u32, &packets[i]);
+                assert!(state.peer_audio.is_empty());
+            }
+            let mut actual = [0.0; FRAME_20MS];
+            let mut expected = actual;
+            for (s, out) in [(&mut state, &mut actual), (&mut reference, &mut expected)] {
+                s.push_packet(peer, true, 42, (i + 1) as u32, &packets[i + 1]);
+                assert!(s.mix_20ms(out));
+            }
+            assert!(actual.iter().any(|s| s.abs() > 0.05));
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(state.peer_volumes[&peer], 0.7);
+        assert_eq!(state.screen_audio[&peer].volume, 0.4);
+    }
+
     #[test]
     fn peer_audio_drops_late_packets_without_zombie_keys() {
         let mut pa = PeerAudio::new().expect("opus decoder");
@@ -2008,6 +2083,77 @@ mod tests {
         let mut near = [0.08f32; FRAME_10MS];
         let (_, lvl) = proc.process(&mut near, &far, NoiseMode::Strong, true, 1.0);
         assert!(lvl < 0.25, "expected echo/noise suppression, got level={lvl}");
+    }
+
+    fn tone(sample: usize, hz: f32) -> f32 {
+        (std::f32::consts::TAU * hz * sample as f32 / RATE as f32).sin()
+    }
+
+    #[test]
+    fn quiet_speech_survives_two_louder_simultaneous_speakers() {
+        let mut with_echo_control = MicProcessor::new();
+        let mut solo = MicProcessor::new();
+        let prefs = VoicePrefs::default();
+        let mut energy = 0.0;
+        let mut baseline = 0.0;
+        for frame in 0..60 {
+            let at = frame * FRAME_10MS;
+            let far = std::array::from_fn(|i| {
+                0.18 * tone(at + i, 320.0) + 0.13 * tone(at + i, 713.0)
+            });
+            let mut voice = std::array::from_fn(|i| {
+                let t = at + i;
+                0.009 * tone(t, 165.0) + 0.008 * tone(t, 330.0)
+                    + 0.007 * tone(t, 495.0) + 0.005 * tone(t, 825.0)
+                    + 0.003 * tone(t, 1155.0)
+            });
+            let mut reference = voice;
+            solo.process_with_prefs(&mut reference, &[0.0; FRAME_10MS], &prefs);
+            with_echo_control.process_with_prefs(&mut voice, &far, &prefs);
+            energy += voice.iter().map(|x| x * x).sum::<f32>();
+            baseline += reference.iter().map(|x| x * x).sum::<f32>();
+        }
+        assert!(baseline > 0.01);
+        assert!(energy >= baseline * 0.95, "double talk: {energy}, solo: {baseline}");
+    }
+
+    #[test]
+    fn delayed_echo_is_removed_without_muting_overlapping_voice() {
+        // Non-frame-aligned echo, inverted phase, then a quieter local voice.
+        let delay = FRAME_10MS * 12 + 37;
+        let playback = |i| 0.2 * tone(i, 327.0) + 0.13 * tone(i, 711.0)
+            + 0.09 * tone(i, 1547.0) + 0.06 * tone(i, 2803.0);
+        let mut echo = EchoSuppressor::new();
+        let mut mic_filter = HighPass120::new();
+        let mut local_filter = HighPass120::new();
+        let mut residual = 0.0;
+        let mut original = 0.0;
+        let mut kept = 0.0;
+        let mut speech = 0.0;
+        for f in 0..52 {
+            let at = f * FRAME_10MS;
+            let far = std::array::from_fn(|i| playback(at + i));
+            let mut local: [f32; FRAME_10MS] = std::array::from_fn(|i| {
+                if f < 32 { 0.0 } else { 0.012 * tone(at + i, 1080.0) }
+            });
+            let mut mic = std::array::from_fn(|i| {
+                local[i] - (at + i).checked_sub(delay).map_or(0.0, playback) * 0.31
+            });
+            mic_filter.process(&mut mic);
+            local_filter.process(&mut local);
+            if (16..32).contains(&f) {
+                original += mic.iter().map(|x| x * x).sum::<f32>();
+            }
+            echo.process(&mut mic, &far);
+            if (16..32).contains(&f) {
+                residual += mic.iter().map(|x| x * x).sum::<f32>();
+            } else if f >= 32 {
+                kept += mic.iter().zip(local).map(|(x, y)| x * y).sum::<f32>();
+                speech += local.iter().map(|x| x * x).sum::<f32>();
+            }
+        }
+        assert!(residual < original * 0.01, "echo: {residual} / {original}");
+        assert!((kept / speech - 1.0).abs() < 0.05, "speech: {kept} / {speech}");
     }
 
     #[test]

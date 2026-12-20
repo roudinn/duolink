@@ -31,7 +31,7 @@ $lines = foreach ($file in $files) {
     $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $($file.Name)"
 }
-$parent = Split-Path -LiteralPath $outputPath -Parent
+$parent = [System.IO.Path]::GetDirectoryName($outputPath)
 if ($parent -and -not (Test-Path -LiteralPath $parent)) {
     New-Item -ItemType Directory -Path $parent -Force | Out-Null
 }

@@ -1,4 +1,23 @@
-# Windows latency and controller fixtures
+# Windows client tests
+
+## Call UI and shortcuts
+
+From the repository root, use a temporary Node.js installation of Playwright Core and a local Chrome browser.
+
+```powershell
+$qaDir = Join-Path ([System.IO.Path]::GetTempPath()) "lineup-ui-qa"
+npm install --prefix $qaDir --no-save playwright-core@1.66.1
+$env:NODE_PATH = Join-Path $qaDir "node_modules"
+node scripts/qa/voice-ui.cjs
+```
+
+This test loads only local UI assets, injects a sample call and records IPC messages in memory. It checks row stability, invitations, participant volume, shortcuts and migration of a 2.0.1 profile. It does not contact friends or open audio devices.
+
+## Screen sharing
+
+Run `cargo test --locked screenshare:: -- --include-ignored --nocapture --test-threads=1` on a Windows desktop with GPU video processing and a hardware H.264 encoder. The capture test creates its own off-screen window. The encoder test uses synthetic 1080p motion.
+
+## Latency and controller fixtures
 
 `pad-to-pixel.cpp` feeds a virtual DS4 into Moonlight, observes Sunshine's XInput
 controller, paints a GDI marker, then reads the corresponding pixel of the

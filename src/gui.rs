@@ -52,8 +52,8 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=1.16.60";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=1.16.60";
+const VIEW: &str = "duolink://localhost/index.html?v=2.0.2";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=2.0.2";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -105,10 +105,52 @@ fn set_webview_visible(view: &WebView, visible: bool) {
     }
 }
 
+/// Session-wide so muting in the tray before joining also covers the first audio frame.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct VoiceControls {
+    muted: bool,
+    deafened: bool,
+}
+
+impl VoiceControls {
+    fn apply(&mut self, action: &Action) -> bool {
+        let before = *self;
+        match *action {
+            Action::CallToggleMute => self.muted = !self.muted,
+            Action::CallToggleDeafen => self.deafened = !self.deafened,
+            Action::CallSetMute { muted } => self.muted = muted,
+            Action::CallSetDeafen { deafened } => self.deafened = deafened,
+            _ => return false,
+        }
+        *self != before
+    }
+
+    fn labels(self, english: bool) -> (&'static str, &'static str) {
+        let mic = match (english, self.muted) {
+            (false, false) => "Выключить микрофон",
+            (false, true) => "Включить микрофон",
+            (true, false) => "Mute microphone",
+            (true, true) => "Unmute microphone",
+        };
+        let sound = match (english, self.deafened) {
+            (false, false) => "Выключить звук звонка",
+            (false, true) => "Включить звук звонка",
+            (true, false) => "Deafen",
+            (true, true) => "Undeafen",
+        };
+        (mic, sound)
+    }
+}
+
 struct TrayHandle {
     icon: tray_icon::TrayIcon,
     open: tray_icon::menu::MenuItem,
+    mute: tray_icon::menu::MenuItem,
+    deafen: tray_icon::menu::MenuItem,
+    stop_share: tray_icon::menu::MenuItem,
+    leave: tray_icon::menu::MenuItem,
     quit: tray_icon::menu::MenuItem,
+    last_voice: Option<(VoiceControls, bool, bool)>,
     english: bool,
     last_tooltip: String,
 }
@@ -119,8 +161,26 @@ impl TrayHandle {
             return;
         }
         self.english = english;
+        self.last_voice = None;
+        self.stop_share.set_text(if english { "Stop sharing" } else { "Остановить трансляцию" });
+        self.leave.set_text(if english { "Leave call" } else { "Выйти из звонка" });
         self.open.set_text(if english { "Open Lineup" } else { "Открыть Lineup" });
         self.quit.set_text(if english { "Quit" } else { "Выйти" });
+    }
+
+    fn sync_voice(&mut self, controls: VoiceControls, call: Option<&ActiveCall>) {
+        let in_call = call.is_some();
+        let sharing = call.is_some_and(|c| c.sharer.is_some());
+        let next = (controls, in_call, sharing);
+        if self.last_voice == Some(next) {
+            return;
+        }
+        self.last_voice = Some(next);
+        let (mic, sound) = controls.labels(self.english);
+        self.mute.set_text(mic);
+        self.deafen.set_text(sound);
+        self.stop_share.set_enabled(sharing);
+        self.leave.set_enabled(in_call);
     }
 
     fn set_tooltip(&mut self, tooltip: &str) {
@@ -132,16 +192,26 @@ impl TrayHandle {
     }
 }
 
-/// The tray icon: click opens the window, the right-click menu opens or exits.
+/// Left click opens Lineup. The context menu controls calls without focusing WebView2.
 fn tray(proxy: tao::event_loop::EventLoopProxy<Action>) -> Result<TrayHandle> {
     use tray_icon::{
         MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
         menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     };
     let open = MenuItem::new("Открыть Lineup", true, None);
+    let (mic, sound) = VoiceControls::default().labels(false);
+    let mute = MenuItem::new(mic, true, None);
+    let deafen = MenuItem::new(sound, true, None);
+    let stop_share = MenuItem::new("Остановить трансляцию", false, None);
+    let leave = MenuItem::new("Выйти из звонка", false, None);
     let quit = MenuItem::new("Выйти", true, None);
     let menu = Menu::new();
-    menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit])?;
+    menu.append_items(&[
+        &open, &PredefinedMenuItem::separator(), &mute, &deafen,
+        &stop_share, &leave, &PredefinedMenuItem::separator(), &quit,
+    ])?;
+    let (mute_id, deafen_id) = (mute.id().clone(), deafen.id().clone());
+    let (stop_id, leave_id) = (stop_share.id().clone(), leave.id().clone());
     let (open_id, quit_id) = (open.id().clone(), quit.id().clone());
     let clicks = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
@@ -154,6 +224,14 @@ fn tray(proxy: tao::event_loop::EventLoopProxy<Action>) -> Result<TrayHandle> {
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         let action = if event.id == quit_id {
             Action::Quit
+        } else if event.id == mute_id {
+            Action::CallToggleMute
+        } else if event.id == deafen_id {
+            Action::CallToggleDeafen
+        } else if event.id == stop_id {
+            Action::CallStopScreen
+        } else if event.id == leave_id {
+            Action::CallLeave
         } else if event.id == open_id {
             Action::Show
         } else {
@@ -170,6 +248,11 @@ fn tray(proxy: tao::event_loop::EventLoopProxy<Action>) -> Result<TrayHandle> {
     Ok(TrayHandle {
         icon,
         open,
+        mute,
+        deafen,
+        stop_share,
+        leave,
+        last_voice: None,
         quit,
         english: false,
         last_tooltip: "Lineup".into(),
@@ -318,9 +401,11 @@ enum Action {
     CallLeave,
     CallToggleMute,
     CallToggleDeafen,
+    CallSetMute { muted: bool },
+    CallSetDeafen { deafened: bool },
     CallSetPtt { pressed: bool },
     ListShareSources,
-    CallStartScreen { source_id: String, max_height: u32, fps: u32, audio: bool },
+    CallStartScreen { source_id: String, max_height: u32, fps: u32, audio: bool, show_cursor: bool },
     CallStopScreen,
     CallWatchScreen { id: Option<String> },
     CallWatchScreens { ids: Vec<String> },
@@ -338,7 +423,7 @@ enum Action {
     CallToggleCamera,
     CallScreenVolume { #[serde(default)] id: Option<String>, volume: f32 },
     SetVoicePrefs { prefs: VoicePrefs },
-    SetHotkeys { hotkeys: HotkeyMap },
+    SetHotkeys { hotkeys: Box<HotkeyMap> },
     SetCloudUrl { url: String },
     OpenUrl { url: String },
     ToggleMicTest,
@@ -683,7 +768,9 @@ struct HotkeySpec {
     ctrl: bool,
     shift: bool,
     alt: bool,
+    meta: bool,
     code: String,
+    vk: u8,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -694,16 +781,34 @@ struct HotkeyMap {
     ptt: HotkeySpec,
     screen: HotkeySpec,
     leave: HotkeySpec,
+    mic_off: HotkeySpec,
+    mic_on: HotkeySpec,
+    sound_off: HotkeySpec,
+    sound_on: HotkeySpec,
+    camera: HotkeySpec,
+    stop_share: HotkeySpec,
+}
+
+impl HotkeyMap {
+    fn shortcut(code: &str) -> HotkeySpec {
+        HotkeySpec { ctrl: true, shift: true, code: code.into(), ..Default::default() }
+    }
 }
 
 impl Default for HotkeyMap {
     fn default() -> Self {
         Self {
-            mute: HotkeySpec { ctrl: true, shift: true, alt: false, code: "KeyM".into() },
-            deafen: HotkeySpec { ctrl: true, shift: true, alt: false, code: "KeyD".into() },
-            ptt: HotkeySpec { ctrl: false, shift: false, alt: false, code: "KeyV".into() },
-            screen: HotkeySpec { ctrl: true, shift: true, alt: false, code: "KeyS".into() },
-            leave: HotkeySpec { ctrl: true, shift: true, alt: false, code: "KeyE".into() },
+            mute: Self::shortcut("KeyM"),
+            deafen: Self::shortcut("KeyD"),
+            ptt: HotkeySpec { code: "KeyV".into(), ..Default::default() },
+            screen: Self::shortcut("KeyS"),
+            leave: Self::shortcut("KeyE"),
+            mic_off: HotkeySpec::default(),
+            mic_on: HotkeySpec::default(),
+            sound_off: HotkeySpec::default(),
+            sound_on: HotkeySpec::default(),
+            camera: HotkeySpec::default(),
+            stop_share: HotkeySpec::default(),
         }
     }
 }
@@ -712,7 +817,7 @@ struct GlobalHotkeyShared {
     hotkeys: Mutex<HotkeyMap>,
     in_call: AtomicBool,
     ptt_enabled: AtomicBool,
-    window_focused: AtomicBool,
+    hwnd: isize,
     stop: AtomicBool,
 }
 
@@ -745,8 +850,6 @@ struct ActiveCall {
     call_hash: u32,
     chat_id: String,
     title: String,
-    muted: bool,
-    deafened: bool,
     peers: HashMap<[u8; 32], PeerCallState>,
     ringing_peers: HashSet<[u8; 32]>,
     declined_peers: HashSet<[u8; 32]>,
@@ -1014,6 +1117,7 @@ struct App {
     discord: Option<bool>,
     sounds: bool,
     dnd: bool,
+    show_cursor: bool,
     cloud_url: String,
     cloud_connected: bool,
     avatars: HashMap<String, String>,
@@ -1051,6 +1155,8 @@ struct App {
     screen_bridge: Option<Arc<ScreenBridge>>,
     #[serde(skip)]
     active_call: Option<ActiveCall>,
+    #[serde(skip)]
+    voice_controls: VoiceControls,
     #[serde(skip)]
     last_knock: HashMap<[u8; 32], (u32, Instant)>,
     #[serde(skip)]
@@ -1184,7 +1290,8 @@ impl App {
         let chat = ChatStore::open(&data)?;
         let voice_prefs = load_voice_prefs(&data);
         let peer_audio_prefs = load_peer_audio_prefs(&data);
-        let saved_cloud_url = cloud_url_pref(&data);
+        let prefs = load_prefs(&data);
+        let saved_cloud_url = prefs["cloudUrl"].as_str().unwrap_or_default().to_owned();
         if !saved_cloud_url.is_empty() {
             crate::infra::set_cloud_url(Some(saved_cloud_url.clone()));
         }
@@ -1232,9 +1339,10 @@ impl App {
             setup: Pane::default(),
             version: env!("CARGO_PKG_VERSION"),
             update: update::Status::Idle,
-            discord: presence.as_ref().map(|_| discord_pref(&data)),
-            sounds: sounds_pref(&data),
-            dnd: dnd_pref(&data),
+            discord: presence.as_ref().map(|_| prefs["discord"].as_bool().unwrap_or(true)),
+            sounds: prefs["sounds"].as_bool().unwrap_or(true),
+            dnd: prefs["dnd"].as_bool().unwrap_or(false),
+            show_cursor: prefs["showCursor"].as_bool().unwrap_or(true),
             cloud_url: active_cloud_url,
             cloud_connected: false,
             avatars: load_avatar_index(&data),
@@ -1267,6 +1375,7 @@ impl App {
             mesh,
             screen_bridge,
             active_call: None,
+            voice_controls: VoiceControls::default(),
             last_knock: HashMap::new(),
             last_call_knock: HashMap::new(),
             typing_map: HashMap::new(),
@@ -1589,8 +1698,8 @@ impl App {
                                     id: my_id.clone(),
                                     name: self.identity.name.clone(),
                                     is_self: true,
-                                    muted: call.muted,
-                                    deafened: call.deafened,
+                                    muted: self.voice_controls.muted,
+                                    deafened: self.voice_controls.deafened,
                                     sharing: call.sharer.is_some(),
                                     speaking: self_speaking,
                                     joined_at: self.voice_joined_at,
@@ -1741,8 +1850,8 @@ impl App {
             id: friends::short_id(&self.identity.public),
             name: self.identity.name.clone(),
             is_self: true,
-            muted: call.muted,
-            deafened: call.deafened,
+            muted: self.voice_controls.muted,
+            deafened: self.voice_controls.deafened,
             speaking: self_speaking,
             sharing: call.sharer.is_some(),
             ringing: false,
@@ -1867,8 +1976,8 @@ impl App {
             call_id: call.call_id.clone(),
             chat_id: call.chat_id.clone(),
             title: call.title.clone(),
-            muted: call.muted,
-            deafened: call.deafened,
+            muted: self.voice_controls.muted,
+            deafened: self.voice_controls.deafened,
             sharing: call.sharer.as_ref().is_some_and(|s| !s.is_camera),
             camera_on: call.sharer.as_ref().is_some_and(|s| s.is_camera),
             has_camera: self.has_camera,
@@ -2210,8 +2319,8 @@ impl App {
         let pkt = MeshPacket::VoicePresence {
             server_id: sid.to_owned(),
             channel_id: Some(cid.to_owned()),
-            muted: call.muted,
-            deafened: call.deafened,
+            muted: self.voice_controls.muted,
+            deafened: self.voice_controls.deafened,
             sharing: call.sharer.is_some(),
             joined_at: self.voice_joined_at,
         };
@@ -2408,7 +2517,10 @@ impl App {
             .unwrap_or_else(|| self.canonical_call_id(&chat_id));
         let call_hash = call_id_hash(&call_id);
         let title = self.chat_title(&chat_id);
-        let voice = VoiceEngine::start(mesh.clone(), call_hash, self.voice_prefs.clone());
+        let voice = VoiceEngine::start(
+            mesh.clone(), call_hash, self.voice_prefs.clone(),
+            self.voice_controls.muted, self.voice_controls.deafened,
+        );
         self.apply_saved_peer_audio(&voice);
         self.hotkey_shared.in_call.store(true, Ordering::Relaxed);
         self.remote_active_calls.remove(&chat_id);
@@ -2479,8 +2591,6 @@ impl App {
             call_hash,
             chat_id,
             title,
-            muted: false,
-            deafened: false,
             peers: HashMap::new(),
             ringing_peers,
             declined_peers: HashSet::new(),
@@ -2528,18 +2638,16 @@ impl App {
             return Ok(());
         };
         let (Some(mesh), Some(bridge)) = (self.mesh.clone(), self.screen_bridge.clone()) else {
-            toast(view, "Демка экрана недоступна.")?;
+            toast(view, "Трансляция недоступна.")?;
             return Ok(());
         };
         let had_previous = call.sharer.take().is_some();
-        let preview_self = call.preview_self;
         let viewers: Vec<[u8; 32]> = call.peers.keys().copied().collect();
         let self_sid = stream_id_for(&self.identity.public);
         let is_camera = cfg.source_id.starts_with("camera");
         match ScreenSharer::start(mesh.clone(), bridge.clone(), call.call_hash, self_sid, cfg, viewers) {
             Ok(sharer) => {
                 let (w, h, fps) = (sharer.width, sharer.height, sharer.fps);
-                sharer.set_preview(preview_self);
                 call.streams.insert(self.identity.public, StreamInfo { width: w, height: h, fps });
                 call.sharer = Some(sharer);
                 for peer in call.peers.keys() {
@@ -2567,7 +2675,7 @@ impl App {
                         );
                     }
                 }
-                let prefix = if is_camera { "Не удалось включить камеру" } else { "Не удалось запустить демку" };
+                let prefix = if is_camera { "Не удалось включить камеру" } else { "Не удалось запустить трансляцию" };
                 toast(view, &format!("{prefix}: {error:#}"))?;
             }
         }
@@ -2706,6 +2814,41 @@ impl App {
             let _ = sender.send(Job::OutboxDelivered { key, delivered });
             wake();
         });
+    }
+
+    fn invite_to_server(&mut self, server_id: &str, id: &str, view: &WebView) -> Result<()> {
+        let mut srv = self.chat.server(server_id).context("Сервер не найден.")?;
+        let (friend, key) = self.friend(id)
+            .filter(|(f, _)| self.identity.chosen && f.status == Status::Friend)
+            .context("Друг недоступен.")?;
+        let enc = URL_SAFE_NO_PAD.encode(key);
+        if srv.members.iter().any(|m| m.pubkey == enc) {
+            self.sync();
+            return Ok(());
+        }
+        if srv.members.len() >= 128 {
+            anyhow::bail!("На сервере уже 128 участников.");
+        }
+        srv.members.push(ServerMember { pubkey: enc, name: friend.name.clone() });
+        if srv.owner == URL_SAFE_NO_PAD.encode(self.identity.public) {
+            srv.rev = srv.rev.saturating_add(1);
+        }
+        let envelope = self.identity.seal(&key, &Message::ServerInvite {
+            server_id: srv.id.clone(),
+            name: srv.name.clone(),
+            owner: srv.owner.clone(),
+            key: srv.key_b64(),
+            rev: srv.rev,
+            channels: srv.channels.clone(),
+            members: srv.members.clone(),
+        })?;
+        self.chat.upsert_server(&srv).context("Не удалось сохранить приглашение.")?;
+        friends::send(envelope, &key);
+        self.broadcast_server_sync(&srv, false);
+        self.publish_server_snapshot(&srv);
+        self.knock_peer(key, None, None);
+        self.sync();
+        toast(view, &format!("{} приглашён на сервер.", friend.name))
     }
 
     fn friend(&self, id: &str) -> Option<(friends::Friend, [u8; 32])> {
@@ -3347,6 +3490,14 @@ impl App {
         self.window_visible && !self.window_minimized
     }
 
+    // Window hide, minimize and restore are native events, not WebView actions.
+    fn sync_preview(&self) {
+        if let Some(call) = &self.active_call && let Some(sharer) = &call.sharer {
+            let visible = self.ui_visible() && self.active_chat.as_ref() == Some(&call.chat_id);
+            sharer.set_preview(call.preview_self && visible);
+        }
+    }
+
     /// A message for `cid` just landed. Mark it read only if the user is
     /// actually looking at that chat; a hidden window (tray) keeps it unread
     /// and falls back to the native chime. The web UI plays its own sound when
@@ -3446,7 +3597,7 @@ impl App {
     }
 
     fn action(&mut self, action: Action, view: &WebView, tray: &mut Option<TrayHandle>) -> Result<()> {
-        if !matches!(action, Action::Ready | Action::Wake | Action::Show | Action::SetLanguage { .. }) {
+        if !matches!(action, Action::Ready | Action::Wake | Action::Show | Action::SetLanguage { .. } | Action::SetHotkeys { .. }) {
             self.interacted = true;
         }
         match action {
@@ -3476,19 +3627,19 @@ impl App {
                 if !on && let Some(presence) = &self.presence {
                     presence.set(PresenceStatus::Off);
                 }
-                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, &self.cloud_url).is_err() {
+                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, self.show_cursor, &self.cloud_url).is_err() {
                     toast(view, "Не удалось сохранить настройку Discord.")?;
                 }
             }
             Action::SetSounds { on } => {
                 self.sounds = on;
-                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, &self.cloud_url).is_err() {
+                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, self.show_cursor, &self.cloud_url).is_err() {
                     toast(view, "Не удалось сохранить настройку звуков.")?;
                 }
             }
             Action::SetDnd { on } => {
                 self.dnd = on;
-                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, &self.cloud_url).is_err() {
+                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, self.show_cursor, &self.cloud_url).is_err() {
                     toast(view, "Не удалось сохранить статус.")?;
                 }
             }
@@ -3509,7 +3660,7 @@ impl App {
                     mesh.set_cloud_url(crate::infra::cloud_url());
                     self.cloud_connected = mesh.is_cloud_connected();
                 }
-                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, &trimmed).is_err() {
+                if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, self.show_cursor, &trimmed).is_err() {
                     toast(view, "Не удалось сохранить адрес облачного узла.")?;
                 } else {
                     for s in self.chat.servers() {
@@ -4348,39 +4499,14 @@ impl App {
                     copy(view, &link, "Ссылка в голосовой канал скопирована")?;
                 }
             }
-            Action::InviteToServer { server_id, id } if self.identity.chosen => {
-                if let Some(mut srv) = self.chat.server(&server_id)
-                    && let Some((friend, key)) = self.friend(&id).filter(|(f, _)| f.status == Status::Friend)
-                {
-                    let enc = URL_SAFE_NO_PAD.encode(key);
-                    let already = srv.members.iter().any(|m| m.pubkey == enc);
-                    if !already && srv.members.len() < 128 {
-                        srv.members.push(ServerMember {
-                            pubkey: enc,
-                            name: friend.name.clone(),
-                        });
-                        if srv.owner == URL_SAFE_NO_PAD.encode(self.identity.public) {
-                            srv.rev = srv.rev.saturating_add(1);
-                        }
-                        let _ = self.chat.upsert_server(&srv);
-                    }
-                    self.tell(
-                        &key,
-                        &Message::ServerInvite {
-                            server_id: srv.id.clone(),
-                            name: srv.name.clone(),
-                            owner: srv.owner.clone(),
-                            key: srv.key_b64(),
-                            rev: srv.rev,
-                            channels: srv.channels.clone(),
-                            members: srv.members.clone(),
-                        },
-                    );
-                    self.broadcast_server_sync(&srv, false);
-                    self.publish_server_snapshot(&srv);
-                    self.knock_peer(key, None, None);
-                    self.sync();
-                    toast(view, &format!("{} приглашён на сервер.", friend.name))?;
+            Action::InviteToServer { server_id, id } => {
+                if let Err(error) = self.invite_to_server(&server_id, &id, view) {
+                    view.evaluate_script(&format!(
+                        "window.duo.serverInviteFailed({}, {});",
+                        serde_json::to_string(&server_id)?,
+                        serde_json::to_string(&id)?,
+                    ))?;
+                    toast(view, &error.to_string())?;
                 }
             }
             Action::CreateChannel { server_id, name, kind } if self.identity.chosen => {
@@ -4828,47 +4954,30 @@ impl App {
                 }
                 self.sync();
             }
-            Action::CallToggleMute => {
-                if let Some(call) = self.active_call.as_mut() {
-                    call.muted = !call.muted;
-                    call.voice.set_muted(call.muted);
+            Action::CallToggleMute | Action::CallToggleDeafen
+            | Action::CallSetMute { .. } | Action::CallSetDeafen { .. } => {
+                if !self.voice_controls.apply(&action) {
+                    return Ok(());
+                }
+                if let Some(call) = &self.active_call {
+                    let VoiceControls { muted, deafened } = self.voice_controls;
+                    call.voice.set_controls(muted, deafened);
                     if let Some(mesh) = &self.mesh {
                         for peer in call.peers.keys() {
                             mesh.send_packet(
                                 *peer,
                                 MeshPacket::CallState {
                                     call_id: call.call_id.clone(),
-                                    muted: call.muted,
-                                    deafened: call.deafened,
+                                    muted,
+                                    deafened,
                                     sharing: call.sharer.is_some(),
                                 },
                             );
                         }
                     }
+                    self.broadcast_voice_presence();
+                    self.sync();
                 }
-                self.broadcast_voice_presence();
-                self.sync();
-            }
-            Action::CallToggleDeafen => {
-                if let Some(call) = self.active_call.as_mut() {
-                    call.deafened = !call.deafened;
-                    call.voice.set_deafened(call.deafened);
-                    if let Some(mesh) = &self.mesh {
-                        for peer in call.peers.keys() {
-                            mesh.send_packet(
-                                *peer,
-                                MeshPacket::CallState {
-                                    call_id: call.call_id.clone(),
-                                    muted: call.muted,
-                                    deafened: call.deafened,
-                                    sharing: call.sharer.is_some(),
-                                },
-                            );
-                        }
-                    }
-                }
-                self.broadcast_voice_presence();
-                self.sync();
             }
             Action::CallSetPtt { pressed } => {
                 if let Some(call) = self.active_call.as_ref() {
@@ -4889,9 +4998,15 @@ impl App {
                     wake();
                 });
             }
-            Action::CallStartScreen { source_id, max_height, fps, audio } => {
+            Action::CallStartScreen { source_id, max_height, fps, audio, show_cursor } => {
+                if self.show_cursor != show_cursor {
+                    self.show_cursor = show_cursor;
+                    if save_prefs(&self.data, self.discord.unwrap_or(true), self.sounds, self.dnd, show_cursor, &self.cloud_url).is_err() {
+                        toast(view, "Не удалось сохранить настройку курсора.")?;
+                    }
+                }
                 self.start_screen_share(
-                    ShareConfig { source_id, max_height, fps, audio },
+                    ShareConfig { source_id, max_height, fps, audio, show_cursor },
                     view,
                 )?;
             }
@@ -4980,9 +5095,6 @@ impl App {
             Action::CallSetPreview { on } => {
                 if let Some(call) = self.active_call.as_mut() {
                     call.preview_self = on;
-                    if let Some(sharer) = &call.sharer {
-                        sharer.set_preview(on);
-                    }
                 }
                 self.sync_call_view();
             }
@@ -5027,7 +5139,10 @@ impl App {
                 if self.active_call.as_ref().is_some_and(|c| c.sharer.as_ref().is_some_and(|s| !s.is_camera)) {
                     self.stop_screen_share();
                 } else {
-                    self.start_screen_share(ShareConfig::default(), view)?;
+                    self.start_screen_share(ShareConfig {
+                        show_cursor: self.show_cursor,
+                        ..ShareConfig::default()
+                    }, view)?;
                 }
             }
             Action::CallToggleCamera => {
@@ -5045,6 +5160,7 @@ impl App {
                                 max_height: 720,
                                 fps: 30,
                                 audio: false,
+                                show_cursor: false,
                             },
                             view,
                         )?;
@@ -5073,7 +5189,8 @@ impl App {
                 }
                 self.sync_call_view();
             }
-            Action::SetVoicePrefs { prefs } => {
+            Action::SetVoicePrefs { mut prefs } => {
+                prefs.ptt_key.clone_from(&self.voice_prefs.ptt_key);
                 self.voice_prefs = prefs.clone();
                 self.hotkey_shared.ptt_enabled.store(prefs.ptt, Ordering::Relaxed);
                 let _ = save_voice_prefs(&self.data, &prefs);
@@ -5085,8 +5202,15 @@ impl App {
                 }
             }
             Action::SetHotkeys { hotkeys } => {
+                let hotkeys = *hotkeys;
                 *self.hotkey_shared.hotkeys.lock().unwrap_or_else(|e| e.into_inner()) = hotkeys.clone();
-                let _ = save_hotkeys(&self.data, &hotkeys);
+                if self.voice_prefs.ptt_key != hotkeys.ptt.code {
+                    self.voice_prefs.ptt_key = hotkeys.ptt.code.clone();
+                    let _ = save_voice_prefs(&self.data, &self.voice_prefs);
+                }
+                if save_hotkeys(&self.data, &hotkeys).is_err() {
+                    toast(view, "Не удалось сохранить горячие клавиши.")?;
+                }
                 return Ok(());
             }
             Action::OpenUrl { url } => {
@@ -5179,6 +5303,7 @@ impl App {
         }
         if let Some(tray) = tray.as_mut() {
             tray.set_tooltip(&self.tray_tooltip());
+            tray.sync_voice(self.voice_controls, self.active_call.as_ref());
         }
         let waiting = self.host.waiting();
         let (host_struct, host_latency, host_done) = self.host.poll(true);
@@ -5574,8 +5699,8 @@ impl App {
                                         MeshPacket::VoicePresence {
                                             server_id: s.id.clone(),
                                             channel_id: Some(act_cid.to_owned()),
-                                            muted: call.muted,
-                                            deafened: call.deafened,
+                                            muted: self.voice_controls.muted,
+                                            deafened: self.voice_controls.deafened,
                                             sharing: call.sharer.is_some(),
                                             joined_at: self.voice_joined_at,
                                         },
@@ -5992,13 +6117,13 @@ impl App {
                                                 chat_id: call.chat_id.clone(),
                                             },
                                         );
-                                        if call.muted || call.deafened || call.sharer.is_some() {
+                                        if self.voice_controls.muted || self.voice_controls.deafened || call.sharer.is_some() {
                                             mesh.send_packet(
                                                 from,
                                                 MeshPacket::CallState {
                                                     call_id: call.call_id.clone(),
-                                                    muted: call.muted,
-                                                    deafened: call.deafened,
+                                                    muted: self.voice_controls.muted,
+                                                    deafened: self.voice_controls.deafened,
                                                     sharing: call.sharer.is_some(),
                                                 },
                                             );
@@ -6660,8 +6785,8 @@ impl App {
             let now_hb = Instant::now();
             let hb_pkt = MeshPacket::CallState {
                 call_id: call.call_id.clone(),
-                muted: call.muted,
-                deafened: call.deafened,
+                muted: self.voice_controls.muted,
+                deafened: self.voice_controls.deafened,
                 sharing: call.sharer.is_some(),
             };
             let mut stale_peers = Vec::new();
@@ -6963,40 +7088,14 @@ fn asset(
         .unwrap()
 }
 
-/// Discord status is enabled by default. An explicit setting takes precedence.
-fn discord_pref(data: &Path) -> bool {
+fn load_prefs(data: &Path) -> serde_json::Value {
     fs::read(data.join("prefs.json"))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|value| value["discord"].as_bool())
-        .unwrap_or(true)
-}
-
-fn sounds_pref(data: &Path) -> bool {
-    fs::read(data.join("prefs.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|value| value["sounds"].as_bool())
-        .unwrap_or(true)
-}
-
-fn dnd_pref(data: &Path) -> bool {
-    fs::read(data.join("prefs.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|value| value["dnd"].as_bool())
-        .unwrap_or(false)
-}
-
-fn cloud_url_pref(data: &Path) -> String {
-    fs::read(data.join("prefs.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|value| value["cloudUrl"].as_str().map(str::to_owned))
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
 
-fn save_prefs(data: &Path, discord: bool, sounds: bool, dnd: bool, cloud_url: &str) -> Result<()> {
+fn save_prefs(data: &Path, discord: bool, sounds: bool, dnd: bool, show_cursor: bool, cloud_url: &str) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(data)?;
     serde_json::to_writer(
         &mut file,
@@ -7004,6 +7103,7 @@ fn save_prefs(data: &Path, discord: bool, sounds: bool, dnd: bool, cloud_url: &s
             "discord": discord,
             "sounds": sounds,
             "dnd": dnd,
+            "showCursor": show_cursor,
             "cloudUrl": cloud_url,
         }),
     )?;
@@ -7071,11 +7171,10 @@ fn save_peer_audio_prefs(data: &Path, prefs: &PeerAudioPrefs) -> Result<()> {
     Ok(())
 }
 
-fn load_hotkeys(data: &Path) -> HotkeyMap {
+fn load_hotkeys(data: &Path) -> Option<HotkeyMap> {
     fs::read(data.join("hotkeys.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
 }
 
 fn save_hotkeys(data: &Path, hotkeys: &HotkeyMap) -> Result<()> {
@@ -7192,6 +7291,39 @@ fn code_to_vk(code: &str) -> Option<i32> {
         return Some(0x60 + n); // VK_NUMPAD0 = 0x60
     }
     Some(match code {
+        "MouseMiddle" => 0x04,
+        "MouseBack" => 0x05,
+        "MouseForward" => 0x06,
+        "Backspace" => 0x08,
+        "Enter" | "NumpadEnter" => 0x0D,
+        "Escape" => 0x1B,
+        "PrintScreen" => 0x2C,
+        "MetaLeft" => 0x5B,
+        "MetaRight" => 0x5C,
+        "ContextMenu" => 0x5D,
+        "NumpadMultiply" => 0x6A,
+        "NumpadAdd" => 0x6B,
+        "NumpadComma" => 0x6C,
+        "NumpadSubtract" => 0x6D,
+        "NumpadDecimal" => 0x6E,
+        "NumpadDivide" => 0x6F,
+        "NumLock" => 0x90,
+        "ShiftLeft" => 0xA0,
+        "ShiftRight" => 0xA1,
+        "ControlLeft" => 0xA2,
+        "ControlRight" => 0xA3,
+        "AltLeft" => 0xA4,
+        "AltRight" => 0xA5,
+        "BrowserBack" => 0xA6,
+        "BrowserForward" => 0xA7,
+        "AudioVolumeMute" => 0xAD,
+        "AudioVolumeDown" => 0xAE,
+        "AudioVolumeUp" => 0xAF,
+        "MediaTrackNext" => 0xB0,
+        "MediaTrackPrevious" => 0xB1,
+        "MediaStop" => 0xB2,
+        "MediaPlayPause" => 0xB3,
+        "IntlBackslash" => 0xE2,
         "Space" => 0x20,
         "Tab" => 0x09,
         "CapsLock" => 0x14,
@@ -7222,101 +7354,126 @@ fn code_to_vk(code: &str) -> Option<i32> {
     })
 }
 
-/// System-wide global hotkey watcher using `GetAsyncKeyState`: works reliably over
-/// fullscreen DirectX/Vulkan games without stealing focus or swallowing game keys.
+impl HotkeySpec {
+    fn key(&self) -> Option<i32> {
+        if self.code.is_empty() {
+            return None;
+        }
+        code_to_vk(&self.code).or_else(|| (self.vk != 0).then_some(self.vk as i32))
+    }
+
+    fn modifiers_match(&self, vk: i32, down: &impl Fn(i32) -> bool, holding: bool) -> bool {
+        // Windows reports both Ctrl and Left Ctrl for a single physical key.
+        let matches = |required: bool, pressed: bool| {
+            if holding { !required || pressed } else { required == pressed }
+        };
+        matches(self.ctrl || matches!(vk, 0xA2 | 0xA3), down(0x11))
+            && matches(self.shift || matches!(vk, 0xA0 | 0xA1), down(0x10))
+            && matches(self.alt || matches!(vk, 0xA4 | 0xA5), down(0x12))
+            && matches(self.meta || matches!(vk, 0x5B | 0x5C), down(0x5B) || down(0x5C))
+    }
+}
+
+fn modifier_vk(vk: i32) -> bool {
+    matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+#[derive(Default, Clone, Copy)]
+struct HotkeyEdge {
+    down: bool,
+    tap: bool,
+}
+
+impl HotkeyEdge {
+    fn fired(&mut self, spec: &HotkeySpec, down: &impl Fn(i32) -> bool, entering: bool) -> bool {
+        let Some(vk) = spec.key() else {
+            *self = Self::default();
+            return false;
+        };
+        let pressed = down(vk);
+        let fresh = pressed && !self.down && !entering;
+        self.down = pressed;
+        if !modifier_vk(vk) {
+            return fresh && spec.modifiers_match(vk, down, false);
+        }
+        // A modifier alone fires on release, never as a side effect of e.g.
+        // Ctrl+C or Ctrl+Shift+M. No other key is retained or intercepted.
+        if !pressed {
+            return std::mem::take(&mut self.tap);
+        }
+        if fresh || self.tap {
+            self.tap = spec.modifiers_match(vk, down, false)
+                && !(1..=0xFE).any(|k| !modifier_vk(k) && down(k));
+        }
+        false
+    }
+}
+
+impl HotkeyMap {
+    fn actions(&self) -> [(&HotkeySpec, Action); 10] {
+        [
+            (&self.mute, Action::CallToggleMute),
+            (&self.deafen, Action::CallToggleDeafen),
+            (&self.mic_off, Action::CallSetMute { muted: true }),
+            (&self.mic_on, Action::CallSetMute { muted: false }),
+            (&self.sound_off, Action::CallSetDeafen { deafened: true }),
+            (&self.sound_on, Action::CallSetDeafen { deafened: false }),
+            (&self.screen, Action::CallToggleScreen),
+            (&self.camera, Action::CallToggleCamera),
+            (&self.stop_share, Action::CallStopScreen),
+            (&self.leave, Action::CallLeave),
+        ]
+    }
+}
+
+/// Poll while in a background call, including over fullscreen games. Check
+/// the top-level HWND: a focused WebView2 child can take focus from Tao.
 fn spawn_global_hotkey_thread(
     shared: Arc<GlobalHotkeyShared>,
     proxy: tao::event_loop::EventLoopProxy<Action>,
 ) {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::GetForegroundWindow,
+    };
     let _ = thread::Builder::new()
-        .name("duolink-hotkeys".into())
+        .name("lineup-hotkeys".into())
         .spawn(move || {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-            let is_down = |vk: i32| unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
-            let combo_down = |spec: &HotkeySpec| -> bool {
-                let Some(vk) = code_to_vk(&spec.code) else {
-                    return false;
-                };
-                if !is_down(vk) {
-                    return false;
-                }
-                let ctrl = is_down(0x11);
-                let shift = is_down(0x10);
-                let alt = is_down(0x12);
-                ctrl == spec.ctrl && shift == spec.shift && alt == spec.alt
-            };
-
-            let mut prev_mute = false;
-            let mut prev_deafen = false;
-            let mut prev_screen = false;
-            let mut prev_leave = false;
-            let mut prev_ptt = false;
-
+            let down = |vk| unsafe { GetAsyncKeyState(vk) < 0 };
+            let mut edges = [HotkeyEdge::default(); 10];
+            let mut ptt = false;
+            let mut entering = true;
             while !shared.stop.load(Ordering::Relaxed) {
-                if !shared.in_call.load(Ordering::Relaxed) {
-                    if prev_ptt {
-                        prev_ptt = false;
+                let in_call = shared.in_call.load(Ordering::Relaxed);
+                if !in_call || unsafe { GetForegroundWindow() } as isize == shared.hwnd {
+                    if ptt {
+                        ptt = false;
                         let _ = proxy.send_event(Action::CallSetPtt { pressed: false });
                     }
-                    prev_mute = false;
-                    prev_deafen = false;
-                    prev_screen = false;
-                    prev_leave = false;
-                    thread::sleep(Duration::from_millis(150));
+                    edges.fill(HotkeyEdge::default());
+                    entering = true;
+                    thread::sleep(Duration::from_millis(if in_call { 20 } else { 100 }));
                     continue;
                 }
 
-                // When DuoLink window is focused, the WebView handles hotkeys (respecting text inputs).
-                if shared.window_focused.load(Ordering::Relaxed) {
-                    if prev_ptt {
-                        prev_ptt = false;
-                        let _ = proxy.send_event(Action::CallSetPtt { pressed: false });
+                let hk = shared.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
+                let mut fired = None;
+                for (edge, (spec, action)) in edges.iter_mut().zip(hk.actions()) {
+                    if edge.fired(spec, &down, entering) && fired.is_none() {
+                        fired = Some(action);
                     }
-                    prev_mute = false;
-                    prev_deafen = false;
-                    prev_screen = false;
-                    prev_leave = false;
-                    thread::sleep(Duration::from_millis(40));
-                    continue;
                 }
-
-                let hk = shared.hotkeys.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let m = combo_down(&hk.mute);
-                if m && !prev_mute {
-                    let _ = proxy.send_event(Action::CallToggleMute);
+                let pressed = shared.ptt_enabled.load(Ordering::Relaxed)
+                    && hk.ptt.key().is_some_and(|vk| down(vk) && hk.ptt.modifiers_match(vk, &down, ptt));
+                drop(hk);
+                entering = false;
+                if let Some(action) = fired {
+                    let _ = proxy.send_event(action);
                 }
-                prev_mute = m;
-
-                let d = combo_down(&hk.deafen);
-                if d && !prev_deafen {
-                    let _ = proxy.send_event(Action::CallToggleDeafen);
+                if ptt != pressed {
+                    ptt = pressed;
+                    let _ = proxy.send_event(Action::CallSetPtt { pressed });
                 }
-                prev_deafen = d;
-
-                let sc = combo_down(&hk.screen);
-                if sc && !prev_screen {
-                    let _ = proxy.send_event(Action::CallToggleScreen);
-                }
-                prev_screen = sc;
-
-                let l = combo_down(&hk.leave);
-                if l && !prev_leave {
-                    let _ = proxy.send_event(Action::CallLeave);
-                }
-                prev_leave = l;
-
-                if shared.ptt_enabled.load(Ordering::Relaxed) {
-                    let p = combo_down(&hk.ptt);
-                    if p != prev_ptt {
-                        prev_ptt = p;
-                        let _ = proxy.send_event(Action::CallSetPtt { pressed: p });
-                    }
-                } else if prev_ptt {
-                    prev_ptt = false;
-                    let _ = proxy.send_event(Action::CallSetPtt { pressed: false });
-                }
-
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(10));
             }
         });
 }
@@ -7398,7 +7555,14 @@ pub fn run(hidden: bool) -> Result<()> {
     let _ = fs::create_dir_all(&avatars_dir);
     let thumb_cache: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
     let thumb_cache_proto = thumb_cache.clone();
+    // WebView storage can be recreated after an upgrade. Never replace saved
+    // global bindings with JavaScript defaults on a fresh WebView profile.
+    let saved_hotkeys = load_hotkeys(&data);
     let view = WebViewBuilder::new_with_web_context(&mut context)
+        .with_initialization_script(format!(
+            "window.lineupHotkeys = {};",
+            serde_json::to_string(&saved_hotkeys)?
+        ))
         .with_additional_browser_args(BROWSER_ARGS)
         .with_background_color((11, 11, 12, 255))
         .with_theme(wry::Theme::Dark)
@@ -7425,17 +7589,17 @@ pub fn run(hidden: bool) -> Result<()> {
     let prefetch_cancel = Arc::new(AtomicBool::new(false));
     let session_active = Arc::new(AtomicBool::new(false));
     prefetch_engines(data.clone(), prefetch_cancel.clone(), session_active.clone());
-    // Closing the window keeps DuoLink in the tray, so invites still arrive.
+    // Closing the window keeps Lineup in the tray, so invites still arrive.
     let mut tray_handle = Some(tray(event_loop.create_proxy())?);
     let shower = event_loop.create_proxy();
     crate::platform::on_show_request(move || {
         let _ = shower.send_event(Action::Show);
     });
     let hotkey_shared = Arc::new(GlobalHotkeyShared {
-        hotkeys: Mutex::new(load_hotkeys(&data)),
+        hotkeys: Mutex::new(saved_hotkeys.unwrap_or_default()),
         in_call: AtomicBool::new(false),
         ptt_enabled: AtomicBool::new(false),
-        window_focused: AtomicBool::new(!hidden),
+        hwnd: tao::platform::windows::WindowExtWindows::hwnd(&window),
         stop: AtomicBool::new(false),
     });
     spawn_global_hotkey_thread(hotkey_shared.clone(), event_loop.create_proxy());
@@ -7468,7 +7632,6 @@ pub fn run(hidden: bool) -> Result<()> {
                 app.window_visible = true;
                 app.window_minimized = false;
                 app.window_focused = true;
-                hotkey_shared.window_focused.store(true, Ordering::Relaxed);
                 set_webview_visible(&view, true);
                 memory_level(&view, false);
                 if let Some(cid) = app.active_chat.clone() {
@@ -7495,7 +7658,6 @@ pub fn run(hidden: bool) -> Result<()> {
                 window.set_visible(false);
                 app.window_visible = false;
                 app.window_focused = false;
-                hotkey_shared.window_focused.store(false, Ordering::Relaxed);
                 set_webview_visible(&view, false);
                 memory_level(&view, true);
             }
@@ -7559,7 +7721,6 @@ pub fn run(hidden: bool) -> Result<()> {
             }
             WindowEvent::WindowEvent { event: NativeEvent::Focused(focused), .. } => {
                 app.window_focused = focused;
-                hotkey_shared.window_focused.store(focused, Ordering::Relaxed);
                 if app.ui_visible() {
                     memory_level(&view, !focused);
                     if focused {
@@ -7633,12 +7794,12 @@ pub fn run(hidden: bool) -> Result<()> {
                 window.set_visible(false);
                 app.window_visible = false;
                 app.window_focused = false;
-                hotkey_shared.window_focused.store(false, Ordering::Relaxed);
                 set_webview_visible(&view, false);
                 memory_level(&view, true);
             }
             _ => {}
         }
+        app.sync_preview();
         *control = if app.active() {
             let interval = if app.ui_visible() {
                 Duration::from_millis(80)
@@ -7665,6 +7826,102 @@ pub fn run(hidden: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_and_shortcuts_share_voice_state() {
+        let mut audio = VoiceControls::default();
+        assert_eq!(audio.labels(false).0, "Выключить микрофон");
+        assert!(audio.apply(&Action::CallToggleMute));
+        assert_eq!(audio.labels(false).0, "Включить микрофон");
+        assert!(!audio.apply(&Action::CallSetMute { muted: true }));
+        assert!(audio.apply(&Action::CallSetDeafen { deafened: true }));
+        assert_eq!(audio.labels(true), ("Unmute microphone", "Undeafen"));
+        assert!(audio.apply(&Action::CallToggleDeafen));
+        assert!(audio.muted && !audio.deafened);
+        assert!(audio.apply(&Action::CallSetMute { muted: false }));
+        assert!(audio == VoiceControls::default());
+    }
+
+    #[test]
+    fn modifier_hotkeys_ignore_chords_and_focus_transitions() {
+        let mut edge = HotkeyEdge::default();
+        let spec = HotkeySpec { code: "ControlLeft".into(), ..Default::default() };
+        let mut poll = |held: &[i32], entering| edge.fired(&spec, &|k| held.contains(&k), entering);
+        let ctrl = &[0x11, 0xA2];
+        assert!(!poll(ctrl, true)); // tabbed out with Ctrl already held
+        assert!(!poll(&[], false));
+        assert!(!poll(ctrl, false));
+        assert!(!poll(&[0x11, 0xA2, 0x43], false)); // copy
+        assert!(!poll(ctrl, false));
+        assert!(!poll(&[], false));
+        assert!(!poll(ctrl, false));
+        assert!(!poll(&[0x11, 0xA2, 0x10, 0xA0], false));
+        assert!(!poll(&[], false));
+        assert!(!poll(ctrl, false));
+        assert!(poll(&[], false));
+        assert!(!poll(&[], false));
+        assert!(!poll(&[0x11, 0xA3], false)); // right Ctrl is distinct
+        assert!(!poll(&[], false));
+    }
+
+    #[test]
+    fn background_bindings_support_modifiers_and_special_keys() {
+        for (code, vk, family) in [
+            ("ControlLeft", 0xA2, 0x11), ("ControlRight", 0xA3, 0x11),
+            ("ShiftLeft", 0xA0, 0x10), ("ShiftRight", 0xA1, 0x10),
+            ("AltLeft", 0xA4, 0x12), ("AltRight", 0xA5, 0x12),
+            ("MetaLeft", 0x5B, 0x5B), ("MetaRight", 0x5C, 0x5C),
+        ] {
+            let spec = HotkeySpec { code: code.into(), ..Default::default() };
+            assert_eq!(spec.key(), Some(vk));
+            assert!(spec.modifiers_match(vk, &|k| k == family || k == vk, false));
+        }
+        let mut edge = HotkeyEdge::default();
+        let keys = HotkeyMap::default();
+        let full = |k| [0x11, 0x10, 0x4d].contains(&k);
+        assert!(edge.fired(&keys.mute, &full, false));
+        assert!(!edge.fired(&keys.mute, &full, false)); // held
+        assert!(!edge.fired(&keys.mute, &|k| k == 0x4d, false));
+        assert!(!edge.fired(&keys.mute, &full, false)); // modifiers pressed after M
+        for code in ["MouseMiddle", "MouseBack", "MouseForward", "Enter", "Backspace",
+                     "Delete", "Escape", "NumpadAdd", "NumpadEnter", "F24", "BracketRight"] {
+            assert!(code_to_vk(code).is_some(), "{code}");
+        }
+        assert_eq!(HotkeySpec::default().key(), None);
+    }
+
+    #[test]
+    fn screen_cursor_preference_round_trips_with_existing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("prefs.json"), r#"{"sounds":false,"dnd":true}"#).unwrap();
+        let old = load_prefs(dir.path());
+        assert!(old["showCursor"].as_bool().unwrap_or(true));
+        save_prefs(dir.path(), true, false, true, false, "").unwrap();
+        let saved = load_prefs(dir.path());
+        assert_eq!(saved["showCursor"], false);
+        assert_eq!(saved["sounds"], old["sounds"]);
+        assert_eq!(saved["dnd"], old["dnd"]);
+        let action: Action = serde_json::from_str(
+            r#"{"action":"call_start_screen","source_id":"window:2","max_height":1080,"fps":60,"audio":true,"show_cursor":false}"#,
+        ).unwrap();
+        assert!(matches!(action, Action::CallStartScreen { show_cursor: false, audio: true, .. }));
+    }
+
+    #[test]
+    fn older_hotkeys_preserve_user_bindings_and_cleared_ptt() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_hotkeys(dir.path()).is_none());
+        let keys: HotkeyMap = serde_json::from_str(
+            r#"{"mute":{"code":"BracketRight"},"ptt":{"code":""}}"#,
+        ).unwrap();
+        save_hotkeys(dir.path(), &keys).unwrap();
+        let saved = load_hotkeys(dir.path()).unwrap();
+        assert_eq!(saved.mute.key(), Some(0xDD));
+        assert!(saved.deafen.ctrl && saved.deafen.shift);
+        assert_eq!(saved.ptt.key(), None);
+        assert_eq!(saved.camera.key(), None);
+        assert_eq!(saved.actions().len(), 10);
+    }
 
     #[test]
     fn server_invite_roundtrip_and_validation() {

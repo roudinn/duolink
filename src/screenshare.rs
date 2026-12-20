@@ -1,8 +1,8 @@
 //! P2P screen & window sharing (up to 1080p @ 60 FPS) with optional system audio:
 //! - Source enumeration: all monitors (`screen:<idx>`) + visible app/game windows (`window:<hwnd>`).
 //! - Capture: DXGI Desktop Duplication for monitors with automatic GDI `BitBlt` fallback;
-//!   `PrintWindow(PW_RENDERFULLCONTENT)` for individual windows/games with screen-rect fallback.
-//! - Encode: synchronous Windows Media Foundation H.264 MFT with SPS/PPS caching and injection
+//!   Windows Graphics Capture for game windows with PrintWindow fallback.
+//! - Encode: hardware H.264 with synchronous software fallback, SPS/PPS caching and injection
 //!   before every IDR keyframe so late-joining viewers and local preview decode immediately.
 //! - Audio: optional WASAPI process-loopback excluding DuoLink's own PID (no voice echo).
 //! - Playback: authenticated local WebSocket (`127.0.0.1`) that replays the latest keyframe to
@@ -30,6 +30,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 use crate::mesh::PeerMesh;
+
+mod capture;
+mod pointer;
 
 const TARGET_MAX_W: u32 = 1920;
 const TARGET_MAX_H: u32 = 1080;
@@ -407,11 +410,7 @@ pub fn capture_source_thumbnails(sources: &[ShareSource]) -> HashMap<String, Vec
                 continue;
             }
             let Ok(src) = GdiCapture::new(w, h) else { continue };
-            let mut captured = src.capture_window(hwnd, r.left, r.top);
-            if captured && !buffer_looks_non_black(src.as_slice()) {
-                captured = src.capture_rect(r.left, r.top);
-            }
-            if !captured {
+            if !src.capture_window(hwnd) || !buffer_looks_non_black(src.as_slice()) {
                 continue;
             }
             let (tw, th) = fit_thumb_dims(w, h, MAX_W, MAX_H);
@@ -605,7 +604,7 @@ impl ScreenBridge {
         height: u16,
         data: &[u8],
     ) {
-        if data.is_empty() {
+        if data.is_empty() || (!keyframe && self.tx.receiver_count() == 0) {
             return;
         }
         let mut pkt = Vec::with_capacity(25 + data.len());
@@ -645,6 +644,7 @@ pub struct ShareConfig {
     pub max_height: u32,
     pub fps: u32,
     pub audio: bool,
+    pub show_cursor: bool,
 }
 
 impl Default for ShareConfig {
@@ -654,6 +654,7 @@ impl Default for ShareConfig {
             max_height: 1080,
             fps: 60,
             audio: true,
+            show_cursor: true,
         }
     }
 }
@@ -689,7 +690,7 @@ impl ScreenSharer {
 
         let running = Arc::new(AtomicBool::new(true));
         let force_keyframe = Arc::new(AtomicBool::new(true));
-        let preview_enabled = Arc::new(AtomicBool::new(true));
+        let preview_enabled = Arc::new(AtomicBool::new(false));
         let viewers = Arc::new(Mutex::new(initial_viewers));
 
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
@@ -709,6 +710,7 @@ impl ScreenSharer {
                     call_hash,
                     self_stream_id,
                     src_id,
+                    cfg.show_cursor,
                     width,
                     height,
                     fps,
@@ -735,13 +737,12 @@ impl ScreenSharer {
             }
         }
 
-        let audio_worker = if cfg.audio {
+        // A missing process must never broaden window sharing to system audio.
+        let target_pid = resolve_window_pid(&cfg.source_id);
+        let audio_worker = if cfg.audio && (cfg.source_id.starts_with("screen:") || target_pid.is_some()) {
             let r_a = running.clone();
             let v_a = viewers.clone();
             let mesh_a = mesh;
-            // When sharing a specific application/game window, capture ONLY that process tree's
-            // audio (Discord-style) so system/other-app audio never doubles or echoes.
-            let target_pid = resolve_window_pid(&cfg.source_id);
             thread::Builder::new()
                 .name("duolink-screen-audio".into())
                 .spawn(move || {
@@ -792,8 +793,10 @@ impl ScreenSharer {
         })
     }
 
-    #[allow(dead_code)]
     pub fn set_preview(&self, on: bool) {
+        if self.preview_enabled.load(Ordering::Relaxed) == on {
+            return;
+        }
         self.preview_enabled.store(on, Ordering::Relaxed);
         if on {
             self.force_keyframe.store(true, Ordering::Relaxed);
@@ -818,6 +821,7 @@ impl Drop for ScreenSharer {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
         if let Some(h) = self.worker.take() {
+            h.thread().unpark();
             let _ = h.join();
         }
         if let Some(h) = self.audio_worker.take() {
@@ -1113,17 +1117,10 @@ fn resolve_source_size(source_id: &str) -> Result<(u32, u32)> {
     let idx: u32 = source_id
         .strip_prefix("screen:")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+        .context("Неверный ID экрана")?;
     let monitors = enumerate_monitors();
-    if let Some(m) = monitors
-        .iter()
-        .find(|m| m.idx == idx)
-        .or_else(|| monitors.first())
-    {
-        return Ok((m.width.max(320) as u32, m.height.max(180) as u32));
-    }
-    let mode = crate::platform::display_mode()?;
-    Ok((mode.width, mode.height))
+    let m = monitors.iter().find(|m| m.idx == idx).context("Выбранный экран недоступен")?;
+    Ok((m.width.max(320) as u32, m.height.max(180) as u32))
 }
 
 /// Scales `(src_w, src_h)` to fit within `(max_w, max_h)` with even H.264-compatible dimensions.
@@ -1485,20 +1482,15 @@ impl GdiCapture {
         }
     }
 
-    fn capture_window(&self, hwnd: windows::Win32::Foundation::HWND, rect_left: i32, rect_top: i32) -> bool {
+    fn capture_window(&self, hwnd: windows::Win32::Foundation::HWND) -> bool {
         use windows::Win32::{
             Graphics::Gdi::GdiFlush,
             Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
         };
-        // PW_RENDERFULLCONTENT (0x00000002) captures DirectX/OpenGL/Chrome/WebView2 windows cleanly.
-        let ok = unsafe { PrintWindow(hwnd, self.mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool() };
-        if ok {
-            unsafe {
-                let _ = GdiFlush();
-            }
-            true
-        } else {
-            self.capture_rect(rect_left, rect_top)
+        // Restrict compatibility capture to the selected window. A screen
+        // rectangle at the same coordinates can contain a different app.
+        unsafe {
+            PrintWindow(hwnd, self.mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool() && GdiFlush().as_bool()
         }
     }
 
@@ -1523,214 +1515,25 @@ impl Drop for GdiCapture {
     }
 }
 
-/// Captures the real Windows mouse cursor (arrow, hand, I-beam, custom cursors) via
-/// `GetCursorInfo` + two-pass `DrawIconEx` (cached by `HCURSOR`) and composites it cleanly
-/// onto NV12 frames across DXGI, GDI monitor, and `PrintWindow` capture paths.
-#[cfg(windows)]
-struct CursorOverlay {
-    scratch: Option<GdiCapture>,
-    cached_handle: usize,
-    hotspot_x: i32,
-    hotspot_y: i32,
-    /// Non-transparent pixels: `(dx, dy, r, g, b, alpha, invert_xor)`.
-    pixels: Vec<(i32, i32, u8, u8, u8, u8, bool)>,
-    last_pos: Option<(i32, i32, usize)>,
+/* ------------------------------------------- Media Foundation H.264 Encoder */
+
+struct EncodedFrame {
+    data: Vec<u8>,
+    keyframe: bool,
+    // Output may arrive one or two capture ticks after its input.
+    timestamp_ms: Option<u64>,
 }
 
-#[cfg(windows)]
-impl CursorOverlay {
-    const SIZE: i32 = 64;
-
-    fn new() -> Self {
-        Self {
-            scratch: GdiCapture::new(Self::SIZE, Self::SIZE).ok(),
-            cached_handle: 0,
-            hotspot_x: 0,
-            hotspot_y: 0,
-            pixels: Vec::new(),
-            last_pos: None,
-        }
-    }
-
-    fn refresh_shape(&mut self, hcursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR) {
-        use windows::Win32::{
-            Graphics::Gdi::DeleteObject,
-            UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetIconInfo, ICONINFO},
-        };
-        let handle = hcursor.0 as usize;
-        if self.cached_handle == handle {
-            return;
-        }
-        self.cached_handle = handle;
-        self.pixels.clear();
-        let Some(ref scratch) = self.scratch else {
-            return;
-        };
-
-        unsafe {
-            let mut ii = ICONINFO::default();
-            if GetIconInfo(hcursor.into(), &mut ii).is_ok() {
-                self.hotspot_x = ii.xHotspot as i32;
-                self.hotspot_y = ii.yHotspot as i32;
-                if !ii.hbmColor.is_invalid() {
-                    let _ = DeleteObject(ii.hbmColor.into());
-                }
-                if !ii.hbmMask.is_invalid() {
-                    let _ = DeleteObject(ii.hbmMask.into());
-                }
-            } else {
-                self.hotspot_x = 0;
-                self.hotspot_y = 0;
-            }
-
-            let len = (Self::SIZE as usize) * (Self::SIZE as usize) * 4;
-            let buf_mut = std::slice::from_raw_parts_mut(scratch.bits, len);
-
-            // Pass 1: draw cursor on solid black background.
-            buf_mut.fill(0x00);
-            let _ = DrawIconEx(
-                scratch.mem_dc,
-                0,
-                0,
-                hcursor.into(),
-                0,
-                0,
-                0,
-                None,
-                DI_NORMAL,
-            );
-            let on_black = buf_mut.to_vec();
-
-            // Pass 2: draw cursor on solid white background to recover exact alpha & XOR pixels.
-            buf_mut.fill(0xFF);
-            let _ = DrawIconEx(
-                scratch.mem_dc,
-                0,
-                0,
-                hcursor.into(),
-                0,
-                0,
-                0,
-                None,
-                DI_NORMAL,
-            );
-            let on_white = std::slice::from_raw_parts(scratch.bits as *const u8, len);
-
-            let sz = Self::SIZE as usize;
-            for y in 0..sz {
-                for x in 0..sz {
-                    let i = (y * sz + x) * 4;
-                    let (bb, bg, br) = (on_black[i], on_black[i + 1], on_black[i + 2]);
-                    let (wb, wg, wr) = (on_white[i], on_white[i + 1], on_white[i + 2]);
-                    if bb == 0 && bg == 0 && br == 0 && wb == 255 && wg == 255 && wr == 255 {
-                        continue;
-                    }
-                    if bb > wb || bg > wg || br > wr {
-                        self.pixels.push((x as i32, y as i32, 255, 255, 255, 255, true));
-                        continue;
-                    }
-                    let inv_a = ((wb - bb) as u16 + (wg - bg) as u16 + (wr - br) as u16) / 3;
-                    let a = 255u8.saturating_sub(inv_a as u8);
-                    if a < 8 {
-                        continue;
-                    }
-                    let af = a as f32 / 255.0;
-                    let r = (br as f32 / af).clamp(0.0, 255.0) as u8;
-                    let g = (bg as f32 / af).clamp(0.0, 255.0) as u8;
-                    let b = (bb as f32 / af).clamp(0.0, 255.0) as u8;
-                    self.pixels.push((x as i32, y as i32, r, g, b, a, false));
-                }
-            }
-        }
-    }
-
-    /// Queries the current cursor position/shape and returns `(moved_inside, cursor_x_in_src, cursor_y_in_src)`.
-    fn poll(&mut self, origin_x: i32, origin_y: i32, src_w: i32, src_h: i32) -> (bool, Option<(i32, i32)>) {
-        use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
-        let mut ci = CURSORINFO {
-            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
-            ..Default::default()
-        };
-        let ok = unsafe { GetCursorInfo(&mut ci).is_ok() };
-        if !ok || ci.flags != CURSOR_SHOWING || ci.hCursor.is_invalid() {
-            let moved = self.last_pos.take().is_some();
-            return (moved, None);
-        }
-        let rel_x = ci.ptScreenPos.x - origin_x;
-        let rel_y = ci.ptScreenPos.y - origin_y;
-        if rel_x < -Self::SIZE || rel_y < -Self::SIZE || rel_x >= src_w + Self::SIZE || rel_y >= src_h + Self::SIZE {
-            let moved = self.last_pos.take().is_some();
-            return (moved, None);
-        }
-        self.refresh_shape(ci.hCursor);
-        let cur = (rel_x, rel_y, ci.hCursor.0 as usize);
-        let moved = self.last_pos != Some(cur);
-        self.last_pos = Some(cur);
-        (moved, Some((rel_x - self.hotspot_x, rel_y - self.hotspot_y)))
-    }
-
-    /// Composites the cached cursor directly onto an NV12 frame buffer.
-    fn draw_on_nv12(
-        &self,
-        nv12: &mut [u8],
-        out_w: usize,
-        out_h: usize,
-        src_w: i32,
-        src_h: i32,
-        pos: (i32, i32),
-    ) {
-        if self.pixels.is_empty() || src_w <= 0 || src_h <= 0 {
-            return;
-        }
-        let sx = out_w as f32 / src_w as f32;
-        let sy = out_h as f32 / src_h as f32;
-        let y_plane_len = out_w * out_h;
-        if nv12.len() < y_plane_len + y_plane_len / 2 {
-            return;
-        }
-        let (y_plane, uv_plane) = nv12.split_at_mut(y_plane_len);
-
-        for &(dx, dy, r, g, b, a, invert) in &self.pixels {
-            let ox = ((pos.0 + dx) as f32 * sx).round() as i32;
-            let oy = ((pos.1 + dy) as f32 * sy).round() as i32;
-            if ox < 0 || oy < 0 || ox >= out_w as i32 || oy >= out_h as i32 {
-                continue;
-            }
-            let ux = ox as usize;
-            let uy = oy as usize;
-            let y_idx = uy * out_w + ux;
-            let uv_idx = (uy / 2) * out_w + (ux & !1);
-
-            if invert {
-                y_plane[y_idx] = 255u8.saturating_sub(y_plane[y_idx]);
-                continue;
-            }
-
-            let ri = r as i32;
-            let gi = g as i32;
-            let bi = b as i32;
-            let cy = (((66 * ri + 129 * gi + 25 * bi + 128) >> 8) + 16).clamp(16, 235) as u8;
-            let cu = (((-38 * ri - 74 * gi + 112 * bi + 128) >> 8) + 128).clamp(16, 240) as u8;
-            let cv = (((112 * ri - 94 * gi - 18 * bi + 128) >> 8) + 128).clamp(16, 240) as u8;
-
-            if a == 255 {
-                y_plane[y_idx] = cy;
-                uv_plane[uv_idx] = cu;
-                uv_plane[uv_idx + 1] = cv;
-            } else {
-                let ai = a as u16;
-                let ia = 255 - ai;
-                y_plane[y_idx] = ((y_plane[y_idx] as u16 * ia + cy as u16 * ai) / 255) as u8;
-                uv_plane[uv_idx] = ((uv_plane[uv_idx] as u16 * ia + cu as u16 * ai) / 255) as u8;
-                uv_plane[uv_idx + 1] = ((uv_plane[uv_idx + 1] as u16 * ia + cv as u16 * ai) / 255) as u8;
-            }
-        }
-    }
+struct HardwareEvents {
+    source: windows::Win32::Media::MediaFoundation::IMFMediaEventGenerator,
+    input_slots: usize,
+    in_flight: usize,
+    waiting_since: Option<Instant>,
+    retry: bool,
 }
-
-/* ------------------------------------------- Sync Media Foundation H.264 Encoder */
 
 struct H264Encoder {
+    hardware: Option<HardwareEvents>,
     mft: windows::Win32::Media::MediaFoundation::IMFTransform,
     out_w: u32,
     out_h: u32,
@@ -1742,14 +1545,22 @@ struct H264Encoder {
 }
 
 impl H264Encoder {
-    /// Creates a synchronous Windows Media Foundation H.264 encoder (NV12 -> H.264 Annex-B).
     unsafe fn new(out_w: u32, out_h: u32, fps: u32) -> Result<Self> {
+        unsafe {
+            Self::open(out_w, out_h, fps, true)
+                .or_else(|_| Self::open(out_w, out_h, fps, false))
+        }
+    }
+
+    unsafe fn open(out_w: u32, out_h: u32, fps: u32, hardware: bool) -> Result<Self> {
+        use windows::core::Interface;
         use windows::Win32::{
             Media::MediaFoundation::{
                 IMFActivate, IMFMediaType, IMFTransform, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
                 MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
                 MF_MT_SUBTYPE, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SORTANDFILTER,
-                MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+                MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+                MF_LOW_LATENCY, MF_TRANSFORM_ASYNC_UNLOCK,
                 MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_REGISTER_TYPE_INFO, MFCreateMediaType,
                 MFTEnumEx, MFMediaType_Video, MFVideoFormat_H264, MFVideoFormat_NV12,
                 MFVideoInterlace_Progressive,
@@ -1770,7 +1581,8 @@ impl H264Encoder {
         unsafe {
             MFTEnumEx(
                 MFT_CATEGORY_VIDEO_ENCODER,
-                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                (if hardware { MFT_ENUM_FLAG_HARDWARE } else { MFT_ENUM_FLAG_SYNCMFT })
+                    | MFT_ENUM_FLAG_SORTANDFILTER,
                 Some(&in_info),
                 Some(&out_info),
                 &mut activates,
@@ -1809,6 +1621,20 @@ impl H264Encoder {
         for mft in candidates {
             let init_one = unsafe {
                 (|| -> Result<Self> {
+                    let events = if hardware {
+                        let attrs = mft.GetAttributes()?;
+                        attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                        let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+                        Some(HardwareEvents {
+                            source: mft.cast()?,
+                            input_slots: 0,
+                            in_flight: 0,
+                            waiting_since: None,
+                            retry: false,
+                        })
+                    } else {
+                        None
+                    };
                     Self::configure_codec_api(&mft, fps, bitrate);
 
                     let out_type: IMFMediaType = MFCreateMediaType()?;
@@ -1845,6 +1671,7 @@ impl H264Encoder {
                     let info = mft.GetOutputStreamInfo(0)?;
                     let alloc_output = (info.dwFlags & 0x100) == 0;
                     Ok(Self {
+                        hardware: events,
                         mft,
                         out_w,
                         out_h,
@@ -1909,7 +1736,7 @@ impl H264Encoder {
             let cores = std::thread::available_parallelism()
                 .map(|n| n.get() as u32)
                 .unwrap_or(4);
-            let workers = VARIANT::from((cores / 2).clamp(2, 4));
+            let workers = VARIANT::from((cores / 4).clamp(1, 2));
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncNumWorkerThreads, &workers) };
             let qvs = VARIANT::from(30u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs) };
@@ -1943,17 +1770,68 @@ impl H264Encoder {
         }
     }
 
+    /// Drain ready events once per capture tick. Never wait for the GPU or
+    /// queue more than two frames. Static desktops still drain their final frame.
+    fn poll_hardware(&mut self) -> Result<Vec<EncodedFrame>> {
+        use windows::Win32::Media::MediaFoundation::{
+            METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_EVENT_FLAG_NO_WAIT,
+        };
+        let mut packets = Vec::new();
+        for _ in 0..16 {
+            let hw = self.hardware.as_mut().unwrap();
+            let event = match unsafe { hw.source.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(event) => event,
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                Err(e) => return Err(e.into()),
+            };
+            unsafe { event.GetStatus()?.ok()? };
+            let kind = unsafe { event.GetType()? } as i32;
+            if kind == METransformNeedInput.0 {
+                hw.input_slots += 1;
+            } else if kind == METransformHaveOutput.0 {
+                hw.in_flight = hw.in_flight.saturating_sub(1);
+                hw.waiting_since = (hw.in_flight > 0).then(Instant::now);
+                for packet in self.collect_output()? {
+                    if self.cached_sps_pps.is_none() {
+                        return Err(anyhow!("Hardware encoder returned no Annex-B parameter sets"));
+                    }
+                    packets.push(packet);
+                }
+            }
+        }
+        Ok(packets)
+    }
+
     unsafe fn encode_nv12(
         &mut self,
         nv12: &[u8],
         ts_ms: u64,
         force_idr: bool,
-    ) -> Result<Vec<(Vec<u8>, bool)>> {
+        overlay: impl FnOnce(&mut [u8]),
+    ) -> Result<Vec<EncodedFrame>> {
         use windows::Win32::Media::MediaFoundation::{
             IMFSample, MF_E_NOTACCEPTING, MFCreateMemoryBuffer, MFCreateSample,
         };
 
         let frame_duration_100ns = 10_000_000i64 / self.fps as i64;
+        let mut out = Vec::new();
+        if self.hardware.is_some() {
+            out = self.poll_hardware()?;
+            let hw = self.hardware.as_mut().unwrap();
+            if hw.waiting_since.is_some_and(|t| t.elapsed() > Duration::from_millis(500)) {
+                return Err(anyhow!("Hardware encoder stalled"));
+            }
+            if nv12.is_empty() {
+                return Ok(out);
+            }
+            hw.waiting_since.get_or_insert_with(Instant::now);
+            hw.retry = hw.input_slots == 0 || hw.in_flight >= 2;
+            if hw.retry {
+                return Ok(out);
+            }
+            hw.input_slots -= 1;
+            hw.in_flight += 1;
+        }
         unsafe {
             if force_idr {
                 self.force_idr();
@@ -1963,13 +1841,19 @@ impl H264Encoder {
             let mut dst_ptr = std::ptr::null_mut();
             mem.Lock(&mut dst_ptr, None, None)?;
             std::ptr::copy_nonoverlapping(nv12.as_ptr(), dst_ptr, nv12.len());
+            // Composite directly in the encoder sample. Keep the clean desktop
+            // for pointer-only frames without another full NV12 copy.
+            overlay(std::slice::from_raw_parts_mut(dst_ptr, nv12.len()));
             mem.Unlock()?;
             mem.SetCurrentLength(nv12.len() as u32)?;
             sample.AddBuffer(&mem)?;
             sample.SetSampleTime((ts_ms as i64) * 10_000)?;
             sample.SetSampleDuration(frame_duration_100ns)?;
 
-            let mut out = Vec::new();
+            if self.hardware.is_some() {
+                self.mft.ProcessInput(0, &sample, 0)?;
+                return Ok(out);
+            }
             // MF_E_NOTACCEPTING means an output sample is still pending. Drain
             // it and retry instead of failing every following frame forever.
             let mut attempts = 0;
@@ -1988,7 +1872,7 @@ impl H264Encoder {
         }
     }
 
-    fn collect_output(&mut self) -> Result<Vec<(Vec<u8>, bool)>> {
+    fn collect_output(&mut self) -> Result<Vec<EncodedFrame>> {
         use windows::Win32::Media::MediaFoundation::{
             MF_E_BUFFERTOOSMALL, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
             MFT_OUTPUT_DATA_BUFFER, MFCreateMemoryBuffer, MFCreateSample,
@@ -2026,17 +1910,22 @@ impl H264Encoder {
                             let mut ptr = std::ptr::null_mut();
                             let mut cur_len = 0u32;
                             if buf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
-                                let slice =
-                                    std::slice::from_raw_parts(ptr as *const u8, cur_len as usize);
-                                if !slice.is_empty() {
+                                if cur_len > 0 && !ptr.is_null() {
+                                    let slice = std::slice::from_raw_parts(ptr as *const u8, cur_len as usize);
                                     let (data, is_kf) = ensure_sps_pps_on_keyframe(
                                         slice,
                                         &mut self.cached_sps_pps,
                                     );
-                                    out.push((data, is_kf));
+                                    let timestamp_ms = s.GetSampleTime().ok()
+                                        .and_then(|t| u64::try_from(t).ok())
+                                        .map(|t| t / 10_000);
+                                    out.push(EncodedFrame { data, keyframe: is_kf, timestamp_ms });
                                 }
                                 let _ = buf.Unlock();
                             }
+                        }
+                        if self.hardware.is_some() {
+                            break; // Exactly one ProcessOutput per HaveOutput event.
                         }
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
@@ -2070,11 +1959,46 @@ impl Drop for H264Encoder {
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            use windows::core::Interface;
+            if let Ok(shutdown) = self.mft.cast::<windows::Win32::Media::MediaFoundation::IMFShutdown>() {
+                let _ = shutdown.Shutdown();
+            }
         }
     }
 }
 
 /* ------------------------------------------- Main Capture + Encode Loop */
+
+/// Keep a steady cadence without spinning. Compensate for small sleep overruns
+/// but never run a burst of catch-up frames after a long render stall.
+struct FramePacer {
+    next: Instant,
+    timer: bool,
+}
+
+impl FramePacer {
+    fn new() -> Self {
+        Self {
+            next: Instant::now(),
+            timer: unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) } == 0,
+        }
+    }
+
+    fn wait(&mut self, fps: u32) {
+        let now = Instant::now();
+        self.next += Duration::from_nanos(1_000_000_000 / fps as u64);
+        self.next = self.next.max(now + Duration::from_millis(1));
+        thread::park_timeout(self.next - now);
+    }
+}
+
+impl Drop for FramePacer {
+    fn drop(&mut self) {
+        if self.timer {
+            unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn run_share_loop(
@@ -2083,6 +2007,7 @@ fn run_share_loop(
     call_hash: u32,
     self_stream_id: u64,
     source_id: String,
+    show_cursor: bool,
     out_w: u32,
     out_h: u32,
     fps: u32,
@@ -2097,9 +2022,8 @@ fn run_share_loop(
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::{
-                D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-                D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+                D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
                 ID3D11Texture2D,
             },
             Dxgi::{
@@ -2137,7 +2061,7 @@ fn run_share_loop(
             }
         };
 
-        // Determine capture mode: webcam, monitor (DXGI + GDI fallback), or window (PrintWindow).
+        // Determine capture mode: webcam, monitor (DXGI + GDI fallback), or window (WGC).
         let is_camera = source_id.starts_with("camera");
         let mut camera = if is_camera {
             match CameraCapture::open() {
@@ -2173,11 +2097,18 @@ fn run_share_loop(
             let list = enumerate_monitors();
             list.iter()
                 .find(|m| m.idx == idx)
-                .or_else(|| list.first())
                 .copied()
         } else {
             None
         };
+
+        if !is_camera && window_hwnd.is_none() && monitor_info.is_none() {
+            let _ = init_tx.send(Err(anyhow!("Выбранный экран недоступен")));
+            drop(encoder);
+            let _ = MFShutdown();
+            if com_ok { CoUninitialize(); }
+            return;
+        }
 
         // Lower this capture/encode worker below the process's ABOVE_NORMAL class so it
         // never preempts foreground games or high-polling-rate mouse input threads.
@@ -2187,15 +2118,22 @@ fn run_share_loop(
             windows::Win32::System::Threading::THREAD_PRIORITY_LOWEST,
         );
 
-        // Optional fast DXGI duplication for monitor mode (double-buffered staging to avoid
-        // synchronous GPU pipeline stalls against active 3D games).
+        // WGC reads the compositor's window surface, without sending WM_PRINT
+        // to the game on its input thread. It already draws the cursor.
+        let mut window_capture = window_hwnd.and_then(|hwnd| {
+            capture::GraphicsCapture::window(hwnd, (out_w, out_h), fps, show_cursor).ok()
+        });
+        // On systems that composite the cursor into a desktop frame, only
+        // Graphics Capture can explicitly exclude the system cursor.
+        let mut monitor_capture = monitor_info.filter(|_| !show_cursor).and_then(|mon| {
+            capture::GraphicsCapture::monitor_without_cursor(mon.hmon, (out_w, out_h), fps).ok()
+        });
         struct DxgiState {
-            device: ID3D11Device,
-            context: ID3D11DeviceContext,
+            pointer: pointer::Pointer,
             dupl: IDXGIOutputDuplication,
-            staging: Option<([ID3D11Texture2D; 2], usize, bool, u32, u32)>,
+            reader: capture::Readback,
         }
-        fn create_dxgi(mon: MonitorInfo) -> Option<DxgiState> {
+        fn create_dxgi(mon: MonitorInfo, dst: (u32, u32)) -> Option<DxgiState> {
             (|| -> Result<DxgiState> {
                 unsafe {
                     // Enumerate all DXGI adapters (supports hybrid/Optimus & multi-GPU rigs)
@@ -2240,16 +2178,16 @@ fn run_share_loop(
                     let context = context.context("D3D11 context")?;
                     let dupl = output1.DuplicateOutput(&device)?;
                     Ok(DxgiState {
-                        device,
-                        context,
+                        pointer: pointer::Pointer::default(),
                         dupl,
-                        staging: None,
+                        reader: capture::Readback::new(device, context, dst),
                     })
                 }
             })()
             .ok()
         }
-        let mut dxgi: Option<DxgiState> = monitor_info.and_then(create_dxgi);
+        let mut dxgi = monitor_info.filter(|_| monitor_capture.is_none())
+            .and_then(|m| create_dxgi(m, (out_w, out_h)));
         let mut hdr_fallback = false;
         // DXGI can be lost on UAC, resolution changes and driver resets. Retry
         // instead of degrading to the slow GDI path for the rest of the share.
@@ -2260,14 +2198,15 @@ fn run_share_loop(
 
         let nv12_size = (out_w as usize) * (out_h as usize) * 3 / 2;
         let mut nv12_buf = vec![0u8; nv12_size];
-        let mut nv12_enc = vec![0u8; nv12_size];
-        let mut cursor = CursorOverlay::new();
-        let mut cap_origin = (0i32, 0i32);
+        let mut cursor_dirty = false;
+        let mut cursor_tick = Instant::now() - Duration::from_secs(1);
+        let mut cursor = pointer::Pointer::default();
         let mut cap_size = (out_w as i32, out_h as i32);
         let mut gdi: Option<GdiCapture> = None;
         let mut have_frame = false;
         let started = Instant::now();
         let mut last_kf_at = Instant::now() - Duration::from_secs(10);
+        let mut last_kf_request = last_kf_at;
         let mut last_congestion_at = Instant::now() - Duration::from_secs(10);
         let mut last_adapt_at = Instant::now();
         let mut congested_ticks = 0u32;
@@ -2283,8 +2222,8 @@ fn run_share_loop(
         let mut frame_id = 0u32;
         let mut encode_errors = 0u32;
 
+        let mut pacer = FramePacer::new();
         while running.load(Ordering::Relaxed) {
-            let tick_start = Instant::now();
             let mut captured_new = false;
 
             if let Some(ref mut cam) = camera {
@@ -2300,7 +2239,17 @@ fn run_share_loop(
                 if !IsWindow(Some(hwnd)).as_bool() {
                     break;
                 }
-                if !IsIconic(hwnd).as_bool() {
+                if !IsIconic(hwnd).as_bool() && let Some(wgc) = &mut window_capture {
+                    match wgc.grab(&mut nv12_buf) {
+                        Ok(true) => {
+                            captured_new = true;
+                            have_frame = true;
+                        }
+                        Ok(false) => {}
+                        Err(_) => window_capture = None,
+                    }
+                }
+                if !IsIconic(hwnd).as_bool() && window_capture.is_none() {
                     let mut rect = RECT::default();
                     if GetWindowRect(hwnd, &mut rect).is_ok() {
                         let w = (rect.right - rect.left).max(2);
@@ -2312,7 +2261,7 @@ fn run_share_loop(
                             gdi = GdiCapture::new(w, h).ok();
                         }
                         if let Some(ref g) = gdi
-                            && g.capture_window(hwnd, rect.left, rect.top)
+                            && g.capture_window(hwnd)
                         {
                             bgra_to_nv12(
                                 g.as_slice(),
@@ -2323,29 +2272,60 @@ fn run_share_loop(
                                 out_w as usize,
                                 out_h as usize,
                             );
-                            cap_origin = (rect.left, rect.top);
-                            cap_size = (g.width, g.height);
                             captured_new = true;
                             have_frame = true;
                         }
                     }
                 }
+            } else if let Some(cap) = &mut monitor_capture {
+                match cap.grab(&mut nv12_buf) {
+                    Ok(true) => {
+                        captured_new = true;
+                        have_frame = true;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        monitor_capture = None;
+                        dxgi_retry_at = Instant::now();
+                    }
+                }
             } else if let Some(mon) = monitor_info {
                 if dxgi.is_none() && !hdr_fallback && Instant::now() >= dxgi_retry_at {
-                    dxgi = create_dxgi(mon);
+                    dxgi = create_dxgi(mon, (out_w, out_h));
                     dxgi_retry_at = Instant::now() + Duration::from_secs(2);
                 }
+                if let Some(d) = &mut dxgi {
+                    match d.reader.read(&mut nv12_buf) {
+                        Ok(Some(size)) => {
+                            cursor.clone_from(&d.pointer);
+                            cap_size = size;
+                            captured_new = true;
+                            have_frame = true;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            dxgi = None;
+                            dxgi_retry_at = Instant::now() + Duration::from_secs(2);
+                        }
+                    }
+                }
                 let mut need_gdi = dxgi.is_none();
-                if let Some(ref mut d) = dxgi {
+                if let Some(ref mut d) = dxgi && !d.reader.busy() {
                     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut resource = None;
-                    match d.dupl.AcquireNextFrame(16, &mut info, &mut resource) {
+                    match d.dupl.AcquireNextFrame(0, &mut info, &mut resource) {
                         Ok(()) => {
                             let mut hdr_mismatch = false;
                             // Skip expensive GPU copy + CPU NV12 conversion when AcquireNextFrame
                             // woke up only for a hardware cursor move (no desktop frame update).
                             let frame_updated =
                                 info.LastPresentTime != 0 || info.AccumulatedFrames > 0 || !have_frame;
+                            if show_cursor && d.pointer.update(&d.dupl, &info) && !frame_updated {
+                                // A pointer-only event can reuse the clean desktop
+                                // immediately. New textures carry their own snapshot.
+                                cursor.clone_from(&d.pointer);
+                                cursor_dirty = true;
+                            }
                             if frame_updated
                                 && let Some(res) = resource
                                 && let Ok(tex) = res.cast::<ID3D11Texture2D>()
@@ -2358,70 +2338,8 @@ fn run_share_loop(
                                     // HDR desktop (FP16 / R10G10B10A2): latch GDI tonemapped capture
                                     // instead of recreating D3D11 every 2 seconds.
                                     hdr_mismatch = true;
-                                } else {
-                                    if d.staging.as_ref().is_none_or(|(_, _, _, sw, sh)| {
-                                        *sw != desc.Width || *sh != desc.Height
-                                    }) {
-                                        d.staging = None;
-                                        let mut sdesc = desc;
-                                        sdesc.Usage = D3D11_USAGE_STAGING;
-                                        sdesc.BindFlags = 0;
-                                        sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                                        sdesc.MiscFlags = 0;
-                                        sdesc.Format = desc.Format;
-                                        let mut stex0 = None;
-                                        let mut stex1 = None;
-                                        if d.device
-                                            .CreateTexture2D(&sdesc, None, Some(&mut stex0))
-                                            .is_ok()
-                                            && d.device
-                                                .CreateTexture2D(&sdesc, None, Some(&mut stex1))
-                                                .is_ok()
-                                            && let (Some(t0), Some(t1)) = (stex0, stex1)
-                                        {
-                                            d.staging =
-                                                Some(([t0, t1], 0, false, desc.Width, desc.Height));
-                                        }
-                                    }
-                                    if let Some((ref stex, ref mut idx, ref mut has_prev, sw, sh)) =
-                                        d.staging
-                                    {
-                                        let write_idx = *idx;
-                                        let read_idx = if *has_prev { write_idx ^ 1 } else { write_idx };
-                                        // Enqueue async DMA copy into write_idx, then read the
-                                        // already-completed previous frame from read_idx (0 GPU stall).
-                                        d.context.CopyResource(&stex[write_idx], &tex);
-                                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                                        if d.context
-                                            .Map(&stex[read_idx], 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                                            .is_ok()
-                                        {
-                                            let pitch = mapped.RowPitch as usize;
-                                            if !mapped.pData.is_null() && pitch >= (sw as usize) * 4
-                                            {
-                                                let bytes = std::slice::from_raw_parts(
-                                                    mapped.pData as *const u8,
-                                                    pitch * sh as usize,
-                                                );
-                                                bgra_to_nv12(
-                                                    bytes,
-                                                    pitch,
-                                                    sw as usize,
-                                                    sh as usize,
-                                                    &mut nv12_buf,
-                                                    out_w as usize,
-                                                    out_h as usize,
-                                                );
-                                                cap_origin = (mon.left, mon.top);
-                                                cap_size = (sw as i32, sh as i32);
-                                                captured_new = true;
-                                                have_frame = true;
-                                            }
-                                            d.context.Unmap(&stex[read_idx], 0);
-                                        }
-                                        *idx = write_idx ^ 1;
-                                        *has_prev = true;
-                                    }
+                                } else if d.reader.submit(&tex).is_err() {
+                                    need_gdi = true;
                                 }
                             }
                             let _ = d.dupl.ReleaseFrame();
@@ -2429,6 +2347,9 @@ fn run_share_loop(
                                 dxgi = None;
                                 hdr_fallback = true;
                                 need_gdi = true;
+                            } else if need_gdi {
+                                dxgi = None;
+                                dxgi_retry_at = Instant::now() + Duration::from_secs(2);
                             }
                         }
                         Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
@@ -2465,20 +2386,19 @@ fn run_share_loop(
                             out_w as usize,
                             out_h as usize,
                         );
-                        cap_origin = (mon.left, mon.top);
-                        cap_size = (g.width, g.height);
+                        cursor = pointer::Pointer::default();
+                        cursor_dirty = false;
                         captured_new = true;
                         have_frame = true;
                     }
                 }
             }
 
-            let (cursor_moved, cursor_pos) = if is_camera {
-                (false, None)
-            } else {
-                cursor.poll(cap_origin.0, cap_origin.1, cap_size.0, cap_size.1)
-            };
-            if cursor_moved && have_frame {
+            // Hardware keeps up with the requested frame rate. Coalesce
+            // cursor-only frames when encoding in software on a static screen.
+            if cursor_dirty && have_frame
+                && (encoder.hardware.is_some() || cursor_tick.elapsed() >= Duration::from_millis(32))
+            {
                 captured_new = true;
             }
 
@@ -2486,7 +2406,10 @@ fn run_share_loop(
             // Cooldown forced keyframes to >= 600 ms so recovery after a drop is fast (~0.6s)
             // without triggering an IDR death-spiral on a saturated link.
             let kf_cooldown_ok = frame_id == 0 || last_kf_at.elapsed() >= Duration::from_millis(600);
-            let want_kf = periodic_kf || (kf_cooldown_ok && force_keyframe.load(Ordering::Relaxed));
+            // An asynchronous encoder may still be working on the previous
+            // IDR. Do not turn every frame in that interval into an IDR.
+            let want_kf = last_kf_request.elapsed() >= Duration::from_millis(300)
+                && (periodic_kf || (kf_cooldown_ok && force_keyframe.load(Ordering::Relaxed)));
 
             // Smooth AIMD recovery: after 2.5 s with zero congestion, ramp bitrate back up
             // to target while always keeping the user's selected FPS locked.
@@ -2499,20 +2422,25 @@ fn run_share_loop(
                 last_adapt_at = Instant::now();
             }
 
-            if have_frame && (captured_new || want_kf) {
-                nv12_enc.copy_from_slice(&nv12_buf);
-                if let Some(pos) = cursor_pos {
-                    cursor.draw_on_nv12(
-                        &mut nv12_enc,
-                        out_w as usize,
-                        out_h as usize,
-                        cap_size.0,
-                        cap_size.1,
-                        pos,
-                    );
+            let submit = captured_new || want_kf || encoder.hardware.as_ref().is_some_and(|h| h.retry);
+            if have_frame && (submit || encoder.hardware.as_ref().is_some_and(|h| h.in_flight > 0)) {
+                let overlay = |sample: &mut [u8]| cursor.draw(sample, (out_w, out_h), cap_size);
+                if submit {
+                    cursor_dirty = false;
+                    cursor_tick = Instant::now();
                 }
                 let ts_ms = started.elapsed().as_millis() as u64;
-                match encoder.encode_nv12(&nv12_enc, ts_ms, want_kf) {
+                let input = if submit { nv12_buf.as_slice() } else { &[] };
+                let mut encoded = encoder.encode_nv12(input, ts_ms, want_kf, overlay);
+                if encoded.is_err() && encoder.hardware.is_some() {
+                    // A driver may accept the format but reject system-memory
+                    // samples or stop making progress after a device reset.
+                    let Ok(cpu) = H264Encoder::open(out_w, out_h, fps, false) else { break };
+                    encoder = cpu;
+                    encoder.set_bitrate(cur_bitrate);
+                    encoded = encoder.encode_nv12(&nv12_buf, ts_ms, true, overlay);
+                }
+                match encoded {
                     Err(_) => {
                         // Transient encoder hiccups are retried on the next
                         // frame; a persistent failure must stop the share
@@ -2524,11 +2452,15 @@ fn run_share_loop(
                     }
                     Ok(packets) => {
                         encode_errors = 0;
+                        if want_kf && !encoder.hardware.as_ref().is_some_and(|h| h.retry) {
+                            last_kf_request = Instant::now();
+                        }
                         let targets = viewers
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
-                        for (data, keyframe) in packets {
+                        for EncodedFrame { data, keyframe, timestamp_ms } in packets {
+                            let ts_ms = timestamp_ms.unwrap_or(ts_ms);
                             if keyframe {
                                 last_kf_at = Instant::now();
                                 force_keyframe.store(false, Ordering::Relaxed);
@@ -2598,15 +2530,26 @@ fn run_share_loop(
                 }
             }
 
-            let frame_budget = Duration::from_micros(1_000_000 / fps as u64);
-            if let Some(sleep) = frame_budget.checked_sub(tick_start.elapsed()) {
-                thread::sleep(sleep);
-            }
+            // The compatibility path asks the application to paint synchronously.
+            // Cap that path and always leave CPU time for the game on overload.
+            let fallback = (window_hwnd.is_some() && window_capture.is_none())
+                || (monitor_info.is_some() && monitor_capture.is_none() && dxgi.is_none());
+            let preview_only = viewers.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            let actual_fps = if preview_only {
+                if preview_enabled.load(Ordering::Relaxed) { fps.min(24) } else { 5 }
+            } else if fallback {
+                fps.min(30)
+            } else {
+                fps
+            };
+            pacer.wait(actual_fps);
         }
 
         // Signal stop so audio_worker & GUI know immediately if a shared window was closed.
         running.store(false, Ordering::Relaxed);
         bridge.remove_stream(self_stream_id);
+        drop(window_capture);
+        drop(monitor_capture);
         drop(dxgi);
         drop(gdi);
         drop(encoder);
@@ -2628,7 +2571,7 @@ fn run_screen_audio_loop(
 ) -> Result<()> {
     use opusic_c::{Application, Bitrate, Channels, Encoder, SampleRate, Signal};
     use windows::Win32::{
-        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
+        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Media::Audio::{
             AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
@@ -2711,9 +2654,16 @@ fn run_screen_audio_loop(
                     Some(&variant as *const BlobVariant as *const PROPVARIANT),
                     &handler,
                 )?;
-                let waited = WaitForSingleObject(ev, 3_000) == WAIT_OBJECT_0;
-                if !waited {
-                    return Err(anyhow!("loopback activation timeout"));
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    if !running.load(Ordering::Relaxed) {
+                        return Err(anyhow!("share stopped"));
+                    }
+                    match WaitForSingleObject(ev, 50) {
+                        WAIT_OBJECT_0 => break,
+                        WAIT_TIMEOUT if Instant::now() < deadline => continue,
+                        _ => return Err(anyhow!("loopback activation failed or timed out")),
+                    }
                 }
                 let mut hr = windows::core::HRESULT(0);
                 let mut iface = None;
@@ -2725,7 +2675,7 @@ fn run_screen_audio_loop(
 
             let my_pid = GetCurrentProcessId();
             let client = if let Some(pid) = target_pid {
-                activate_loopback(pid, true).or_else(|_| activate_loopback(my_pid, false))?
+                activate_loopback(pid, true)?
             } else {
                 activate_loopback(my_pid, false)?
             };
@@ -2767,7 +2717,7 @@ fn run_screen_audio_loop(
             let _ = opus_enc.set_bitrate(Bitrate::Value(64_000));
             let _ = opus_enc.set_signal(Signal::Music);
 
-            let mut pcm_accum: Vec<i16> = Vec::with_capacity(1920);
+            let mut pcm_accum: Vec<u16> = Vec::with_capacity(1920);
             let mut opus_out = [std::mem::MaybeUninit::<u8>::uninit(); 512];
             let mut seq = 0u32;
 
@@ -2784,32 +2734,28 @@ fn run_screen_audio_loop(
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || ptr.is_null() {
                         pcm_accum.resize(pcm_accum.len() + frames as usize, 0);
                     } else {
-                        let samples = std::slice::from_raw_parts(ptr as *const i16, frames as usize);
+                        let samples = std::slice::from_raw_parts(ptr as *const u16, frames as usize);
                         pcm_accum.extend_from_slice(samples);
                     }
                     capture.ReleaseBuffer(frames)?;
                 }
 
-                while pcm_accum.len() >= 960 {
-                    let frame: Vec<i16> = pcm_accum.drain(..960).collect();
-                    let silent = frame.iter().all(|&s| s.unsigned_abs() < 4);
-                    if !silent {
-                        let u16_frame: Vec<u16> = frame.iter().map(|&s| s as u16).collect();
-                        if let Ok(n) = opus_enc.encode_to(&u16_frame, &mut opus_out)
-                            && n > 0
-                        {
-                            let encoded = std::slice::from_raw_parts(
-                                opus_out.as_ptr() as *const u8,
-                                n,
-                            );
-                            let targets = viewers.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            if !targets.is_empty() {
-                                mesh.send_screen_audio(&targets, call_hash, seq, encoded);
-                            }
+                // Opus takes the original 16-bit PCM bit pattern. Reuse the
+                // capture buffer rather than allocating twice per audio packet.
+                let (frames, tail) = pcm_accum.as_chunks::<960>();
+                for frame in frames {
+                    let silent = frame.iter().all(|&s| (s as i16).unsigned_abs() < 4);
+                    if !silent && let Ok(n) = opus_enc.encode_to(frame, &mut opus_out) && n > 0 {
+                        let encoded = std::slice::from_raw_parts(opus_out.as_ptr().cast::<u8>(), n);
+                        let targets = viewers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if !targets.is_empty() {
+                            mesh.send_screen_audio(&targets, call_hash, seq, encoded);
                         }
                     }
                     seq = seq.wrapping_add(1);
                 }
+                let consumed = pcm_accum.len() - tail.len();
+                pcm_accum.drain(..consumed);
                 thread::sleep(Duration::from_millis(8));
             }
             Ok(())
@@ -2824,6 +2770,13 @@ fn run_screen_audio_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_share_sources_never_fall_back_to_the_desktop() {
+        for source in ["window:bad", "window:0", "screen:4294967295", "screen:bad", ""] {
+            assert!(resolve_source_size(source).is_err(), "{source}");
+        }
+    }
 
     #[test]
     fn fit_1080p_preserves_aspect_and_even_dimensions() {
@@ -2859,6 +2812,61 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a Windows hardware H.264 encoder"]
+    fn hardware_encodes_motion_and_recovers_keyframes() {
+        use windows::Win32::{
+            Media::MediaFoundation::{MF_VERSION, MFShutdown, MFStartup, MFSTARTUP_NOSOCKET},
+            System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+        };
+        unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).unwrap();
+            let (w, h) = (1920, 1080);
+            let mut enc = H264Encoder::open(w, h, 60, true).expect("hardware H.264");
+            let mut input = vec![128; (w * h * 3 / 2) as usize];
+            let mut count = 0;
+            let mut keys = 0;
+            let mut times = Vec::new();
+            let mut pacer = FramePacer::new();
+            let started = Instant::now();
+            for frame in 0..100u64 {
+                // Motion across the frame without capturing a real screen.
+                for row in input[..(w * h) as usize].chunks_exact_mut(w as usize) {
+                    let x = (frame * 47 % 1780) as usize;
+                    row[x..x + 128].fill((frame * 5 % 220 + 16) as u8);
+                }
+                let clock = Instant::now();
+                let packets = enc.encode_nv12(&input, frame * 1000 / 60, frame == 0 || frame == 60, |_| {}).unwrap();
+                times.push(clock.elapsed().as_micros());
+                for EncodedFrame { data: bytes, keyframe, timestamp_ms } in packets {
+                    if let Some(ts) = timestamp_ms {
+                        assert!(ts <= frame * 1000 / 60);
+                    }
+                    assert!(!parse_annex_b_nals(&bytes).is_empty());
+                    if keyframe {
+                        assert!(extract_sps_pps(&bytes).is_some());
+                        keys += 1;
+                    }
+                    count += 1;
+                }
+                pacer.wait(60);
+            }
+            for i in 0..50 {
+                if enc.hardware.as_ref().unwrap().in_flight == 0 { break; }
+                thread::sleep(Duration::from_millis(2));
+                count += enc.encode_nv12(&[], 1700 + i * 2, false, |_| {}).unwrap().len();
+            }
+            assert_eq!(enc.hardware.as_ref().unwrap().in_flight, 0);
+            times.sort_unstable();
+            eprintln!("1080p60: {count} packets in {:?}, {keys} IDRs, encoder median {} us, p95 {} us", started.elapsed(), times[50], times[95]);
+            drop(enc);
+            let _ = MFShutdown();
+            if com_ok { CoUninitialize(); }
+            assert!(count >= 85 && keys >= 2);
+        }
+    }
+
+    #[test]
     fn encodes_synthetic_frame_to_valid_h264_annex_b() {
         use windows::Win32::{
             Media::MediaFoundation::{MF_VERSION, MFShutdown, MFStartup, MFSTARTUP_NOSOCKET},
@@ -2869,7 +2877,7 @@ mod tests {
             MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).expect("MFStartup");
 
             let (w, h) = (640u32, 360u32);
-            let mut enc = H264Encoder::new(w, h, 30).expect("H264Encoder::new");
+            let mut enc = H264Encoder::open(w, h, 30, false).expect("software encoder");
             let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
             for y in 0..h as usize {
                 for x in 0..w as usize {
@@ -2888,8 +2896,8 @@ mod tests {
             let mut has_pps = false;
             let mut has_idr = false;
             for i in 0..8u64 {
-                let packets = enc.encode_nv12(&nv12, i * 33, i == 0).expect("encode_nv12");
-                for (data, kf) in packets {
+                let packets = enc.encode_nv12(&nv12, i * 33, i == 0, |_| {}).expect("encode_nv12");
+                for EncodedFrame { data, keyframe: kf, .. } in packets {
                     if kf {
                         got_kf = true;
                     }

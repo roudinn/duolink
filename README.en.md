@@ -4,7 +4,7 @@
   <img src="docs/lineup.svg" width="76" height="76" alt="Lineup">
   <h1>Lineup</h1>
   <p>Lightweight Windows app for voice chat, servers, screen sharing, and online local co-op.</p>
-  <p><strong>No accounts or subscriptions. Works without a VPN. No built-in FPS or resolution caps.</strong></p>
+  <p><strong>No accounts or subscriptions. Works without a VPN.</strong></p>
   <p>Hybrid E2E transport (Direct P2P QUIC → 1-hop Peer Relay → Cloud WSS), RNNoise suppression, up to 1080p60 screen sharing with app audio and webcam.</p>
   <p>
     <img alt="Windows 10 and 11, x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-303036?style=flat-square">
@@ -17,11 +17,11 @@
   <p><a href="https://roudinn.github.io/duolink/en.html">Official Lineup website</a> · <a href="https://github.com/roudinn/duolink/releases/latest">Portable build and release notes</a></p>
 </div>
 
-> *Formerly known as DuoLink. In **2.0**, the app is rebranded to **Lineup** and expands into a full voice, server, and screen-sharing hub alongside local co-op streaming. Existing DuoLink 1.x profiles, friends, invite codes, and auto-updates remain fully compatible.*
+> *DuoLink is now Lineup. Upgrading from 1.x keeps your profile, friends and invite codes.*
 
 ## What's in Lineup 2.0
 
-- **Servers & channels** — Discord-style servers with text and voice channels, invite links, live presence, and E2E offline message sync.
+- **Servers & channels** — Servers with text and voice channels, invite links, live presence, and E2E offline message sync.
 - **Voice calls** — 1:1 and group voice with low latency, RNNoise suppression, automatic stream audio ducking while speaking, per-user volume/mute controls, and global over-game hotkeys.
 - **Screen sharing & webcam** — Share a monitor or a specific window up to 1080p60 with per-app audio capture, live source thumbnails, split-view multi-stream grid, and fullscreen zoom/pan.
 - **E2E encrypted chat** — Direct messages, groups, and server channels with local SQLite history, replies, edits, deletes, reactions, images, and avatars.
@@ -37,12 +37,23 @@
 > [!IMPORTANT]
 > Lineup requires Microsoft Edge WebView2 (if missing, it offers [Microsoft's download page](https://developer.microsoft.com/microsoft-edge/webview2/#download)). For co-op game streaming, pinned SHA-256-verified builds of Sunshine and Moonlight download automatically on first use, and Windows may prompt to install ViGEmBus for guest gamepads.
 
-The download link above provides the self-installing `.exe` with auto-updates. Extract `Lineup-2.0.0-portable.zip` to run from a folder.
+The download link above provides the self-installing `.exe` with auto-updates. Extract `Lineup-2.0.2-portable.zip` to run from a folder.
 
 > [!WARNING]
 > Release binaries are unsigned, so Windows SmartScreen may show a warning. Source code is open — install the [build prerequisites](docs/SELF_HOSTING.md#windows-клиент) and run `cargo build --release --locked` to build yourself.
 >
 > Verify `Get-FileHash .\Lineup.exe -Algorithm SHA256` against `SHA256SUMS.txt` in the release assets.
+
+## Call controls
+
+- Right-click the Lineup tray icon to mute your microphone or deafen. During a call you can also stop sharing and leave the call. Microphone and deafen settings carry over between calls until you quit Lineup.
+- Deafening silences other voices and your microphone. A stream you are watching keeps playing with its own volume control. Right-click a participant's card to change their voice volume.
+- In **Settings → Hotkeys**, click a binding and press a key or a combination. For Ctrl, Shift or Alt alone, press and release the key. Left and right modifiers are distinct. Hold the assigned button for Push-to-Talk. Middle and side mouse buttons also work.
+- Click the same binding again to cancel or use the × button to clear it. Windows reserves some system shortcuts.
+
+## Stream cursor
+
+If your game draws its own pointer, turn off **Show cursor** in the screen sharing dialog. Lineup remembers your choice when you start sharing. This setting controls the system cursor in the outgoing video.
 
 ## FAQ
 
