@@ -805,7 +805,7 @@ impl PeerAudio {
         self.next_seq = None;
         self.waiting = 0;
         self.recovering = true;
-        self.indicator = SpeechIndicator::default();
+        // Keep the speech hold across a short network stall. Mutes clear the peer.
         self.audible = false;
         let _ = self.decoder.reset();
         if self.de_esser.is_some() {
@@ -2290,6 +2290,9 @@ mod tests {
         assert!(state.mix_20ms(&mut out));
         let last = state.peer_audio[&peer].indicator.last_voice;
         assert!(state.mix_20ms(&mut out)); // loss concealment
+        assert!(state.mix_20ms(&mut out));
+        state.mix_20ms(&mut out); // playout resets but the UI hold is independent
+        assert!(!state.peer_audio[&peer].primed);
         assert_eq!(state.peer_audio[&peer].indicator.last_voice, last);
         state.set_controls(true, true);
         assert!(state.peer_audio.is_empty());
