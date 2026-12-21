@@ -37,12 +37,18 @@
 > [!IMPORTANT]
 > Lineup requires Microsoft Edge WebView2 (if missing, it offers [Microsoft's download page](https://developer.microsoft.com/microsoft-edge/webview2/#download)). For co-op game streaming, pinned SHA-256-verified builds of Sunshine and Moonlight download automatically on first use, and Windows may prompt to install ViGEmBus for guest gamepads.
 
-The download link above provides the self-installing `.exe` with auto-updates. Extract `Lineup-2.0.2-portable.zip` to run from a folder.
+The download link above provides the self-installing `.exe` with auto-updates. Extract `Lineup-2.0.3-portable.zip` to run from a folder.
 
 > [!WARNING]
 > Release binaries are unsigned, so Windows SmartScreen may show a warning. Source code is open — install the [build prerequisites](docs/SELF_HOSTING.md#windows-клиент) and run `cargo build --release --locked` to build yourself.
 >
 > Verify `Get-FileHash .\Lineup.exe -Algorithm SHA256` against `SHA256SUMS.txt` in the release assets.
+
+## Chat images
+
+Attach a file up to 16 MB, drag it into the chat or paste from the clipboard. Lineup sends the supplied file without re-encoding it. Select the file itself to preserve its original format and metadata. The recipient needs to be online for direct transfers.
+
+Open an image and click **100%** to see it at native resolution. Drag to pan. **Save** copies the original into a folder of your choice.
 
 ## Call controls
 

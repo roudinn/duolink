@@ -820,12 +820,17 @@ impl PeerMesh {
                     peer,
                     seq: my_gen,
                 };
-                let mut tasks = Vec::with_capacity(parsed_for_task.len());
+                // Race network paths, but let just one of them complete the
+                // application handshake. A second hello would replace the live
+                // connection on the receiver and discard its in-flight messages.
+                let connected = Arc::new(tokio::sync::Mutex::new(false));
+                let mut tasks = tokio::task::JoinSet::new();
                 for addr in parsed_for_task {
                     let ep = ep.clone();
                     let shared = shared.clone();
                     let cfg = client_cfg.clone();
-                    tasks.push(tokio::spawn(async move {
+                    let connected = connected.clone();
+                    tasks.spawn(async move {
                         for attempt in 0..3 {
                             if shared
                                 .peers
@@ -844,18 +849,29 @@ impl PeerMesh {
                             if let Ok(connecting) = ep.connect_with(cfg.clone(), addr, "duolink")
                                 && let Ok(Ok(conn)) =
                                     tokio::time::timeout(Duration::from_secs(3), connecting).await
-                                && handle_client_connection(shared.clone(), conn, peer, peer_fp).await
                             {
-                                return;
+                                let mut won = connected.lock().await;
+                                if *won || shared.direct_conn(&peer).is_some() {
+                                    conn.close(VarInt::from_u32(0), b"duplicate");
+                                    return;
+                                }
+                                if handle_client_connection(shared.clone(), conn, peer, peer_fp).await {
+                                    *won = true;
+                                    return;
+                                }
                             }
                             if attempt < 2 {
                                 tokio::time::sleep(Duration::from_millis(500)).await;
                             }
                         }
-                    }));
+                    });
                 }
-                for task in tasks {
-                    let _ = task.await;
+                // Dropping the set cancels remaining candidates, including when
+                // an updated list of addresses supersedes this dial.
+                while tasks.join_next().await.is_some() {
+                    if *connected.lock().await {
+                        break;
+                    }
                 }
             });
             dialing.insert(
@@ -2262,7 +2278,9 @@ mod tests {
         })));
 
         let (addrs2, fp2) = m2.local_candidates();
-        m1.connect(p2, addrs2, fp2);
+        // Force concurrent paths to complete even on a loopback-only machine.
+        let local = addrs2.iter().find(|a| a.starts_with("127.0.0.1:")).unwrap();
+        m1.connect(p2, vec![local.clone(); 3], fp2);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !m1.is_online(&p2) || !m2.is_online(&p1) {
@@ -2283,10 +2301,38 @@ mod tests {
         m1.send_voice(&[p2], 99, 7, b"opus-frame");
         m1.send_video_frame(&[p2], 99, 42, true, 1000, Bytes::from_static(b"\x00\x00\x00\x01h264"));
 
+        let image = include_bytes!("../docs/preview.png");
+        let b64 = base64::engine::general_purpose::STANDARD;
+        assert!(m1.send_packet(
+            p2,
+            MeshPacket::File {
+                id: "image".into(),
+                chat_id: "dm:test".into(),
+                name: "фото.png".into(),
+                mime: "image/png".into(),
+                ts: 124,
+                data_b64: b64.encode(image),
+            }
+        ));
+        let mut connections = 0;
+        let mut got_image = false;
         let mut got_chat = false;
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
         while std::time::Instant::now() < deadline {
             for ev in m2.drain_events() {
+                if matches!(&ev, MeshEvent::PeerConnected(key) if *key == p1) {
+                    connections += 1;
+                }
+                if let MeshEvent::Packet {
+                    from,
+                    packet: MeshPacket::File { name, data_b64, .. },
+                } = &ev
+                {
+                    assert_eq!(*from, p1);
+                    assert_eq!(name, "фото.png");
+                    assert_eq!(b64.decode(data_b64).unwrap(), image);
+                    got_image = true;
+                }
                 if let MeshEvent::Packet {
                     from,
                     packet: MeshPacket::Chat { body, .. },
@@ -2297,7 +2343,7 @@ mod tests {
                     got_chat = true;
                 }
             }
-            if got_chat
+            if got_chat && got_image
                 && voice_got.lock().unwrap().as_slice() == b"opus-frame"
                 && video_got.lock().unwrap().as_slice() == b"\x00\x00\x00\x01h264"
             {
@@ -2305,7 +2351,9 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(20));
         }
+        assert_eq!(connections, 1, "duplicate connections replace in-flight transfers");
         assert!(got_chat, "chat packet not delivered");
+        assert!(got_image, "original image not delivered");
         assert_eq!(voice_got.lock().unwrap().as_slice(), b"opus-frame");
         assert_eq!(video_got.lock().unwrap().as_slice(), b"\x00\x00\x00\x01h264");
     }

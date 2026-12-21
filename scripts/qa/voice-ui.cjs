@@ -27,7 +27,7 @@ async function test(browser) {
       startedAt: Math.floor(Date.now()/1000) - 4686, occupants: people };
     window.sample = {
       me: { id: "self", name: "Tester", tag: "1000", chosen: true },
-      host: pane, guest: pane, setup: pane, hostFor: [], invitations: [], version: "2.0.2",
+      host: pane, guest: pane, setup: pane, hostFor: [], invitations: [], version: "2.0.3",
       friends: ["Alba", "Bea", "Cal"].map(name => ({ name, tag: "1234", id: name, status: "friend", chatId: "dm:" + name })),
       groups: [], messages: [], update: { state: "current" }, sounds: false, discord: null,
       activeServer: "s", activeChat: channel.chatId,
@@ -60,7 +60,10 @@ async function test(browser) {
   });
   await page.evaluate(() => document.fonts.ready);
   const timer = page.locator(".voice-ch-timer");
-  const x = (await timer.boundingBox()).x;
+  const before = await timer.boundingBox();
+  const x = before.x;
+  const row = await page.locator(".channel-row.is-voice").boundingBox();
+  assert.ok(Math.abs(row.x + row.width - x - before.width - 8) < 1, "timer sits at right padding");
   await page.locator(".channel-row.is-voice").hover();
   await page.evaluate(() => {
     window.rowBefore = document.querySelector(".channel-row.is-voice");
@@ -108,6 +111,65 @@ async function test(browser) {
   assert.equal(await page.inputValue("#server-rename-input"), "Draft name");
   await page.evaluate(() => document.getElementById("server-settings-modal").close());
   console.log("OK: stable voice row, timer, invite through refresh, retry and acknowledgement");
+  // A full file must cross the IPC boundary intact for all three entry points.
+  const png = require("node:fs").readFileSync("docs/preview.png");
+  const encoded = png.toString("base64");
+  await page.route("**/att/fixture.png", r => r.fulfill({ contentType: "image/png", body: png }));
+  await page.setViewportSize({ width: 760, height: 520 });
+  await page.evaluate(() => {
+    sample.activeChat = "dm:Alba";
+    sample.activeServer = null;
+    sample.messages = [{ id: "m", sender: "Alba", senderName: "Alba", ts: 1,
+      kind: "image", body: "Фото 1.png", meta: "fixture.png" }];
+    refresh();
+  });
+  await events();
+  await page.locator("#chat-file").setInputFiles({ name: "Фото 1.png", mimeType: "image/png", buffer: png });
+  await page.evaluate(b64 => {
+    const file = new File([Uint8Array.from(atob(b64), c => c.charCodeAt(0))], "Фото 1.png", { type: "image/png" });
+    const data = new DataTransfer();
+    data.items.add(file);
+    document.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, cancelable: true }));
+    document.getElementById("chat").dispatchEvent(new DragEvent("drop", { dataTransfer: data, cancelable: true }));
+  }, encoded);
+  await page.waitForFunction(() => sent.filter(a => a.action === "send_file").length === 3);
+  for (const msg of (await events()).filter(a => a.action === "send_file")) {
+    assert.equal(msg.chat_id, "dm:Alba");
+    assert.equal(msg.name, "Фото 1.png");
+    assert.ok(msg.data_b64 === encoded, "attachment bytes changed");
+  }
+  await click("#chat-messages .msg-img");
+  await page.waitForFunction(() => document.getElementById("lightbox-dimensions").textContent === "1200 × 650");
+  await click("#lightbox-scale");
+  const original = page.locator("#lightbox-img");
+  const rect = await original.boundingBox();
+  assert.equal(rect.width, 1200);
+  assert.equal(rect.height, 650);
+  const position = () => page.locator("#lightbox-viewport").evaluate(el => el.scrollLeft);
+  const prior = await position();
+  await page.mouse.move(400, 200);
+  await page.mouse.down();
+  await page.mouse.move(315, 180, { steps: 4 });
+  await page.mouse.up();
+  assert.ok((await position()) > prior + 75);
+  await click("#lightbox-save");
+  assert.deepEqual((await events()).find(a => a.action === "save_image"),
+    { action: "save_image", file: "fixture.png", name: "Фото 1.png" });
+  await click("#lightbox-scale");
+  assert.ok((await original.boundingBox()).width < 760);
+  await click("#lightbox-open-file");
+  assert.equal((await events()).find(a => a.action === "open_attachment").file, "fixture.png");
+  await press("Escape");
+  await page.locator("#img-lightbox").waitFor({ state: "hidden" });
+  await page.setViewportSize({ width: 1200, height: 840 });
+  await page.evaluate(() => {
+    sample.activeChat = "srv:s:v";
+    sample.activeServer = "s";
+    sample.messages = [];
+    refresh();
+  });
+  console.log("OK: PNG upload, paste and drop, original size, panning, save and open");
+
   await page.evaluate(() => {
     sample.shareSources = ["Game", "Window"].map((title, i) => ({
       title, kind: "window", app: title, id: "window:" + (i + 1), width: 1920, height: 1080,

@@ -52,8 +52,10 @@ use crate::{
     voice::{AudioDevice, MicTest, VoiceEngine, VoicePrefs},
 };
 
-const VIEW: &str = "duolink://localhost/index.html?v=2.0.2";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=2.0.2";
+mod images;
+
+const VIEW: &str = "duolink://localhost/index.html?v=2.0.3";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=2.0.3";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -430,6 +432,7 @@ enum Action {
     StopMicTest,
     RefreshDevices,
     OpenAttachment { file: String },
+    SaveImage { file: String, name: String },
     /// Tray click, tray menu or a second launch: bring the window back.
     #[serde(skip_deserializing)]
     Show,
@@ -1722,7 +1725,7 @@ impl App {
                                         muted: st.muted,
                                         deafened: st.deafened,
                                         sharing: st.sharing,
-                                        speaking: active_speaking.contains(pk),
+                                        speaking: !st.muted && !st.deafened && active_speaking.contains(pk),
                                         joined_at,
                                     });
                                 }
@@ -1842,8 +1845,11 @@ impl App {
             self.call = None;
             return;
         };
-        let speaking = call.voice.speaking_peers();
-        let self_speaking = call.voice.self_speaking();
+        let mut speaking = call.voice.speaking_peers();
+        // Mute and deafen override the speech indicator's short hold immediately.
+        speaking.retain(|key| call.peers.get(key).is_some_and(|p| !p.muted && !p.deafened));
+        let self_speaking = !self.voice_controls.muted && !self.voice_controls.deafened
+            && call.voice.self_speaking();
         let mic_level = call.voice.mic_level();
         let mut participants = Vec::with_capacity(call.peers.len() + call.ringing_peers.len() + 1);
         participants.push(CallParticipantView {
@@ -4144,7 +4150,7 @@ impl App {
                     let stored_name = format!("{id}.{safe_ext}");
                     let dest = self.chat.attachments_dir().join(&stored_name);
                     if fs::write(&dest, &bytes).is_ok() {
-                        let is_img = mime.starts_with("image/");
+                        let is_img = images::content_type(&stored_name).is_some();
                         let ts = friends::now();
                         let msg = ChatMessage {
                             id: id.clone(),
@@ -5240,6 +5246,13 @@ impl App {
                 self.has_camera = crate::screenshare::has_camera();
                 self.sync_call_view();
             }
+            Action::SaveImage { file, name } => {
+                match images::save(view, self.chat.attachments_dir(), &file, &name) {
+                    Ok(true) => toast(view, "Оригинал сохранён.")?,
+                    Ok(false) => {}
+                    Err(_) => toast(view, "Не удалось сохранить изображение.")?,
+                }
+            }
             Action::OpenAttachment { file } => {
                 if safe_attachment_filename(&file) {
                     let full = self.chat.attachments_dir().join(&file);
@@ -5884,7 +5897,7 @@ impl App {
                                     }
                                 }
                             }
-                            MeshPacket::File { id, chat_id, name, mime, ts, data_b64 } => {
+                            MeshPacket::File { id, chat_id, name, ts, data_b64, .. } => {
                                 let Some(cid) = self.incoming_chat_id(&chat_id, &from) else {
                                     continue;
                                 };
@@ -5908,7 +5921,7 @@ impl App {
                                             sender: friends::short_id(&from),
                                             sender_name: self.peer_name(&from),
                                             ts,
-                                            kind: if mime.starts_with("image/") { "image" } else { "file" }.into(),
+                                            kind: if images::content_type(&stored).is_some() { "image" } else { "file" }.into(),
                                             body: name,
                                             meta: Some(stored),
                                             ..Default::default()
@@ -7034,18 +7047,7 @@ fn asset(
         if safe_attachment_filename(file)
             && let Ok(bytes) = fs::read(attachments.join(file))
         {
-            let ct = match Path::new(file)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("png") => "image/png",
-                Some("jpg" | "jpeg") => "image/jpeg",
-                Some("webp") => "image/webp",
-                Some("gif") => "image/gif",
-                _ => "application/octet-stream",
-            };
+            let ct = images::content_type(file).unwrap_or("application/octet-stream");
             return Response::builder()
                 .header("Content-Type", ct)
                 .header("X-Content-Type-Options", "nosniff")
@@ -7570,7 +7572,6 @@ pub fn run(hidden: bool) -> Result<()> {
         .with_default_context_menus(false)
         .with_browser_accelerator_keys(false)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-        .with_drag_drop_handler(|_| true)
         .with_navigation_handler(|url| url == VIEW || url == WINDOWS_VIEW)
         .with_custom_protocol("duolink".into(), move |_, request| {
             asset(request.uri().path(), &attachments_dir, &avatars_dir, &thumb_cache_proto)

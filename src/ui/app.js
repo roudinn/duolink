@@ -4279,6 +4279,12 @@ document.addEventListener("click", (e) => {
       case "lightbox_close":
         closeLightbox();
         break;
+      case "lightbox_scale":
+        toggleLightboxScale();
+        break;
+      case "lightbox_save":
+        if (lightboxFile) send("save_image", { file: lightboxFile, name: $("lightbox-caption").textContent });
+        break;
       case "lightbox_open_file":
         if (lightboxFile) send("open_attachment", { file: lightboxFile });
         break;
@@ -4458,33 +4464,77 @@ function appendLinkified(el, textStr) {
   if (last < textStr.length) el.append(document.createTextNode(textStr.slice(last)));
 }
 
+let lightboxDrag = null;
+
+function sizeLightbox(native, point) {
+  const img = $("lightbox-img");
+  const area = $("lightbox-viewport");
+  if (!img.naturalWidth || $("img-lightbox").hidden) return;
+  cancelAnims(img);
+  const old = img.getBoundingClientRect();
+  const x = point && old.width ? (point.clientX - old.left) / old.width : 0.5;
+  const y = point && old.height ? (point.clientY - old.top) / old.height : 0.5;
+  const w = img.naturalWidth, h = img.naturalHeight;
+  const actual = 1 / (window.devicePixelRatio || 1);
+  // Size the original directly. At 100% a source pixel occupies one screen pixel.
+  const fit = Math.min(actual, (area.offsetWidth - 32) / w, (area.offsetHeight - 24) / h);
+  const scale = native ? actual : fit;
+  img.style.width = w * scale + "px";
+  img.style.height = h * scale + "px";
+  img.classList.toggle("is-zoomed", native && fit < actual);
+  img.classList.toggle("is-native", fit === actual);
+  const button = $("lightbox-scale");
+  button.disabled = fit === actual;
+  button.textContent = native && fit < actual ? pick("Вписать", "Fit") : "100%";
+  button.title = native && fit < actual ? pick("Вписать в окно", "Fit to window")
+    : pick("Исходный размер", "Actual size");
+  text("lightbox-dimensions", w + " × " + h);
+  const rect = area.getBoundingClientRect();
+  area.scrollLeft = native ? x * w * scale - (point ? point.clientX - rect.left : area.clientWidth / 2) : 0;
+  area.scrollTop = native ? y * h * scale - (point ? point.clientY - rect.top : area.clientHeight / 2) : 0;
+}
+
+function toggleLightboxScale(point) {
+  if (!$("lightbox-scale").disabled) {
+    sizeLightbox(!$("lightbox-img").classList.contains("is-zoomed"), point);
+  }
+}
+
 function openLightbox(src, caption, file, sourceEl = null) {
-  lightboxFile = file;
-  lightboxSourceEl = sourceEl || null;
   const lb = $("img-lightbox");
   const img = $("lightbox-img");
-  if (!lb || !img) return;
-  if (lightboxCloseTimer) {
-    clearTimeout(lightboxCloseTimer);
-    lightboxCloseTimer = null;
-  }
+  lightboxFile = file;
+  lightboxSourceEl = sourceEl;
+  lightboxDrag = null;
+  clearTimeout(lightboxCloseTimer);
+  lightboxCloseTimer = null;
+  cancelAnims(img);
   const fromRect = sourceEl?.isConnected ? sourceEl.getBoundingClientRect() : null;
   lb.classList.remove("is-closing");
-  img.src = src;
-  img.classList.remove("is-zoomed");
+  img.classList.remove("is-zoomed", "is-native");
+  img.style.visibility = "hidden";
+  img.alt = caption || "";
   text("lightbox-caption", caption || "");
-  const openExt = $("img-lightbox")?.querySelector('[data-action="lightbox_open"]');
-  if (openExt) openExt.hidden = !file;
-  try { if (lb.matches(":popover-open")) lb.hidePopover(); } catch {}
+  text("lightbox-dimensions", "");
+  $("lightbox-open-file").hidden = !file;
+  $("lightbox-save").hidden = !file;
+  $("lightbox-scale").disabled = true;
+  $("lightbox-scale").textContent = "100%";
   lb.hidden = false;
   try { lb.showPopover?.(); } catch {}
+  $("lightbox-viewport").focus({ preventScroll: true });
+  img.onload = () => {
+    sizeLightbox(false);
+    img.style.visibility = "";
+    if (fromRect) flipElement(img, fromRect, 240);
+  };
+  img.onerror = () => {
+    img.style.visibility = "";
+    toast(pick("Не удалось прочитать изображение.", "Could not load image."));
+  };
+  img.src = src;
   requestAnimationFrame(() => {
-    lb.classList.add("is-open");
-    if (fromRect && canAnimate()) {
-      const launchFlip = () => flipElement(img, fromRect, 300);
-      if (img.complete && img.naturalWidth > 0) launchFlip();
-      else img.addEventListener("load", launchFlip, { once: true });
-    }
+    if (!lb.hidden && !lb.classList.contains("is-closing")) lb.classList.add("is-open");
   });
 }
 
@@ -4493,7 +4543,11 @@ function closeLightbox() {
   const img = $("lightbox-img");
   if (!lb || lb.hidden || lb.classList.contains("is-closing")) return;
   lightboxFile = null;
-  if (!canAnimate() || !img) {
+  lightboxDrag = null;
+  img.onload = img.onerror = null;
+  cancelAnims(img);
+  if (img.classList.contains("is-zoomed")) sizeLightbox(false);
+  if (!canAnimate()) {
     lb.classList.remove("is-open", "is-closing");
     try { if (lb.matches(":popover-open")) lb.hidePopover(); } catch {}
     lb.hidden = true;
@@ -4542,9 +4596,30 @@ function closeLightbox() {
   lightboxCloseTimer = setTimeout(finish, 230);
 }
 
-$("img-lightbox")?.addEventListener("click", (e) => {
-  if (e.target === $("img-lightbox")) closeLightbox();
-  else if (e.target === $("lightbox-img")) $("lightbox-img").classList.toggle("is-zoomed");
+const lightboxImg = $("lightbox-img");
+const lightboxViewport = $("lightbox-viewport");
+lightboxImg.addEventListener("pointerdown", (e) => {
+  lightboxDrag = null;
+  if (e.button !== 0 || e.pointerType !== "mouse" || !lightboxImg.classList.contains("is-zoomed")) return;
+  lightboxDrag = { x: e.clientX, y: e.clientY, left: lightboxViewport.scrollLeft,
+    top: lightboxViewport.scrollTop, moved: false };
+  lightboxImg.setPointerCapture(e.pointerId);
+});
+lightboxImg.addEventListener("pointermove", (e) => {
+  if (!lightboxDrag || !lightboxImg.hasPointerCapture(e.pointerId)) return;
+  const dx = lightboxDrag.x - e.clientX, dy = lightboxDrag.y - e.clientY;
+  if (!lightboxDrag.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+  lightboxDrag.moved = true;
+  lightboxViewport.scrollLeft = lightboxDrag.left + dx;
+  lightboxViewport.scrollTop = lightboxDrag.top + dy;
+});
+$("img-lightbox").addEventListener("click", (e) => {
+  if (e.target === $("img-lightbox") || e.target === lightboxViewport) closeLightbox();
+  else if (e.target === lightboxImg && !lightboxDrag?.moved) toggleLightboxScale(e);
+  lightboxDrag = null;
+});
+window.addEventListener("resize", () => {
+  if (!$("img-lightbox").hidden) sizeLightbox(lightboxImg.classList.contains("is-zoomed"));
 });
 
 document.addEventListener("click", (e) => {
@@ -5223,6 +5298,7 @@ function uploadChatFile(file) {
       data_b64,
     });
   };
+  reader.onerror = () => toast(tr("Не удалось прочитать файл."));
   reader.readAsDataURL(file);
 }
 
@@ -5235,9 +5311,8 @@ $("chat-file").addEventListener("change", (e) => {
 // Paste screenshots/images directly into chat with Ctrl+V (like Discord).
 document.addEventListener("paste", (e) => {
   if (!state?.activeChat || $("chat").hidden) return;
-  const item = [...(e.clipboardData?.items || [])].find((it) => it.kind === "file");
-  if (!item) return;
-  const file = item.getAsFile();
+  const file = e.clipboardData?.files?.[0]
+    || [...(e.clipboardData?.items || [])].find(it => it.kind === "file")?.getAsFile();
   if (file) {
     e.preventDefault();
     uploadChatFile(file);
@@ -5246,6 +5321,12 @@ document.addEventListener("paste", (e) => {
 
 // Drag & drop files/images directly onto the chat view.
 const chatEl = $("chat");
+// Let the chat handle the File object, never navigate the WebView on a drop.
+for (const event of ["dragover", "drop"]) {
+  document.addEventListener(event, e => {
+    if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
+  });
+}
 chatEl.addEventListener("dragover", (e) => {
   if (!state?.activeChat) return;
   e.preventDefault();

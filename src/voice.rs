@@ -19,10 +19,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::mesh::PeerMesh;
 
+mod limiter;
+use limiter::PeakLimiter;
+
 const RATE: u32 = 48_000;
 const FRAME_10MS: usize = RNNOISE_FRAME; // 480 samples @ 48 kHz
 const FRAME_20MS: usize = FRAME_10MS * 2; // 960 samples @ 48 kHz
 const VOICE_BITRATE: u32 = 128_000;
+const MIC_CEILING: f32 = 0.80; // reserve headroom for Opus reconstruction
+const OUTPUT_CEILING: f32 = 0.88; // allow for device resampling
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,19 +107,6 @@ impl Default for VoicePrefs {
 }
 
 /* -------------------------------------------------------------------- DSP */
-
-/// Continuous C1-smooth soft limiter: linear up to `threshold`, smooth asymptotic knee to 1.0.
-/// Eliminates the jump discontinuity of naive `if |v| > t { v.tanh() }`.
-#[inline]
-fn soft_limit(v: f32, threshold: f32) -> f32 {
-    let a = v.abs();
-    if a <= threshold {
-        v
-    } else {
-        let head = 1.0 - threshold;
-        v.signum() * (threshold + head * ((a - threshold) / head).tanh())
-    }
-}
 
 /// First-order per-sample smoothing coefficient for time constant `tau_sec` at 48 kHz.
 #[inline]
@@ -437,11 +429,7 @@ impl ClickSuppressor {
 }
 
 /// Complete 10 ms microphone DSP chain engineered for Krisp-like voice isolation:
-/// - 120 Hz 2nd-order Butterworth HPF removes headset-shell bumps & cable/desk rumble.
-/// - Dual-stage 48 kHz RNNoise (`nnnoiseless`) in Strong mode strips non-speech noises cleanly.
-/// - Near-field adaptive hysteresis gate rejects both loud non-speech touches (strict VAD,
-///   no RMS bypass) and distant room speech/TikTok (far below user's close-mic level),
-///   while preserving natural speech endings via a 480 ms hangover + 160 ms smooth release.
+/// Filters, speech gate and gain control for 10 ms microphone frames.
 pub struct MicProcessor {
     hpf: HighPass120,
     lpf: LowPass11k,
@@ -456,6 +444,8 @@ pub struct MicProcessor {
     noise_floor: f32,
     speech_rms_ema: f32,
     agc_gain: f32,
+    input_limiter: PeakLimiter<1>,
+    output_limiter: PeakLimiter<1>,
 }
 
 impl MicProcessor {
@@ -474,6 +464,8 @@ impl MicProcessor {
             noise_floor: 0.0015,
             speech_rms_ema: 0.035,
             agc_gain: 1.0,
+            input_limiter: PeakLimiter::new(0.99),
+            output_limiter: PeakLimiter::new(MIC_CEILING),
         }
     }
 
@@ -485,6 +477,12 @@ impl MicProcessor {
         far_ref: &[f32; FRAME_10MS],
         prefs: &VoicePrefs,
     ) -> (bool, f32) {
+        // Keep invalid device values out of the stateful filters.
+        for sample in frame.iter_mut() {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+        }
         // Measure raw >300 Hz speech-formant ratio BEFORE 120 Hz HPF strips low-frequency thumps:
         // headset-shell touches/bumps have massive <250 Hz energy (low ratio), whereas even quiet
         // human speech has strong formant energy >300 Hz.
@@ -500,7 +498,7 @@ impl MicProcessor {
         let user_gain = prefs.mic_gain.clamp(0.0, 2.5);
         if (user_gain - 1.0).abs() > 0.001 {
             for s in frame.iter_mut() {
-                *s = (*s * user_gain).clamp(-1.5, 1.5);
+                *s *= user_gain;
             }
         }
 
@@ -510,15 +508,15 @@ impl MicProcessor {
             self.declick.process(frame);
         }
 
-        // Phase-pure neural noise suppression (48 kHz RNNoise):
-        // Single-stage 100% wet RNNoise + 11 kHz LPF eliminates the 10 ms comb-filter hiss/lisp
-        // that occurred when blending two out-of-phase RNNoise stages or dry+wet signals.
+        // RNNoise expects 16-bit scale, even though its samples are floats.
+        // Control boosted peaks before conversion instead of clipping the waveform.
         let mut vad_prob = 1.0f32;
         if prefs.noise_mode != NoiseMode::Off {
+            self.input_limiter.process([frame]);
             let mut scaled_in = [0.0f32; FRAME_10MS];
             let mut stage1_out = [0.0f32; FRAME_10MS];
             for (dst, &src) in scaled_in.iter_mut().zip(frame.iter()) {
-                *dst = (src * 32767.0).clamp(-32768.0, 32767.0);
+                *dst = src * 32767.0;
             }
             vad_prob = self.rnnoise.process_frame(&mut stage1_out, &scaled_in);
             for (dst, &src) in frame.iter_mut().zip(stage1_out.iter()) {
@@ -528,6 +526,7 @@ impl MicProcessor {
             let vad_alpha = if vad_prob > self.vad_smooth { 0.55 } else { 0.14 };
             self.vad_smooth += (vad_prob - self.vad_smooth) * vad_alpha;
         } else {
+            self.input_limiter.clear_input(0);
             self.vad_smooth = 1.0;
         }
 
@@ -536,7 +535,7 @@ impl MicProcessor {
 
         // Near-field threshold derived from the user's own close-mic speech level:
         // quiet close-mic speech (~-51 dBFS / 0.0028 RMS) opens cleanly, while distant
-        // room voices / TikTok (heavily attenuated by dual-stage RNNoise) stay below threshold.
+        // more distant sounds attenuated by RNNoise stay below threshold.
         let near_field_open = (self.speech_rms_ema * 0.12).clamp(0.0028, 0.014);
 
         // Hysteresis gate: strict on OPENING (rejects headset bumps & distant TikTok),
@@ -610,28 +609,29 @@ impl MicProcessor {
             *s *= self.gate_gain;
         }
 
-        // Studio voice enhancement (4-band broadcast EQ + de-esser + vocal compressor) in Strong mode.
-        // Runs post-gate so silence stays 100% digital zero.
         if prefs.noise_mode == NoiseMode::Strong && self.gate_gain > 0.001 {
             self.enhancer.process(frame);
         }
 
-        // Near-field Automatic Gain Control (AGC): ONLY adjusts on confident close-mic speech,
-        // gently lifting quiet speech (up to 2.4x) while never amplifying closed/distant background.
-        if prefs.agc {
-            if open && self.vad_smooth > 0.42 && rms > near_field_open * 1.1 {
-                let desired = (0.14 / rms).clamp(0.45, 2.0);
-                let rate = if desired < self.agc_gain { 0.14 } else { 0.028 };
-                self.agc_gain += (desired - self.agc_gain) * rate;
-            }
-            for s in frame.iter_mut() {
-                *s = soft_limit(*s * self.agc_gain, 0.85);
-            }
-        } else {
+        // Ramp AGC changes across the frame. A gain jump every 10 ms adds
+        // clicks, particularly when a shout immediately follows quiet speech.
+        let previous = self.agc_gain;
+        if !prefs.agc {
             self.agc_gain = 1.0;
-            for s in frame.iter_mut() {
-                *s = soft_limit(*s, 0.90);
-            }
+        } else if open && self.vad_smooth > 0.42 && rms > near_field_open * 1.1 {
+            let desired = (0.14 / rms).clamp(0.45, 2.0);
+            let rate = if desired < previous { 0.14 } else { 0.028 };
+            self.agc_gain += (desired - previous) * rate;
+        }
+        let slope = (self.agc_gain - previous) / FRAME_10MS as f32;
+        for (i, sample) in frame.iter_mut().enumerate() {
+            *sample *= previous + slope * i as f32;
+        }
+        self.output_limiter.process([frame]);
+        if user_gain == 0.0 {
+            self.output_limiter.clear_input(0);
+            frame.fill(0.0);
+            return (false, 0.0);
         }
 
         // Meter reflects post-gate audible signal so user sees clean silence on touches/background.
@@ -662,15 +662,37 @@ impl MicProcessor {
 
 /* ----------------------------------------------------- Ordered Jitter Buffer */
 
+/// UI only. Use the incoming level before the user's volume slider and keep
+/// the ring lit through quiet syllables, short pauses and missing packets.
+#[derive(Default)]
+struct SpeechIndicator {
+    last_voice: Option<Instant>,
+}
+
+impl SpeechIndicator {
+    fn active(&self, now: Instant) -> bool {
+        self.last_voice.is_some_and(|last| {
+            now.saturating_duration_since(last) < Duration::from_millis(320)
+        })
+    }
+
+    fn observe(&mut self, mean_square: f32, now: Instant) {
+        let threshold = if self.active(now) { 0.0045 } else { 0.009 };
+        if mean_square > threshold * threshold {
+            self.last_voice = Some(now);
+        }
+    }
+}
+
 struct PeerAudio {
     decoder: Decoder,
     queue: BTreeMap<u32, Vec<u8>>,
     next_seq: Option<u32>,
     primed: bool,
     volume: f32,
-    muted: bool,
     last_active: Instant,
-    speaking: bool,
+    audible: bool,
+    indicator: SpeechIndicator,
 }
 
 impl PeerAudio {
@@ -682,9 +704,9 @@ impl PeerAudio {
             next_seq: None,
             primed: false,
             volume: 1.0,
-            muted: false,
             last_active: Instant::now() - Duration::from_secs(10),
-            speaking: false,
+            audible: false,
+            indicator: SpeechIndicator::default(),
         })
     }
 
@@ -726,64 +748,49 @@ impl PeerAudio {
     }
 
     fn pop_20ms(&mut self, out: &mut [f32; FRAME_20MS]) -> bool {
-        if self.muted {
-            self.queue.clear();
-            self.speaking = false;
-            return false;
-        }
+        self.audible = false;
         if !self.primed {
             if self.queue.len() < 2
                 && !(self.queue.len() == 1 && self.last_active.elapsed() >= Duration::from_millis(30))
             {
-                self.speaking = false;
                 return false;
             }
             self.primed = true;
             self.next_seq = self.queue.keys().next().copied();
         }
 
-        let target_seq = self.next_seq.or_else(|| self.queue.keys().next().copied());
-        if let Some(seq) = target_seq {
-            if let Some(pkt) = self.queue.remove(&seq) {
-                self.next_seq = Some(seq.wrapping_add(1));
-                let mut pcm = [0u16; FRAME_20MS];
-                if let Ok(n) = self.decoder.decode_to_slice(&pkt, &mut pcm, false)
-                    && n > 0
-                {
-                    let mut sum_sq = 0.0f32;
-                    for (dst, &s) in out.iter_mut().zip(pcm.iter()) {
-                        let f = ((s as i16) as f32 / 32768.0) * self.volume;
-                        sum_sq += f * f;
-                        *dst = f;
-                    }
-                    self.speaking = (sum_sq / FRAME_20MS as f32).sqrt() > 0.009;
-                    return true;
-                }
-            } else if let Some(next_pkt) = self.queue.get(&seq.wrapping_add(1)) {
-                self.next_seq = Some(seq.wrapping_add(1));
-                let mut pcm = [0u16; FRAME_20MS];
-                if self.decoder.decode_to_slice(next_pkt, &mut pcm, true).is_ok() {
-                    for (dst, &s) in out.iter_mut().zip(pcm.iter()) {
-                        *dst = ((s as i16) as f32 / 32768.0) * self.volume;
-                    }
-                    return true;
-                }
-            } else if self.last_active.elapsed() < Duration::from_millis(90) {
-                self.next_seq = Some(seq.wrapping_add(1));
-                let mut pcm = [0u16; FRAME_20MS];
-                if self.decoder.decode_to_slice(&[], &mut pcm, false).is_ok() {
-                    for (dst, &s) in out.iter_mut().zip(pcm.iter()) {
-                        *dst = ((s as i16) as f32 / 32768.0) * self.volume * 0.9;
-                    }
-                    return true;
-                }
-            } else {
-                self.primed = false;
-                self.next_seq = None;
-            }
+        let Some(seq) = self.next_seq else { return false };
+        // Decode directly to float so Opus reconstruction peaks survive until
+        // the final mixer. The same path handles FEC and loss concealment.
+        let packet = self.queue.remove(&seq);
+        let (data, fec, gain): (&[u8], bool, f32) = if let Some(pkt) = &packet {
+            (pkt, false, self.volume)
+        } else if let Some(next) = self.queue.get(&seq.wrapping_add(1)) {
+            (next, true, self.volume)
+        } else if self.last_active.elapsed() < Duration::from_millis(90) {
+            (&[], false, self.volume * 0.9)
+        } else {
+            self.primed = false;
+            self.next_seq = None;
+            return false;
+        };
+        self.next_seq = Some(seq.wrapping_add(1));
+        let Ok(n) = self.decoder.decode_float_to_slice(data, out, fec) else {
+            return false;
+        };
+        out[n..].fill(0.0);
+        let mut sum_sq = 0.0;
+        for sample in &mut out[..n] {
+            sum_sq += *sample * *sample;
+            *sample *= gain;
         }
-        self.speaking = false;
-        false
+        let mean_square = sum_sq / FRAME_20MS as f32;
+        // Don't let Opus loss concealment keep an absent speaker lit.
+        if packet.is_some() {
+            self.indicator.observe(mean_square, Instant::now());
+        }
+        self.audible = mean_square * gain * gain > 0.009_f32.powi(2);
+        n > 0
     }
 }
 
@@ -803,6 +810,7 @@ struct VoiceState {
     peer_screen_volumes: HashMap<[u8; 32], f32>,
     screen_volume: f32,
     duck_gain: f32,
+    limiter: PeakLimiter<2>,
     /// Only play screen-share audio for the stream(s) the user is actively watching
     /// (supports split-view multi-stream while preventing unwanted background stream noise).
     watched_screens: HashSet<[u8; 32]>,
@@ -825,6 +833,7 @@ impl VoiceState {
             peer_screen_volumes: HashMap::new(),
             screen_volume: 1.0,
             duck_gain: 1.0,
+            limiter: PeakLimiter::new(OUTPUT_CEILING),
             watched_screens: HashSet::new(),
             far_ref: VecDeque::with_capacity(8),
         }
@@ -838,6 +847,7 @@ impl VoiceState {
             // volume control and must keep playing without a decoder reset.
             self.far_ref.clear();
             self.peer_audio.clear();
+            self.limiter.clear_input(0);
         }
     }
 
@@ -845,15 +855,18 @@ impl VoiceState {
         if self.call_hash != hash || (self.deafened && !screen) {
             return;
         }
-        let (streams, volume, muted) = if screen {
+        let (streams, volume) = if screen {
             if !self.watched_screens.contains(&from) {
                 return;
             }
             let volume = self.peer_screen_volumes.get(&from).copied().unwrap_or(self.screen_volume);
-            (&mut self.screen_audio, volume, false)
+            (&mut self.screen_audio, volume)
         } else {
+            if self.peer_mutes.contains(&from) {
+                return;
+            }
             let volume = self.peer_volumes.get(&from).copied().unwrap_or(1.0);
-            (&mut self.peer_audio, volume, self.peer_mutes.contains(&from))
+            (&mut self.peer_audio, volume)
         };
         let audio = match streams.entry(from) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -863,7 +876,6 @@ impl VoiceState {
             }
         };
         audio.volume = volume;
-        audio.muted = muted;
         audio.push(seq, data.to_vec());
     }
 
@@ -881,34 +893,49 @@ impl VoiceState {
                 }
             }
         }
-        // Keep the per-peer voice sum independent of screen audio and ducking.
-        // Echo cancellation uses only the voices actually sent to the speakers.
+        let prev_duck = self.duck_gain;
+        if self.deafened || self.watched_screens.is_empty() {
+            self.duck_gain = 1.0;
+        } else {
+            let energy = mix.iter().map(|v| v * v).sum::<f32>() / FRAME_20MS as f32;
+            let speaking = energy.sqrt() > 0.012 || self.peer_audio.values().any(|p| p.audible);
+            let target = if self.prefs.ducking && speaking { 0.42 } else { 1.0 };
+            let alpha = if target < self.duck_gain { 0.35 } else { 0.06 };
+            self.duck_gain += (target - self.duck_gain) * alpha;
+        }
+        let mut screens = [0.0; FRAME_20MS];
+        for watched in &self.watched_screens {
+            if let Some(stream) = self.screen_audio.get_mut(watched)
+                && stream.pop_20ms(&mut samples)
+            {
+                any = true;
+                for (dst, src) in screens.iter_mut().zip(&samples) {
+                    *dst += src;
+                }
+            }
+        }
+        if self.watched_screens.is_empty() {
+            self.limiter.clear_input(1);
+        } else {
+            let slope = (self.duck_gain - prev_duck) / FRAME_20MS as f32;
+            for (i, sample) in screens.iter_mut().enumerate() {
+                *sample *= prev_duck + slope * i as f32;
+            }
+        }
+
+        // Limit the complete mix with one shared gain. Save only its actual
+        // voice component for echo cancellation, with matching level and delay.
+        self.limiter.process([mix, &mut screens]);
         for chunk in mix.as_chunks::<FRAME_10MS>().0 {
             if self.far_ref.len() >= 8 {
                 self.far_ref.pop_front();
             }
             self.far_ref.push_back(*chunk);
         }
-        if self.deafened || self.watched_screens.is_empty() {
-            self.duck_gain = 1.0;
-        } else {
-            let energy = mix.iter().map(|v| v * v).sum::<f32>() / FRAME_20MS as f32;
-            let speaking = energy.sqrt() > 0.012 || self.peer_audio.values().any(|p| p.speaking);
-            let target = if self.prefs.ducking && speaking { 0.42 } else { 1.0 };
-            let alpha = if target < self.duck_gain { 0.35 } else { 0.06 };
-            self.duck_gain += (target - self.duck_gain) * alpha;
+        for (dst, screen) in mix.iter_mut().zip(screens) {
+            *dst += screen;
         }
-        for watched in &self.watched_screens {
-            if let Some(stream) = self.screen_audio.get_mut(watched)
-                && stream.pop_20ms(&mut samples)
-            {
-                any = true;
-                for (dst, src) in mix.iter_mut().zip(&samples) {
-                    *dst += src * self.duck_gain;
-                }
-            }
-        }
-        any
+        any || mix.iter().any(|&s| s != 0.0)
     }
 }
 
@@ -1024,11 +1051,10 @@ impl VoiceEngine {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if muted {
             s.peer_mutes.insert(peer);
+            // Drop old packets and the activity timer before the next unmute.
+            s.peer_audio.remove(&peer);
         } else {
             s.peer_mutes.remove(&peer);
-        }
-        if let Some(pa) = s.peer_audio.get_mut(&peer) {
-            pa.muted = muted;
         }
     }
 
@@ -1115,12 +1141,13 @@ impl VoiceEngine {
     }
 
     pub fn speaking_peers(&self) -> HashSet<[u8; 32]> {
+        let now = Instant::now();
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .peer_audio
             .iter()
-            .filter(|(_, p)| p.speaking)
+            .filter(|(_, p)| p.indicator.active(now))
             .map(|(k, _)| *k)
             .collect()
     }
@@ -1340,7 +1367,8 @@ fn run_mic_test(
 
             let mut dsp = MicProcessor::new();
             let mut opus_buf = [0u8; 512];
-            let mut dec_pcm = [0u16; FRAME_20MS];
+            let mut dec_pcm = [0.0; FRAME_20MS];
+            let mut monitor_limiter = PeakLimiter::new(OUTPUT_CEILING);
             let zero_far = [0.0f32; FRAME_10MS];
             let default_cap_changed = Arc::new(AtomicBool::new(false));
             let default_ren_changed = Arc::new(AtomicBool::new(false));
@@ -1426,7 +1454,7 @@ fn run_mic_test(
                 let _ = ren_client.Start();
 
                 let mut accum = Vec::<f32>::with_capacity(FRAME_20MS * 2);
-                let mut pcm_20ms = Vec::<u16>::with_capacity(FRAME_20MS);
+                let mut pcm_20ms = Vec::<f32>::with_capacity(FRAME_20MS);
 
                 'session: while running.load(Ordering::Relaxed) {
                     let cur_prefs = prefs_arc.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1476,18 +1504,16 @@ fn run_mic_test(
                                 dsp.process_with_prefs(&mut frame, &zero_far, &test_prefs);
                             mic_level_bits.store(level.to_bits(), Ordering::Relaxed);
 
-                            for &s in &frame {
-                                pcm_20ms.push(((s.clamp(-1.0, 1.0) * 32767.0) as i16) as u16);
-                            }
+                            pcm_20ms.extend_from_slice(&frame);
                             if pcm_20ms.len() >= FRAME_20MS {
                                 let encoded_ok = encoder
-                                    .encode_to_slice(&pcm_20ms[..FRAME_20MS], &mut opus_buf)
+                                    .encode_float_to_slice(&pcm_20ms[..FRAME_20MS], &mut opus_buf)
                                     .ok()
                                     .filter(|&n| n > 0)
                                     .is_some_and(|n| {
                                         decoder
-                                            .decode_to_slice(&opus_buf[..n], &mut dec_pcm, false)
-                                            .is_ok()
+                                            .decode_float_to_slice(&opus_buf[..n], &mut dec_pcm, false)
+                                            .is_ok_and(|samples| samples == FRAME_20MS)
                                     });
                                 pcm_20ms.clear();
                                 if encoded_ok {
@@ -1503,8 +1529,8 @@ fn run_mic_test(
                                             rptr as *mut f32,
                                             FRAME_20MS * 2,
                                         );
-                                        for (i, &s) in dec_pcm.iter().enumerate() {
-                                            let v = (s as i16) as f32 / 32768.0;
+                                        monitor_limiter.process([&mut dec_pcm]);
+                                        for (i, &v) in dec_pcm.iter().enumerate() {
                                             out[i * 2] = v;
                                             out[i * 2 + 1] = v;
                                         }
@@ -1645,7 +1671,7 @@ fn run_capture(
                 }
 
                 let mut accum = Vec::<f32>::with_capacity(FRAME_20MS * 2);
-                let mut pcm_20ms = Vec::<u16>::with_capacity(FRAME_20MS);
+                let mut pcm_20ms = Vec::<f32>::with_capacity(FRAME_20MS);
 
                 'cap_session: while running.load(Ordering::Relaxed) {
                     if state
@@ -1705,9 +1731,14 @@ fn run_capture(
                                 )
                             };
 
+                            let can_talk = !muted && !deafened && (!prefs.ptt || ptt_pressed);
+                            // A muted sample must never enter a delayed filter and
+                            // reach the encoder when the user resumes talking.
+                            if !can_talk {
+                                frame.fill(0.0);
+                            }
                             let (speech, level) =
                                 dsp.process_with_prefs(&mut frame, &far_ref, &prefs);
-                            let can_talk = !muted && !deafened && (!prefs.ptt || ptt_pressed);
                             mic_level_bits.store(
                                 (if can_talk { level } else { 0.0 }).to_bits(),
                                 Ordering::Relaxed,
@@ -1715,12 +1746,10 @@ fn run_capture(
                             self_speaking.store(can_talk && speech, Ordering::Relaxed);
 
                             if can_talk {
-                                for &s in &frame {
-                                    pcm_20ms.push(((s.clamp(-1.0, 1.0) * 32767.0) as i16) as u16);
-                                }
+                                pcm_20ms.extend_from_slice(&frame);
                                 if pcm_20ms.len() >= FRAME_20MS {
                                     if let Ok(n) =
-                                        encoder.encode_to_slice(&pcm_20ms[..FRAME_20MS], &mut opus_buf)
+                                        encoder.encode_float_to_slice(&pcm_20ms[..FRAME_20MS], &mut opus_buf)
                                         && n > 1
                                         && !peers.is_empty()
                                     {
@@ -1730,6 +1759,7 @@ fn run_capture(
                                     pcm_20ms.clear();
                                 }
                             } else {
+                                dsp.output_limiter.clear_input(0);
                                 pcm_20ms.clear();
                             }
                         }
@@ -1875,7 +1905,7 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                             std::slice::from_raw_parts_mut(ptr as *mut f32, FRAME_20MS * 2);
                         if any {
                             for (i, &sample) in mix.iter().enumerate() {
-                                let v = soft_limit(sample, 0.92);
+                                let v = sample;
                                 out[i * 2] = v;
                                 out[i * 2 + 1] = v;
                             }
@@ -2027,9 +2057,48 @@ mod tests {
             assert!(a.iter().any(|s| s.abs() > 0.015));
             assert!(b.iter().any(|s| s.abs() > 0.15));
             for i in 0..FRAME_20MS {
-                assert!((soft_limit(sum[i], 0.92) - b[i] - a[i]).abs() < 1e-6);
+                assert!((sum[i] - b[i] - a[i]).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn loud_opus_mix_preserves_both_tones_without_clipping() {
+        let mut state = VoiceState::new(42, VoicePrefs::default(), false, false);
+        let tones = [(400.0, 0.82), (900.0, 0.73)];
+        for (index, (hz, level)) in tones.iter().enumerate() {
+            for (seq, packet) in opus_tone(*hz, *level).iter().enumerate() {
+                state.push_packet([index as u8; 32], false, 42, seq as u32, packet);
+            }
+        }
+        let mut output = Vec::new();
+        for block in 0..6 {
+            let mut samples = [0.0; FRAME_20MS];
+            assert!(state.mix_20ms(&mut samples));
+            if block >= 3 {
+                output.extend(samples);
+            }
+        }
+        // Whole periods of each tone. Project out both fundamentals, including
+        // their phase shifts through Opus. Clipping creates extra frequencies.
+        let n = output.len() as f64;
+        let power = output.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / n;
+        let amplitudes = tones.map(|(hz, _)| {
+            let (mut x, mut y) = (0.0, 0.0);
+            for (i, &s) in output.iter().enumerate() {
+                let angle = std::f64::consts::TAU * f64::from(hz) * i as f64 / f64::from(RATE);
+                x += f64::from(s) * angle.cos();
+                y += f64::from(s) * angle.sin();
+            }
+            x.hypot(y) * 2.0 / n
+        });
+        let wanted = amplitudes.iter().map(|a| a * a / 2.0).sum::<f64>();
+        let residual = ((power - wanted).max(0.0) / power).sqrt();
+        let peak = output.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+        eprintln!("Opus mix: peak={peak:.5}, amplitudes={amplitudes:.5?}, residual={:.3}%", residual * 100.0);
+        assert!(residual < 0.025);
+        assert!((amplitudes[0] / amplitudes[1] - 0.82 / 0.73).abs() < 0.04);
+        assert!(peak > 0.65 && peak <= 0.90);
     }
 
     #[test]
@@ -2062,6 +2131,117 @@ mod tests {
         }
         assert_eq!(state.peer_volumes[&peer], 0.7);
         assert_eq!(state.screen_audio[&peer].volume, 0.4);
+    }
+
+    #[test]
+    fn speaking_ring_bridges_syllables_but_expires_in_silence() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut ring = SpeechIndicator::default();
+        ring.observe(0.006_f32.powi(2), start);
+        assert!(!ring.active(start), "background noise must not open the ring");
+        ring.observe(0.012_f32.powi(2), at(20));
+        for ms in (20..=300).step_by(20) {
+            ring.observe(0.0, at(ms));
+            assert!(ring.active(at(ms)), "blink at {ms} ms");
+        }
+        ring.observe(0.006_f32.powi(2), at(320));
+        assert!(ring.active(at(620)), "a quiet syllable extends the hold");
+        assert!(!ring.active(at(640)));
+    }
+
+    #[test]
+    fn speaking_ring_ignores_volume_and_does_not_follow_missing_packets() {
+        let mut state = VoiceState::new(42, VoicePrefs::default(), false, false);
+        let peer = [7; 32];
+        state.peer_volumes.insert(peer, 0.02);
+        let packets = opus_tone(425.0, 0.06);
+        for i in [0, 2] {
+            state.push_packet(peer, false, 42, i as u32, &packets[i]);
+        }
+        let mut out = [0.0; FRAME_20MS];
+        assert!(state.mix_20ms(&mut out));
+        let first = state.peer_audio[&peer].indicator.last_voice.unwrap();
+        assert!(!state.peer_audio[&peer].audible);
+        assert!(state.mix_20ms(&mut out)); // missing frame, FEC
+        assert_eq!(state.peer_audio[&peer].indicator.last_voice, Some(first));
+        assert!(state.mix_20ms(&mut out));
+        let last = state.peer_audio[&peer].indicator.last_voice;
+        assert!(state.mix_20ms(&mut out)); // loss concealment
+        assert_eq!(state.peer_audio[&peer].indicator.last_voice, last);
+        state.set_controls(true, true);
+        assert!(state.peer_audio.is_empty());
+        state.peer_mutes.insert(peer);
+        state.set_controls(false, false);
+        state.push_packet(peer, false, 42, 3, &packets[3]);
+        assert!(state.peer_audio.is_empty());
+    }
+
+    #[test]
+    fn mic_handles_quiet_to_loud_transitions_at_max_gain() {
+        for mode in [NoiseMode::Off, NoiseMode::Standard, NoiseMode::Strong] {
+            let mut dsp = MicProcessor::new();
+            let mut prefs = VoicePrefs {
+                noise_mode: mode,
+                mic_gain: 2.5,
+                aec: false,
+                ..VoicePrefs::default()
+            };
+            let mut peak = 0.0f32;
+            for block in 0..95 {
+                let mut frame = std::array::from_fn(|i| {
+                    let t = block * FRAME_10MS + i;
+                    let level = if (52..56).contains(&block) || block >= 80 { 0.95 } else { 0.018 };
+                    level * (0.32 * tone(t, 165.0) + 0.23 * tone(t, 330.0)
+                        + 0.2 * tone(t, 495.0) + 0.15 * tone(t, 825.0) + 0.1 * tone(t, 1155.0))
+                });
+                if block == 75 {
+                    prefs.agc = false;
+                }
+                let (_, meter) = dsp.process_with_prefs(&mut frame, &[0.0; FRAME_10MS], &prefs);
+                assert!(meter.is_finite());
+                for sample in frame {
+                    assert!(sample.abs() <= MIC_CEILING + 1e-6);
+                    peak = peak.max(sample.abs());
+                }
+            }
+            eprintln!("{mode:?} microphone: peak={peak:.5}");
+            assert!(peak > 0.1);
+            prefs.mic_gain = 0.0;
+            let mut frame = [0.8; FRAME_10MS];
+            assert_eq!(dsp.process_with_prefs(&mut frame, &[0.0; FRAME_10MS], &prefs), (false, 0.0));
+            assert_eq!(frame, [0.0; FRAME_10MS]);
+        }
+    }
+
+    #[test]
+    fn loud_voices_and_stream_share_headroom_and_keep_a_voice_only_reference() {
+        let prefs = VoicePrefs { ducking: false, ..Default::default() };
+        let mut state = VoiceState::new(42, prefs, false, false);
+        let peer = [7; 32];
+        state.watched_screens.insert(peer);
+        state.screen_volume = 2.0;
+        state.peer_volumes.insert(peer, 2.0);
+        let packets = opus_tone(425.0, 0.8);
+        for (i, packet) in packets.iter().enumerate() {
+            for screen in [true, false] {
+                state.push_packet(peer, screen, 42, i as u32, packet);
+            }
+        }
+        let mut out = [0.0; FRAME_20MS];
+        for i in 0..6 {
+            if i == 3 {
+                state.set_controls(true, true);
+            }
+            assert!(state.mix_20ms(&mut out));
+            let reference = state.far_ref.drain(..).flatten();
+            let factor = if i < 3 { 0.5 } else { 0.0 };
+            assert!(out.iter().any(|v| v.abs() > 0.3));
+            for (voice, &total) in reference.zip(&out) {
+                assert!(total.abs() <= OUTPUT_CEILING + 1e-6);
+                assert!((voice - factor * total).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]
