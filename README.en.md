@@ -37,7 +37,7 @@
 > [!IMPORTANT]
 > Lineup requires Microsoft Edge WebView2 (if missing, it offers [Microsoft's download page](https://developer.microsoft.com/microsoft-edge/webview2/#download)). For co-op game streaming, pinned SHA-256-verified builds of Sunshine and Moonlight download automatically on first use, and Windows may prompt to install ViGEmBus for guest gamepads.
 
-The download link above provides the self-installing `.exe` with auto-updates. Extract `Lineup-2.0.3-portable.zip` to run from a folder.
+The download link above provides the self-installing `.exe` with auto-updates. Extract `Lineup-2.0.4-portable.zip` to run from a folder.
 
 > [!WARNING]
 > Release binaries are unsigned, so Windows SmartScreen may show a warning. Source code is open — install the [build prerequisites](docs/SELF_HOSTING.md#windows-клиент) and run `cargo build --release --locked` to build yourself.

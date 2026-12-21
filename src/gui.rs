@@ -54,8 +54,8 @@ use crate::{
 
 mod images;
 
-const VIEW: &str = "duolink://localhost/index.html?v=2.0.3";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=2.0.3";
+const VIEW: &str = "duolink://localhost/index.html?v=2.0.4";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=2.0.4";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -5082,17 +5082,17 @@ impl App {
                         if let Some(s) = &call.sharer {
                             s.request_keyframe();
                         }
-                    } else if let Some(mesh) = &self.mesh {
-                        for peer in call.streams.keys() {
-                            if format!("{:016x}", stream_id_for(peer)) == stream_id {
-                                mesh.send_packet(
-                                    *peer,
-                                    MeshPacket::ScreenKeyframeReq {
-                                        call_id: call.call_id.clone(),
-                                    },
-                                );
-                                break;
-                            }
+                    } else if let Some(mesh) = &self.mesh
+                        && let Some(&peer) = call.streams.keys().find(|peer| {
+                            format!("{:016x}", stream_id_for(peer)) == stream_id
+                        })
+                    {
+                        let call_id = call.call_id.clone();
+                        mesh.send_packet(peer, MeshPacket::ScreenKeyframeReq { call_id: call_id.clone() });
+                        // Voice can continue on a relay while video needs a direct
+                        // link. Refresh candidates only for the stalled peer.
+                        if !mesh.is_direct(&peer) {
+                            self.knock_peer_urgent(peer, Some(call_id), Some(call.chat_id.clone()), false);
                         }
                     }
                 }
@@ -6385,9 +6385,10 @@ impl App {
                             MeshPacket::ScreenKeyframeReq { call_id } => {
                                 if let Some(call) = self.active_call.as_ref()
                                     && call.call_id == call_id
+                                    && call.peers.contains_key(&from)
                                     && let Some(s) = &call.sharer
                                 {
-                                    s.request_keyframe();
+                                    s.set_viewers(call.peers.keys().copied().collect());
                                 }
                             }
                             MeshPacket::LobbyAnnounce { call_id, chat_id, code, host_name } => {

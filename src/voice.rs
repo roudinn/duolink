@@ -428,7 +428,6 @@ impl ClickSuppressor {
     }
 }
 
-/// Complete 10 ms microphone DSP chain engineered for Krisp-like voice isolation:
 /// Filters, speech gate and gain control for 10 ms microphone frames.
 pub struct MicProcessor {
     hpf: HighPass120,
@@ -662,6 +661,90 @@ impl MicProcessor {
 
 /* ----------------------------------------------------- Ordered Jitter Buffer */
 
+/// Reduce only sustained, dominant sibilance on one decoded voice.
+/// A parallel bell keeps the dry response exact outside those passages.
+struct DeEsser {
+    bell: Biquad,
+    amount: f32,
+}
+
+impl DeEsser {
+    fn new() -> Self {
+        Self { bell: Biquad::peaking(4300.0, 0.75, -7.5), amount: 0.0 }
+    }
+
+    fn process(&mut self, pcm: &mut [f32; FRAME_20MS]) {
+        const STEP: usize = FRAME_10MS / 5;
+        let mut band = [0.0; STEP];
+        for block in pcm.as_chunks_mut::<STEP>().0 {
+            let mut total = 0.0;
+            let mut bright = 0.0;
+            for (diff, &sample) in band.iter_mut().zip(block.iter()) {
+                *diff = sample - self.bell.tick(sample);
+                total += sample * sample;
+                bright += *diff * *diff;
+            }
+            let ratio = bright / (total + STEP as f32 * 0.0015_f32.powi(2));
+            let target = ((ratio - 0.135) / 0.12).clamp(0.0, 1.0);
+            let rate = if target > self.amount { 0.32 } else { 0.055 };
+            let slope = (target - self.amount) * rate / STEP as f32;
+            for (sample, diff) in block.iter_mut().zip(band) {
+                self.amount += slope;
+                *sample -= diff * self.amount;
+            }
+        }
+    }
+}
+
+fn voice_encoder() -> Result<Encoder, opusic_c::ErrorCode> {
+    let mut encoder = Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Audio)?;
+    encoder.set_bitrate(Bitrate::Value(VOICE_BITRATE))?;
+    encoder.set_complexity(10)?;
+    encoder.set_signal(Signal::Auto)?;
+    encoder.set_inband_fec(InbandFec::Mode1)?;
+    encoder.set_packet_loss(0)?;
+    encoder.set_dtx(false)?;
+    Ok(encoder)
+}
+
+// A permanent 10% loss hint forces hybrid coding even on clean links.
+// Keep redundancy for relayed or lossy calls, with a hold to avoid mode chatter.
+#[derive(Default)]
+struct VoiceProtection {
+    previous: HashMap<[u8; 32], (u64, u64)>,
+    checked: Option<Instant>,
+    protect_until: Option<Instant>,
+    enabled: bool,
+}
+
+impl VoiceProtection {
+    fn refresh(&mut self, mesh: &PeerMesh, peers: &[[u8; 32]], encoder: &mut Encoder) {
+        let now = Instant::now();
+        if self.checked.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+            return;
+        }
+        self.checked = Some(now);
+        self.previous.retain(|key, _| peers.contains(key));
+        for key in peers {
+            let lossy = if let Some((sent, lost)) = mesh.voice_delivery(key) {
+                self.previous.insert(*key, (sent, lost)).is_some_and(|(s, l)| {
+                    let dropped = lost.saturating_sub(l);
+                    dropped > 0 && dropped.saturating_mul(100) >= sent.saturating_sub(s)
+                })
+            } else {
+                true
+            };
+            if lossy {
+                self.protect_until = Some(now + Duration::from_secs(6));
+            }
+        }
+        let protect = self.protect_until.is_some_and(|t| t > now);
+        if protect != self.enabled && encoder.set_packet_loss(if protect { 10 } else { 0 }).is_ok() {
+            self.enabled = protect;
+        }
+    }
+}
+
 /// UI only. Use the incoming level before the user's volume slider and keep
 /// the ring lit through quiet syllables, short pauses and missing packets.
 #[derive(Default)]
@@ -693,6 +776,9 @@ struct PeerAudio {
     last_active: Instant,
     audible: bool,
     indicator: SpeechIndicator,
+    de_esser: Option<DeEsser>,
+    waiting: u8,
+    recovering: bool,
 }
 
 impl PeerAudio {
@@ -707,42 +793,51 @@ impl PeerAudio {
             last_active: Instant::now() - Duration::from_secs(10),
             audible: false,
             indicator: SpeechIndicator::default(),
+            de_esser: Some(DeEsser::new()),
+            waiting: 0,
+            recovering: false,
         })
+    }
+
+    fn reset_playout(&mut self) {
+        self.queue.clear();
+        self.primed = false;
+        self.next_seq = None;
+        self.waiting = 0;
+        self.recovering = true;
+        self.indicator = SpeechIndicator::default();
+        self.audible = false;
+        let _ = self.decoder.reset();
+        if self.de_esser.is_some() {
+            self.de_esser = Some(DeEsser::new());
+        }
+    }
+
+    fn first_sequence(&self) -> Option<u32> {
+        let anchor = self.next_seq.or_else(|| self.queue.keys().next().copied())?;
+        self.queue.keys().copied().min_by_key(|s| s.wrapping_sub(anchor) as i32)
     }
 
     fn push(&mut self, seq: u32, data: Vec<u8>) {
         if let Some(expected) = self.next_seq {
             let diff = seq.wrapping_sub(expected) as i32;
-            // Detect stream restart (e.g. peer restarted screen share with seq=0) or long idle gap
-            // instead of dropping all packets until seq catches up to the old stream's counter.
-            if !(-50..=20).contains(&diff) || self.last_active.elapsed() > Duration::from_secs(2) {
-                self.queue.clear();
-                self.next_seq = Some(seq);
-                self.primed = false;
+            if self.last_active.elapsed() > Duration::from_secs(2)
+                || diff > 20 || (diff < -50 && seq < 3)
+            {
+                self.reset_playout();
             } else if diff < 0 {
                 return;
             }
         }
+        // Duplicates (for example during a relay handover) do not extend
+        // the playout deadline or overwrite an already queued frame.
+        if self.queue.contains_key(&seq) { return; }
         self.queue.insert(seq, data);
         while self.queue.len() > 7 {
-            let oldest = if let Some(expected) = self.next_seq {
-                self.queue
-                    .keys()
-                    .copied()
-                    .min_by_key(|k| k.wrapping_sub(expected) as i32)
-            } else {
-                self.queue.keys().next().copied()
-            };
-            if let Some(first_key) = oldest {
-                self.queue.remove(&first_key);
-                let next = first_key.wrapping_add(1);
-                if self
-                    .next_seq
-                    .is_none_or(|cur| (next.wrapping_sub(cur) as i32) > 0)
-                {
-                    self.next_seq = Some(next);
-                }
-            }
+            let Some(first) = self.first_sequence() else { break };
+            self.queue.remove(&first);
+            self.next_seq = Some(first.wrapping_add(1));
+            self.recovering = true;
         }
         self.last_active = Instant::now();
     }
@@ -756,29 +851,73 @@ impl PeerAudio {
                 return false;
             }
             self.primed = true;
-            self.next_seq = self.queue.keys().next().copied();
+            self.next_seq = self.first_sequence();
         }
 
-        let Some(seq) = self.next_seq else { return false };
-        // Decode directly to float so Opus reconstruction peaks survive until
-        // the final mixer. The same path handles FEC and loss concealment.
+        let Some(mut seq) = self.next_seq else { return false };
+        // An empty queue is not proof of packet loss. Bridge up to 40 ms
+        // without moving the sequence cursor past audio still in flight.
+        if self.queue.is_empty() {
+            if self.waiting >= 2 || self.last_active.elapsed() >= Duration::from_millis(90) {
+                self.reset_playout();
+                return false;
+            }
+            self.waiting += 1;
+            if self.decoder.decode_float_to_slice(&[], out, false).is_err() {
+                self.reset_playout();
+                return false;
+            }
+            let start = if self.waiting == 1 { 1.0 } else { 0.65 };
+            let end = if self.waiting == 1 { 0.65 } else { 0.0 };
+            for (i, sample) in out.iter_mut().enumerate() {
+                *sample *= self.volume * (start + (end - start) * i as f32 / FRAME_20MS as f32);
+            }
+            self.recovering = self.waiting == 2;
+            return true;
+        }
+        if self.waiting > 0 {
+            // Skip exactly the frames already concealed, and only if a later
+            // packet confirms the gap. A latency step instead expands the queue.
+            if let Some(first) = self.first_sequence() {
+                seq = seq.wrapping_add(first.wrapping_sub(seq).min(u32::from(self.waiting)));
+            }
+            self.waiting = 0;
+        }
+
+        // A longer confirmed hole is a discontinuity. Never synthesize a
+        // string of repeated syllables while later audio waits in the queue.
+        if !self.queue.contains_key(&seq)
+            && let Some(first) = self.first_sequence()
+            && first.wrapping_sub(seq) > 2
+        {
+            seq = first;
+            self.recovering = true;
+            let _ = self.decoder.reset();
+        }
         let packet = self.queue.remove(&seq);
-        let (data, fec, gain): (&[u8], bool, f32) = if let Some(pkt) = &packet {
-            (pkt, false, self.volume)
+        let (data, fec): (&[u8], bool) = if let Some(pkt) = &packet {
+            (pkt, false)
         } else if let Some(next) = self.queue.get(&seq.wrapping_add(1)) {
-            (next, true, self.volume)
-        } else if self.last_active.elapsed() < Duration::from_millis(90) {
-            (&[], false, self.volume * 0.9)
+            (next, true)
         } else {
-            self.primed = false;
-            self.next_seq = None;
-            return false;
+            (&[], false)
         };
         self.next_seq = Some(seq.wrapping_add(1));
         let Ok(n) = self.decoder.decode_float_to_slice(data, out, fec) else {
+            self.recovering = true;
             return false;
         };
         out[n..].fill(0.0);
+        if let Some(filter) = &mut self.de_esser {
+            filter.process(out);
+        }
+        if self.recovering {
+            for (i, sample) in out.iter_mut().take(96).enumerate() {
+                *sample *= i as f32 / 96.0;
+            }
+            self.recovering = false;
+        }
+        let gain = self.volume;
         let mut sum_sq = 0.0;
         for sample in &mut out[..n] {
             sum_sq += *sample * *sample;
@@ -871,7 +1010,8 @@ impl VoiceState {
         let audio = match streams.entry(from) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let Some(audio) = PeerAudio::new() else { return };
+                let Some(mut audio) = PeerAudio::new() else { return };
+                if screen { audio.de_esser = None; }
                 e.insert(audio)
             }
         };
@@ -1102,9 +1242,7 @@ impl VoiceEngine {
             } = &mut *s;
             for (&k, sa) in screen_audio.iter_mut() {
                 if !watched_screens.contains(&k) {
-                    sa.queue.clear();
-                    sa.primed = false;
-                    sa.next_seq = None;
+                    sa.reset_playout();
                 }
             }
         }
@@ -1167,7 +1305,7 @@ impl Drop for VoiceEngine {
 
 /* ------------------------------------------- Mic Loopback Test (Settings) */
 
-/// Local mic test that runs the EXACT same DSP + 96 kbps Opus encode/decode pipeline
+/// Local mic test that runs the same DSP and Opus pipeline
 /// and plays it back to the user's headphones so they hear exactly how they sound in calls.
 pub struct MicTest {
     prefs: Arc<Mutex<VoicePrefs>>,
@@ -1353,15 +1491,8 @@ fn run_mic_test(
         let res = (|| -> Result<()> {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            // Use Application::Audio (pure Fullband 20 kHz CELT mode, like Discord) instead of
-            // Application::Voip (narrower SILK speech codec) for crystal-clear studio voice.
-            let mut encoder = Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Audio)
-                .map_err(|e| anyhow::anyhow!("opus enc: {e:?}"))?;
-            let _ = encoder.set_bitrate(Bitrate::Value(VOICE_BITRATE));
-            let _ = encoder.set_complexity(10);
-            let _ = encoder.set_signal(Signal::Auto);
-            let _ = encoder.set_inband_fec(InbandFec::Mode1);
-            let _ = encoder.set_dtx(false);
+            let mut encoder = voice_encoder().map_err(|e| anyhow::anyhow!("opus enc: {e:?}"))?;
+            let mut de_esser = DeEsser::new();
             let mut decoder = Decoder::new(Channels::Mono, SampleRate::Hz48000)
                 .map_err(|e| anyhow::anyhow!("opus dec: {e:?}"))?;
 
@@ -1421,7 +1552,7 @@ fn run_mic_test(
                     .Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
                         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                        200_000,
+                        600_000,
                         0,
                         &mf.Format,
                         None,
@@ -1529,6 +1660,7 @@ fn run_mic_test(
                                             rptr as *mut f32,
                                             FRAME_20MS * 2,
                                         );
+                                        de_esser.process(&mut dec_pcm);
                                         monitor_limiter.process([&mut dec_pcm]);
                                         for (i, &v) in dec_pcm.iter().enumerate() {
                                             out[i * 2] = v;
@@ -1598,17 +1730,8 @@ fn run_capture(
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
 
-            // Use Application::Audio (pure Fullband 20 kHz CELT mode, like Discord) instead of
-            // Application::Voip (narrower SILK speech codec) for crystal-clear studio voice.
-            let mut encoder = Encoder::new(Channels::Mono, SampleRate::Hz48000, Application::Audio)
-                .map_err(|e| anyhow::anyhow!("Opus voice encoder: {e:?}"))?;
-            let _ = encoder.set_bitrate(Bitrate::Value(VOICE_BITRATE));
-            let _ = encoder.set_complexity(10);
-            let _ = encoder.set_signal(Signal::Auto);
-            let _ = encoder.set_inband_fec(InbandFec::Mode1);
-            let _ = encoder.set_packet_loss(10);
-            let _ = encoder.set_dtx(false);
-
+            let mut encoder = voice_encoder().map_err(|e| anyhow::anyhow!("opus enc: {e:?}"))?;
+            let mut protection = VoiceProtection::default();
             let mut dsp = MicProcessor::new();
             let mut opus_buf = [0u8; 512];
             let mut seq = 0u32;
@@ -1651,7 +1774,7 @@ fn run_capture(
                     .Initialize(
                         AUDCLNT_SHAREMODE_SHARED,
                         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                        200_000,
+                        600_000,
                         0,
                         &format.Format,
                         None,
@@ -1748,6 +1871,7 @@ fn run_capture(
                             if can_talk {
                                 pcm_20ms.extend_from_slice(&frame);
                                 if pcm_20ms.len() >= FRAME_20MS {
+                                    protection.refresh(&mesh, &peers, &mut encoder);
                                     if let Ok(n) =
                                         encoder.encode_float_to_slice(&pcm_20ms[..FRAME_20MS], &mut opus_buf)
                                         && n > 1
@@ -1899,20 +2023,18 @@ fn run_render(state: Arc<Mutex<VoiceState>>, running: Arc<AtomicBool>) -> Result
                         continue;
                     }
 
+                    let Ok(ptr) = render.GetBuffer(FRAME_20MS as u32) else { break };
                     let any = state.lock().unwrap_or_else(|e| e.into_inner()).mix_20ms(&mut mix);
-                    if let Ok(ptr) = render.GetBuffer(FRAME_20MS as u32) {
-                        let out =
-                            std::slice::from_raw_parts_mut(ptr as *mut f32, FRAME_20MS * 2);
-                        if any {
-                            for (i, &sample) in mix.iter().enumerate() {
-                                let v = sample;
-                                out[i * 2] = v;
-                                out[i * 2 + 1] = v;
-                            }
-                        } else {
-                            out.fill(0.0);
+                    let out = std::slice::from_raw_parts_mut(ptr as *mut f32, FRAME_20MS * 2);
+                    if any {
+                        for (stereo, sample) in out.as_chunks_mut::<2>().0.iter_mut().zip(&mix) {
+                            stereo.fill(*sample);
                         }
-                        let _ = render.ReleaseBuffer(FRAME_20MS as u32, 0);
+                    } else {
+                        out.fill(0.0);
+                    }
+                    if render.ReleaseBuffer(FRAME_20MS as u32, 0).is_err() {
+                        break;
                     }
                 }
                 let _ = client.Stop();
@@ -2240,6 +2362,66 @@ mod tests {
             for (voice, &total) in reference.zip(&out) {
                 assert!(total.abs() <= OUTPUT_CEILING + 1e-6);
                 assert!((voice - factor * total).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_voice_is_not_discarded_after_an_underrun() {
+        let packets = opus_tone(440.0, 0.1);
+        let mut pa = PeerAudio::new().unwrap();
+        let mut out = [0.0; FRAME_20MS];
+        pa.push(21, packets[1].clone());
+        pa.push(20, packets[0].clone());
+        pa.push(20, vec![0]);
+        assert_eq!(pa.queue[&20], packets[0]);
+        for _ in 0..3 {
+            assert!(pa.pop_20ms(&mut out));
+        }
+        assert_eq!(pa.next_seq, Some(22));
+        pa.push(22, packets[2].clone());
+        assert!(pa.pop_20ms(&mut out));
+        assert_eq!(pa.next_seq, Some(23));
+        assert_eq!(pa.waiting, 0);
+        assert!(pa.pop_20ms(&mut out));
+        assert!(pa.pop_20ms(&mut out));
+        assert!(out[FRAME_20MS - 1].abs() < 0.001);
+        assert!(!pa.pop_20ms(&mut out));
+        assert!(!pa.primed);
+    }
+
+    #[test]
+    fn voice_wraparound_single_gap_and_burst_loss_recover() {
+        let packets = opus_tone(440.0, 0.1);
+        let mut pa = PeerAudio::new().unwrap();
+        let mut out = [0.0; FRAME_20MS];
+        pa.push(0, packets[1].clone());
+        pa.push(u32::MAX, packets[0].clone());
+        assert!(pa.pop_20ms(&mut out));
+        assert_eq!(pa.next_seq, Some(0));
+        assert!(pa.pop_20ms(&mut out));
+        pa.push(2, packets[3].clone());
+        assert!(pa.pop_20ms(&mut out));
+        assert_eq!(pa.next_seq, Some(2));
+        assert!(pa.pop_20ms(&mut out));
+        pa.push(17, packets[4].clone());
+        assert!(pa.pop_20ms(&mut out));
+        assert_eq!(pa.next_seq, Some(18));
+        assert_eq!(out[0], 0.0);
+    }
+
+    #[test]
+    fn sibilance_filter_leaves_lower_voice_frequencies_alone() {
+        for (freq, min, max) in [(400.0, 0.99, 1.01), (4300.0, 0.35, 0.55)] {
+            let mut filter = DeEsser::new();
+            for frame in 0..5 {
+                let mut pcm = std::array::from_fn(|i| tone(frame * FRAME_20MS + i, freq) * 0.1);
+                let before = pcm.iter().map(|s| s * s).sum::<f32>();
+                filter.process(&mut pcm);
+                if frame == 4 {
+                    let ratio = (pcm.iter().map(|s| s * s).sum::<f32>() / before).sqrt();
+                    assert!((min..max).contains(&ratio), "{freq} Hz gain {ratio}");
+                }
             }
         }
     }

@@ -1595,85 +1595,153 @@ function extractAvcCodecFromAnnexB(data) {
   return null;
 }
 
+function disposeDecoder(st) {
+  const decoder = st.decoder;
+  st.decoder = null;
+  st.codec = null;
+  st.needKeyframe = true;
+  st.expectedFrameId = null;
+  st.decodingSince = 0;
+  if (st.pendingFrame) st.pendingFrame.close();
+  st.pendingFrame = null;
+  try { decoder?.close(); } catch {}
+}
+
+let screenWatchdog = null;
 function stopScreenPlayer() {
   activeScreenUrl = null;
+  clearInterval(screenWatchdog);
+  screenWatchdog = null;
   if (screenSocket) {
-    try { screenSocket.close(); } catch {}
+    const ws = screenSocket;
     screenSocket = null;
+    ws.onmessage = ws.onclose = ws.onerror = null;
+    try { ws.close(); } catch {}
   }
-  for (const st of streamDecoders.values()) {
-    if (st.pendingFrame) {
-      try { st.pendingFrame.close(); } catch {}
-      st.pendingFrame = null;
-    }
-    if (st.decoder) {
-      try { st.decoder.close(); } catch {}
-    }
+  for (const st of streamDecoders.values()) disposeDecoder(st);
+  if (streamDecoders.size) {
+    $("screen-grid").dataset.key = "";
+    $("call-grid").dataset.key = "";
   }
   streamDecoders.clear();
 }
 
 function requestStreamKeyframe(sid, st) {
   const now = performance.now();
-  if (now - (st.lastKfReqAt || 0) < 850) return;
+  if (now - st.lastKfReqAt < 950) return;
   st.lastKfReqAt = now;
   send("call_request_keyframe", { stream_id: sid });
 }
 
-function getOrCreateStreamState(sid) {
-  let st = streamDecoders.get(sid);
-  if (!st) {
-    st = {
-      decoder: null,
-      codec: null,
-      needKeyframe: true,
-      expectedFrameId: null,
-      pendingFrame: null,
-      rafScheduled: false,
-      lastKfReqAt: 0,
-    };
-    streamDecoders.set(sid, st);
+function streamState(sid) {
+  if (!streamDecoders.has(sid)) {
+    streamDecoders.set(sid, {
+      decoder: null, codec: null, needKeyframe: true, expectedFrameId: null,
+      pendingFrame: null, rafScheduled: false, lastKfReqAt: -Infinity,
+      decoderMode: 0, decodingSince: 0, lastPaint: 0, canvas: null,
+      createdAt: performance.now(),
+    });
   }
+  return streamDecoders.get(sid);
+}
+
+// The preview and full-size tile take turns owning the same canvas. A new
+// element would be blank until another frame arrives on a static desktop.
+function streamCanvas(s) {
+  const st = streamState(s.streamId);
+  if (!st.canvas) {
+    const canvas = document.createElement("canvas");
+    canvas.dataset.streamId = s.streamId;
+    canvas.width = s.width || 1920;
+    canvas.height = s.height || 1080;
+    st.canvas = canvas;
+  }
+  st.canvas.style.transform = "";
+  return st.canvas;
+}
+
+function recoverDecoder(sid, st) {
+  disposeDecoder(st);
+  st.decoderMode = Math.min(2, st.decoderMode + 1);
+  requestStreamKeyframe(sid, st);
+}
+
+function checkScreenPlayback() {
+  if (!activeScreenUrl || document.hidden) return;
+  if (!screenSocket || screenSocket.readyState >= WebSocket.CLOSING) {
+    ensureScreenSocket(activeScreenUrl);
+    return;
+  }
+  const now = performance.now();
+  for (const [sid, st] of streamDecoders) {
+    if (!st.canvas?.isConnected) continue;
+    if (st.decodingSince && now - st.decodingSince > 1800) recoverDecoder(sid, st);
+    const watched = watchedStreamIds.includes(sid);
+    const waiting = !st.lastPaint || st.needKeyframe;
+    const stale = now - (st.lastPaint || st.createdAt);
+    // Static shares send an IDR every 8 s. Leave healthy idle streams alone.
+    if (watched && ((waiting && stale > 1100) || stale > 10000)) {
+      requestStreamKeyframe(sid, st);
+    }
+    const tile = st.canvas.closest(".screen-tile");
+    if (tile) {
+      const stalled = watched && ((!st.lastPaint && stale > 1200) || stale > 11000);
+      tile.classList.toggle("is-reconnecting", stalled);
+      if (stalled) tile.dataset.status = pick("Восстанавливаем трансляцию…", "Reconnecting to stream…");
+    }
+  }
+}
+
+function getOrCreateStreamState(sid) {
+  const st = streamState(sid);
   if (!st.decoder || st.decoder.state === "closed") {
     st.codec = null;
     st.needKeyframe = true;
     st.expectedFrameId = null;
-    st.decoder = new VideoDecoder({
+    const decoder = new VideoDecoder({
       output(frame) {
-        // Keep only the latest decoded frame and paint once per vsync so a burst of
-        // decoded frames never queues up canvas draw latency.
-        if (st.pendingFrame) {
-          try { st.pendingFrame.close(); } catch {}
-        }
+        if (st.decoder !== decoder) { frame.close(); return; }
+        st.pendingFrame?.close();
         st.pendingFrame = frame;
-        if (!st.rafScheduled) {
-          st.rafScheduled = true;
-          requestAnimationFrame(() => {
-            st.rafScheduled = false;
-            const f = st.pendingFrame;
-            st.pendingFrame = null;
-            if (!f) return;
-            const canvas = document.querySelector(`#call-stage canvas[data-stream-id="${sid}"]`);
-            if (canvas) {
-              if (canvas.width !== f.displayWidth || canvas.height !== f.displayHeight) {
-                canvas.width = f.displayWidth;
-                canvas.height = f.displayHeight;
-              }
-              const ctx = canvas.getContext("2d", { alpha: false, desynchronized: true })
-                || canvas.getContext("2d");
-              if (ctx) ctx.drawImage(f, 0, 0);
+        if (st.rafScheduled) return;
+        st.rafScheduled = true;
+        requestAnimationFrame(() => {
+          st.rafScheduled = false;
+          const f = st.pendingFrame;
+          st.pendingFrame = null;
+          if (!f) return;
+          try {
+            const canvas = st.canvas;
+            if (!canvas?.isConnected) return;
+            if (canvas.width !== f.displayWidth || canvas.height !== f.displayHeight) {
+              canvas.width = f.displayWidth;
+              canvas.height = f.displayHeight;
             }
+            const ctx = canvas.getContext("2d", { alpha: false });
+            if (!ctx || ctx.isContextLost?.()) {
+              st.canvas = null;
+              canvas.replaceWith(streamCanvas({ streamId: sid, width: f.displayWidth, height: f.displayHeight }));
+              recoverDecoder(sid, st);
+              return;
+            }
+            ctx.drawImage(f, 0, 0);
+            st.lastPaint = performance.now();
+            st.decodingSince = 0;
+            canvas.closest(".screen-tile")?.classList.remove("is-reconnecting");
+          } catch {
+            recoverDecoder(sid, st);
+          } finally {
             f.close();
-          });
-        }
+          }
+        });
       },
       error() {
-        st.needKeyframe = true;
-        st.codec = null;
-        st.expectedFrameId = null;
-        requestStreamKeyframe(sid, st);
+        // Decoder errors can be asynchronous. Retrying the same GPU mode can
+        // otherwise loop forever, even though configure() returned normally.
+        if (st.decoder === decoder) recoverDecoder(sid, st);
       },
     });
+    st.decoder = decoder;
   }
   return st;
 }
@@ -1683,7 +1751,9 @@ function configureStreamDecoder(st, codec, width, height) {
   // The encoded size is optional: when unknown, let the decoder take it from
   // the H.264 SPS instead of forcing a wrong codedWidth/codedHeight.
   const size = width && height ? { codedWidth: width, codedHeight: height } : {};
-  for (const hw of ["prefer-hardware", "no-preference"]) {
+  const modes = ["prefer-hardware", "prefer-software", "no-preference"];
+  for (; st.decoderMode < modes.length; st.decoderMode++) {
+    const hw = modes[st.decoderMode];
     try {
       st.decoder.configure({
         codec,
@@ -1706,7 +1776,8 @@ function ensureScreenSocket(url) {
     return;
   }
   if (activeScreenUrl === url && screenSocket && screenSocket.readyState <= 1) return;
-  stopScreenPlayer();
+  if (activeScreenUrl !== url) stopScreenPlayer();
+  else for (const st of streamDecoders.values()) disposeDecoder(st);
   activeScreenUrl = url;
   if (typeof VideoDecoder === "undefined") {
     toast(tr("Видеодекодер WebCodecs недоступен."));
@@ -1715,7 +1786,16 @@ function ensureScreenSocket(url) {
 
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
+  ws.onerror = () => { try { ws.close(); } catch {} };
+  ws.onclose = () => {
+    if (screenSocket === ws) {
+      screenSocket = null;
+      for (const st of streamDecoders.values()) disposeDecoder(st);
+    }
+  };
+  if (!screenWatchdog) screenWatchdog = setInterval(checkScreenPlayback, 600);
   ws.onmessage = (ev) => {
+    if (ws !== screenSocket) return;
     const buf = new Uint8Array(ev.data);
     // Wire format: [flags:1][stream_id:8][frame_id:4][ts_ms:8][w:2][h:2][annex_b...]
     if (buf.length <= 25) return;
@@ -1728,6 +1808,7 @@ function ensureScreenSocket(url) {
     const frameH = dv.getUint16(23, false);
     const nal = buf.subarray(25);
 
+    if (!streamDecoders.get(sid)?.canvas) return;
     const st = getOrCreateStreamState(sid);
 
     if (key) {
@@ -1738,12 +1819,15 @@ function ensureScreenSocket(url) {
       }
       const codec = extractAvcCodecFromAnnexB(nal) || st.codec || "avc1.4D402A";
       if (st.decoder.state !== "configured" || st.codec !== codec) {
-        if (!configureStreamDecoder(st, codec, frameW, frameH)) return;
+        if (!configureStreamDecoder(st, codec, frameW, frameH)) return recoverDecoder(sid, st);
       }
       st.needKeyframe = false;
       st.expectedFrameId = (frameId + 1) >>> 0;
     } else {
-      if (st.decoder.state !== "configured" || st.needKeyframe) return;
+      if (st.decoder.state !== "configured" || st.needKeyframe) {
+        requestStreamKeyframe(sid, st);
+        return;
+      }
       // Anti-buffering guard: if WebView2 fell behind by > 6 queued frames, drop backlog
       // immediately and ask the sender for a fresh keyframe instead of lagging seconds behind.
       if (st.decoder.decodeQueueSize > 6) {
@@ -1766,15 +1850,14 @@ function ensureScreenSocket(url) {
     }
 
     try {
+      if (!st.decodingSince) st.decodingSince = performance.now();
       st.decoder.decode(new EncodedVideoChunk({
         type: key ? "key" : "delta",
         timestamp: tsMs * 1000,
         data: nal,
       }));
     } catch {
-      st.needKeyframe = true;
-      st.expectedFrameId = null;
-      requestStreamKeyframe(sid, st);
+      recoverDecoder(sid, st);
     }
   };
   screenSocket = ws;
@@ -1847,10 +1930,7 @@ function buildStreamTile(s, isFocused, canFocus = true) {
   tile.dataset.streamId = s.streamId;
   tile.style.setProperty("--ar", String((s.width || 16) / (s.height || 9)));
 
-  const canvas = document.createElement("canvas");
-  canvas.dataset.streamId = s.streamId;
-  canvas.width = s.width || 1920;
-  canvas.height = s.height || 1080;
+  const canvas = streamCanvas(s);
 
   // Fullscreen top bar: avatar + streamer name + resolution
   const topBar = document.createElement("div");
@@ -2073,6 +2153,10 @@ function renderCall(next) {
     chatView?.classList.remove("is-chat-hidden");
     chatUnreadWhileHidden = false;
     stopScreenPlayer();
+    $("screen-grid").dataset.key = "";
+    $("call-grid").dataset.key = "";
+    watchedStreamId = null;
+    if (!c) watchedStreamIds = [];
     closePeerMenu();
     return;
   }
@@ -2157,14 +2241,10 @@ function renderCall(next) {
   if (hasStreams) {
     ensureScreenSocket(c.screenUrl);
     // Close decoders for streams that stopped.
-    const alive = new Set(allStreams.map((s) => s.streamId));
+    const alive = new Set(streams.map((s) => s.streamId));
     for (const [sid, st] of streamDecoders.entries()) {
       if (!alive.has(sid)) {
-        if (st.pendingFrame) {
-          try { st.pendingFrame.close(); } catch {}
-          st.pendingFrame = null;
-        }
-        try { st.decoder?.close(); } catch {}
+        disposeDecoder(st);
         streamDecoders.delete(sid);
       }
     }
@@ -2348,10 +2428,7 @@ function renderCall(next) {
       card.dataset.stream = s.streamId;
       card.title = pick("Нажмите, чтобы смотреть демонстрацию", "Click to watch stream");
 
-      const canvas = document.createElement("canvas");
-      canvas.dataset.streamId = s.streamId;
-      canvas.width = s.width || 1920;
-      canvas.height = s.height || 1080;
+      const canvas = streamCanvas(s);
 
       const scrim = document.createElement("div");
       scrim.className = "stream-preview-scrim";

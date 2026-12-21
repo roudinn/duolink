@@ -27,7 +27,7 @@ async function test(browser) {
       startedAt: Math.floor(Date.now()/1000) - 4686, occupants: people };
     window.sample = {
       me: { id: "self", name: "Tester", tag: "1000", chosen: true },
-      host: pane, guest: pane, setup: pane, hostFor: [], invitations: [], version: "2.0.3",
+      host: pane, guest: pane, setup: pane, hostFor: [], invitations: [], version: "2.0.4",
       friends: ["Alba", "Bea", "Cal"].map(name => ({ name, tag: "1234", id: name, status: "friend", chatId: "dm:" + name })),
       groups: [], messages: [], update: { state: "current" }, sounds: false, discord: null,
       activeServer: "s", activeChat: channel.chatId,
@@ -169,6 +169,94 @@ async function test(browser) {
     refresh();
   });
   console.log("OK: PNG upload, paste and drop, original size, panning, save and open");
+
+  // Deliver an actual H.264 keyframe without capturing the user's desktop.
+  const playback = await page.evaluate(async () => {
+    const sid = "0000000000000001";
+    const originalSocket = window.WebSocket;
+    const originalDecoder = window.VideoDecoder;
+    const sockets = [], modes = [];
+    let failDecoder;
+    const source = document.createElement("canvas");
+    source.width = 320;
+    source.height = 180;
+    const ctx = source.getContext("2d");
+    ctx.fillStyle = "#ff0000";
+    ctx.fillRect(0, 0, 320, 180);
+    const packet = await new Promise((resolve, reject) => {
+      const encoder = new VideoEncoder({
+        output(chunk) {
+          const data = new Uint8Array(25 + chunk.byteLength);
+          const dv = new DataView(data.buffer);
+          data[0] = 1;
+          dv.setBigUint64(1, 1n);
+          dv.setUint16(21, 320);
+          dv.setUint16(23, 180);
+          chunk.copyTo(data.subarray(25));
+          resolve(data.buffer);
+        },
+        error: reject,
+      });
+      encoder.configure({ codec: "avc1.42001e", width: 320, height: 180,
+        hardwareAcceleration: "prefer-software", avc: { format: "annexb" } });
+      const frame = new VideoFrame(source, { timestamp: 0 });
+      encoder.encode(frame, { keyFrame: true });
+      frame.close();
+      encoder.flush().then(() => encoder.close(), reject);
+    });
+    window.WebSocket = class {
+      static CLOSING = 2;
+      constructor() { this.readyState = 1; sockets.push(this); }
+      close() { this.readyState = 3; this.onclose?.(); }
+    };
+    window.VideoDecoder = class extends originalDecoder {
+      constructor(init) { super(init); failDecoder = init.error; }
+      configure(config) { modes.push(config.hardwareAcceleration); super.configure(config); }
+    };
+    const painted = async canvas => {
+      for (let i = 0; i < 120; i++) {
+        if (canvas.getContext("2d").getImageData(5, 5, 1, 1).data[0] > 220) return;
+        await new Promise(requestAnimationFrame);
+      }
+      throw Error("No decoded frame in " + modes.join(", "));
+    };
+    try {
+      sample.call.streams = [{ id: "p1", streamId: sid, name: "Aria", width: 320, height: 180, fps: 30 }];
+      sample.call.screenUrl = "ws://127.0.0.1:1111";
+      refresh();
+      const preview = document.querySelector(".stream-preview-card canvas");
+      sockets[0].onmessage({ data: packet });
+      await painted(preview);
+      document.querySelector(".stream-watch-btn").click();
+      const tile = document.querySelector("#screen-grid canvas");
+      const preserved = tile === preview && tile.getContext("2d").getImageData(5, 5, 1, 1).data[0] > 220;
+      failDecoder(new Error("GPU reset"));
+      const requested = sent.some(e => e.action === "call_request_keyframe" && e.stream_id === sid);
+      tile.getContext("2d").clearRect(0, 0, 320, 180);
+      sockets[0].onmessage({ data: packet });
+      await painted(tile);
+      sockets[0].close();
+      checkScreenPlayback();
+      tile.getContext("2d").clearRect(0, 0, 320, 180);
+      sockets[1].onmessage({ data: packet });
+      await painted(tile);
+      sample.call.screenUrl = "ws://127.0.0.1:2222";
+      refresh();
+      sockets[2].onmessage({ data: packet });
+      await painted(document.querySelector("#screen-grid canvas"));
+      return { preserved, requested, modes };
+    } finally {
+      sample.call.streams = [];
+      sample.call.screenUrl = null;
+      refresh();
+      window.WebSocket = originalSocket;
+      window.VideoDecoder = originalDecoder;
+    }
+  });
+  assert.ok(playback.preserved && playback.requested);
+  assert.deepEqual(playback.modes.slice(0, 2), ["prefer-hardware", "prefer-software"]);
+  assert.deepEqual(errors, []);
+  console.log("OK: H.264 preview, watch, decoder fallback, socket recovery and URL change");
 
   await page.evaluate(() => {
     sample.shareSources = ["Game", "Window"].map((title, i) => ({

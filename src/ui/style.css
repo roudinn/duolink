@@ -1148,6 +1148,16 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   cursor: default;
   transition: background-color 140ms;
 }
+.screen-tile.is-reconnecting::after {
+  content: attr(data-status);
+  position: absolute;
+  pointer-events: none;
+  background: rgb(0 0 0 / .74);
+  color: var(--text);
+  border-radius: var(--pill);
+  padding: 8px 14px;
+  font-size: 13px;
+}
 .screen-tile:hover { background: rgb(255 255 255 / .025); }
 .screen-tile.is-zoomed { cursor: grab; }
 body.is-fs-panning .screen-tile { cursor: grabbing !important; }

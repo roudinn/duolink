@@ -694,6 +694,11 @@ impl PeerMesh {
         set
     }
 
+    pub fn voice_delivery(&self, peer: &[u8; 32]) -> Option<(u64, u64)> {
+        let path = self.shared.direct_conn(peer)?.stats().path;
+        Some((path.sent_packets, path.lost_packets))
+    }
+
     pub fn peer_rtt_ms(&self, peer: &[u8; 32]) -> Option<f64> {
         self.shared
             .peers
@@ -1589,7 +1594,10 @@ async fn register_and_pump(
             let s = s_uni.clone();
             let gop_counter = latest_gop.clone();
             tokio::spawn(async move {
-                let mut stream_gop: Option<u64> = None;
+                // Stream IDs follow send order. A stalled, older IDR may finish
+                // downloading after a newer one and must not supersede it.
+                let stream_gop = recv.id().index() + 1;
+                let mut synced = false;
                 loop {
                     let mut hdr = [0u8; 22];
                     if recv.read_exact(&mut hdr).await.is_err() || hdr[0] != TAG_VIDEO_STREAM {
@@ -1605,17 +1613,14 @@ async fn register_and_pump(
                         break;
                     };
                     if keyframe {
-                        let g = gop_counter.fetch_add(1, Ordering::AcqRel) + 1;
-                        stream_gop = Some(g);
-                    } else if stream_gop.is_none() {
-                        // Drop orphaned delta frames before an IDR on this stream.
-                        continue;
+                        gop_counter.fetch_max(stream_gop, Ordering::AcqRel);
+                        synced = true;
                     }
-                    if let Some(my_gop) = stream_gop
-                        && my_gop < gop_counter.load(Ordering::Acquire)
-                    {
-                        // A newer GOP has already started; drop superseded frames.
+                    if stream_gop < gop_counter.load(Ordering::Acquire) {
                         break;
+                    }
+                    if !synced {
+                        continue;
                     }
                     let sink = s
                         .video_sink
