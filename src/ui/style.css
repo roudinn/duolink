@@ -255,25 +255,33 @@ body.is-resizing-sidebar { cursor: col-resize !important; user-select: none !imp
 .chat-head-tools .btn.small { height: 28px; padding: 0 10px; font-size: 12.5px; }
 
 .call-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(168px, 232px));
+  display: flex;
+  flex-wrap: wrap;
   justify-content: center;
   align-content: center;
+  align-items: center;
   gap: 10px;
   width: 100%;
   max-height: 280px;
   overflow-y: auto;
   scrollbar-width: thin;
   scrollbar-color: #3f3f46 transparent;
-  padding: 2px 0;
+  padding: 4px 8px;
+}
+.call-grid.is-overflowing {
+  align-content: flex-start;
+  align-items: flex-start;
 }
 .call-card {
   position: relative;
+  container-type: inline-size;
   display: flex;
   align-items: center;
   justify-content: center;
   aspect-ratio: 16 / 9;
-  width: 100%;
+  width: var(--card-w, 224px);
+  max-width: 100%;
+  flex: 0 0 auto;
   padding: 0;
   border-radius: var(--r-md);
   background: var(--card-bg, var(--surface));
@@ -283,25 +291,31 @@ body.is-resizing-sidebar { cursor: col-resize !important; user-select: none !imp
   transition: border-color 150ms, background-color 260ms ease, filter 140ms, box-shadow 150ms, opacity 220ms;
 }
 .call-card:hover { filter: brightness(1.07); border-color: rgb(255 255 255 / .16); }
-.call-card .avatar { width: 72px; height: 72px; font-size: 26px; box-shadow: 0 3px 10px rgb(0 0 0 / .26); transition: box-shadow 130ms ease, transform 150ms var(--ease-out); }
+.call-card .avatar {
+  width: clamp(36px, 28cqi, 96px);
+  height: clamp(36px, 28cqi, 96px);
+  font-size: clamp(14px, 11cqi, 36px);
+  box-shadow: 0 3px 10px rgb(0 0 0 / .26);
+  transition: box-shadow 130ms ease, transform 150ms var(--ease-out);
+}
 .call-card.speaking { border-color: var(--online); box-shadow: inset 0 0 0 1px var(--online); }
 .call-card-caption {
   position: absolute;
-  left: 10px;
-  bottom: 8px;
+  left: clamp(6px, 3cqi, 12px);
+  bottom: clamp(6px, 2.8cqi, 10px);
   z-index: 2;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  max-width: calc(100% - 20px);
-  padding: 3px 9px;
+  max-width: calc(100% - clamp(12px, 6cqi, 24px));
+  padding: clamp(2px, 1.2cqi, 4px) clamp(6px, 2.8cqi, 10px);
   border-radius: 8px;
-  background: rgb(0 0 0 / .42);
+  background: rgb(0 0 0 / .46);
   backdrop-filter: blur(6px);
   pointer-events: none;
 }
-.call-card-caption b { font-size: 12.5px; font-weight: 600; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.call-card-caption small { font-size: 11px; color: rgb(255 255 255 / .78); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
+.call-card-caption b { font-size: clamp(11px, 4.4cqi, 13.5px); font-weight: 600; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.call-card-caption small { font-size: clamp(10px, 3.8cqi, 12px); color: rgb(255 255 255 / .78); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
 .call-card-caption small:not([hidden])::before { content: "· "; }
 
 .call-controls {
@@ -1049,11 +1063,14 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   gap: 10px;
   flex: none;
   min-height: 224px;
-  padding: 12px 14px 26px;
+  padding: 44px 14px 26px;
   overflow: hidden;
   border-bottom: 1px solid var(--sep);
   background: var(--inset);
   transition: padding-bottom 160ms var(--ease-out);
+}
+.call-stage.has-streams {
+  padding-top: 12px;
 }
 .call-stage.has-height { height: var(--stage-h); }
 .call-stage .call-strip-wrap {
@@ -1112,31 +1129,27 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
 }
 .stage-note .btn.small { height: 28px; padding: 0 12px; }
 
-/* Streams: one fills the stage, two or more share a grid */
+/* Streams: one fills the stage, two or more share a centered aspect-fitted flex grid */
 .screen-grid {
-  display: grid;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-content: center;
+  align-items: center;
   gap: 10px;
   flex: 1 1 0;
   min-height: 0;
   width: 100%;
   overflow: hidden;
-  grid-auto-rows: minmax(0, 1fr);
-  align-content: stretch;
-  justify-content: stretch;
-  place-items: center;
 }
-.screen-grid[data-count="1"] { grid-template-columns: minmax(0, 1fr); }
-.screen-grid[data-count="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.screen-grid[data-count="3"],
-.screen-grid[data-count="4"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.screen-grid[data-count="5"],
-.screen-grid[data-count="6"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
 .screen-tile {
   position: relative;
+  container-type: inline-size;
   display: flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 auto;
   min-width: 0;
   min-height: 0;
   max-width: 100%;
@@ -1147,6 +1160,13 @@ button:is([data-action="copy"], [data-action="copy_code"], #me-chip, #update-che
   overflow: hidden;
   cursor: default;
   transition: background-color 140ms;
+}
+@container (max-width: 380px) {
+  .screen-tile .screen-bar { gap: 4px; padding: 14px 6px 6px; }
+  .screen-tile .screen-label b { font-size: 11.5px; }
+  .screen-tile .tile-zoom-group { display: none; }
+  .screen-tile .tile-btn { width: 26px; height: 26px; }
+  .screen-tile .tile-btn svg { width: 15px; height: 15px; }
 }
 .screen-tile.is-reconnecting::after {
   content: attr(data-status);
@@ -1297,24 +1317,36 @@ body.is-fs-panning .screen-tile canvas {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 8px;
-  background: radial-gradient(circle, rgb(11 11 12 / .24), rgb(11 11 12 / .64));
+  padding: 28px 8px 8px;
+  background: radial-gradient(circle, rgb(11 11 12 / .22), rgb(11 11 12 / .66));
 }
 .stream-preview-meta {
   position: absolute;
-  left: 8px;
-  top: 8px;
-  right: 8px;
+  left: 0;
+  top: 0;
+  right: 0;
   display: flex;
   align-items: center;
   gap: 6px;
+  padding: 7px 9px 14px;
+  background: linear-gradient(to bottom, rgb(8 8 10 / .84) 0%, transparent 100%);
   min-width: 0;
+  pointer-events: none;
 }
+.stream-preview-ico {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--online);
+}
+.stream-preview-ico svg { width: 13px; height: 13px; }
 .stream-preview-name {
-  font-size: 12px;
+  font-size: clamp(10.5px, 4.2cqi, 12.5px);
   font-weight: 600;
   color: var(--text);
-  text-shadow: 0 1px 4px rgb(0 0 0 / .7);
+  text-shadow: 0 1px 4px rgb(0 0 0 / .75);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1330,8 +1362,16 @@ body.is-fs-panning .screen-tile canvas {
   color: var(--bg);
   font-size: 12.5px;
   font-weight: 700;
+  white-space: nowrap;
   box-shadow: 0 4px 16px rgb(0 0 0 / .5);
   transition: background-color 130ms, opacity 130ms, scale 120ms var(--ease-out);
+}
+@container (max-width: 220px) {
+  .stream-preview-scrim { padding: 24px 6px 6px; }
+  .stream-preview-meta { padding: 5px 7px 10px; gap: 4px; }
+  .stream-preview-actions { gap: 4px; }
+  .stream-watch-btn { height: 24px; padding: 0 9px; font-size: 11px; }
+  .stream-add-btn { height: 24px; padding: 0 8px; font-size: 11px; }
 }
 .call-card.stream-preview-card:hover .stream-watch-btn {
   background: #fff;
@@ -1340,13 +1380,13 @@ body.is-fs-panning .screen-tile canvas {
   scale: .97;
 }
 
-/* Discord-style floating overlay pill on top of participant tiles: takes 0px layout space
-   and appears smoothly only when hovering the participant strip (or controls when collapsed). */
+/* Discord-style floating overlay pill seated cleanly on the seam above the participant strip:
+   never covers the middle card's avatar or mute badge. */
 .strip-toggle {
   position: absolute;
   left: 50%;
-  top: 6px;
-  transform: translate(-50%, -2px) scale(.96);
+  top: -15px;
+  transform: translate(-50%, 2px) scale(.96);
   z-index: 12;
   display: inline-flex;
   align-items: center;
@@ -1431,8 +1471,11 @@ body.is-fs-panning .screen-tile canvas {
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-  padding: 2px 4px;
+  padding: 4px 8px;
   transition: max-height 220ms var(--ease-out), opacity 180ms ease, transform 220ms var(--ease-out), padding 220ms var(--ease-out);
+}
+.call-stage.has-streams .call-grid.is-strip-overflow {
+  justify-content: flex-start;
 }
 .call-stage.has-streams .call-strip-wrap.is-collapsed .call-grid {
   max-height: 0;
@@ -1446,17 +1489,18 @@ body.is-fs-panning .screen-tile canvas {
 .call-stage.has-streams .call-grid::-webkit-scrollbar { display: none; }
 .call-stage.has-streams .call-card {
   flex: 0 0 auto;
-  width: 156px;
+  width: 164px;
   aspect-ratio: 16 / 9;
   padding: 0;
   border-radius: 12px;
 }
 .call-stage.has-streams .call-card.stream-preview-card { padding: 0; }
-.call-stage.has-streams .call-card .avatar { width: 46px; height: 46px; font-size: 18px; }
+.call-stage.has-streams .call-card .avatar { width: 44px; height: 44px; font-size: 17px; }
 .call-stage.has-streams .call-card-caption { left: 6px; bottom: 6px; max-width: calc(100% - 12px); padding: 2px 7px; border-radius: 6px; }
 .call-stage.has-streams .call-card-caption b { font-size: 11px; }
 .call-stage.has-streams .call-card-caption small { display: none; }
-.call-stage.has-streams .stream-watch-btn { height: 24px; padding: 0 10px; font-size: 11.5px; }
+.call-stage.has-streams .stream-watch-btn { height: 24px; padding: 0 9px; font-size: 11px; }
+.call-stage.has-streams .stream-add-btn { height: 24px; padding: 0 8px; font-size: 11px; }
 .call-stage.has-streams .call-controls-pill { padding: 5px; }
 .call-stage.has-streams .call-controls-pill .round { width: 40px; height: 40px; }
 .call-stage.has-streams .call-hangup-btn { width: 52px; height: 52px; }
@@ -1477,28 +1521,11 @@ body.is-fs-panning .screen-tile canvas {
   padding-bottom: 16px;
 }
 .chat-view.is-chat-hidden .call-stage:not(.has-streams) .call-grid {
-  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), min(460px, calc(50% - 8px))));
-  gap: 14px;
-  padding: 6px 8px;
-}
-.chat-view.is-chat-hidden .call-stage:not(.has-streams) .call-grid:has(> .call-card:only-child) {
-  grid-template-columns: minmax(280px, min(560px, 82%));
+  gap: 12px;
+  padding: 6px 10px;
 }
 .chat-view.is-chat-hidden .call-stage:not(.has-streams) .call-card {
   border-radius: var(--r-lg);
-}
-.chat-view.is-chat-hidden .call-stage:not(.has-streams) .call-card .avatar {
-  width: 92px;
-  height: 92px;
-  font-size: 34px;
-}
-.chat-view.is-chat-hidden .call-stage:not(.has-streams) .call-card-caption {
-  left: 12px;
-  bottom: 10px;
-  padding: 4px 10px;
-}
-.chat-view.is-chat-hidden .call-stage:not(.has-streams) .call-card-caption b {
-  font-size: 13.5px;
 }
 #call-toggle-chat.has-unread::after {
   content: "";
@@ -1721,14 +1748,10 @@ body.is-stage-fullscreen .stage-corner-tl-group { display: none !important; }
   .msg-body { font-size: 16px; line-height: 1.5; }
   .composer { padding: 10px 14px; margin: 12px 18px 16px; }
   .composer input { font-size: 15.5px; }
-  .call-grid { grid-template-columns: repeat(auto-fit, minmax(210px, 286px)); gap: 12px; }
-  .call-card .avatar { width: 84px; height: 84px; font-size: 30px; }
-  .chat-view.is-chat-hidden .call-stage:not(.has-streams) .call-grid { grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), min(520px, calc(50% - 10px)))); gap: 16px; }
-  .chat-view.is-chat-hidden .call-stage:not(.has-streams) .call-card .avatar { width: 100px; height: 100px; font-size: 36px; }
-  .call-card-caption b { font-size: 13px; }
-  .call-card-caption small { font-size: 11.5px; }
+  .call-grid { gap: 12px; }
+  .chat-view.is-chat-hidden .call-stage:not(.has-streams) .call-grid { gap: 14px; }
   .call-stage.has-streams .call-card { width: 172px; }
-  .call-stage.has-streams .call-card .avatar { width: 50px; height: 50px; font-size: 19px; }
+  .call-stage.has-streams .call-card .avatar { width: 48px; height: 48px; font-size: 18px; }
   .call-controls { gap: 6px; }
   .call-controls-pill { padding: 5px; gap: 7px; }
   .call-controls-pill .round { width: 46px; height: 46px; }
@@ -1768,15 +1791,11 @@ body.is-stage-fullscreen .stage-corner-tl-group { display: none !important; }
   .msg-body { font-size: 17px; line-height: 1.52; }
   .composer { padding: 12px 16px; margin: 14px 22px 18px; }
   .composer input { font-size: 16.5px; }
-  .call-grid { grid-template-columns: repeat(auto-fit, minmax(236px, 326px)); gap: 14px; }
+  .call-grid { gap: 14px; }
   .call-card { border-radius: var(--r-lg); }
-  .chat-view.is-chat-hidden .call-stage:not(.has-streams) .call-grid { grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), min(600px, calc(50% - 10px)))); gap: 18px; }
-  .chat-view.is-chat-hidden .call-stage:not(.has-streams) .call-card .avatar { width: 112px; height: 112px; font-size: 40px; }
-  .call-card .avatar { width: 92px; height: 92px; font-size: 32px; }
-  .call-card-caption b { font-size: 13.5px; }
-  .call-card-caption small { font-size: 12px; }
-  .call-stage.has-streams .call-card { width: 188px; }
-  .call-stage.has-streams .call-card .avatar { width: 54px; height: 54px; font-size: 20px; }
+  .chat-view.is-chat-hidden .call-stage:not(.has-streams) .call-grid { gap: 16px; }
+  .call-stage.has-streams .call-card { width: 184px; }
+  .call-stage.has-streams .call-card .avatar { width: 52px; height: 52px; font-size: 19px; }
   .call-controls { gap: 7px; }
   .call-controls-pill { padding: 5px; gap: 8px; }
   .call-controls-pill .round { width: 52px; height: 52px; }
@@ -3132,6 +3151,25 @@ dialog.quick-switcher {
 .voice-occ-flags svg { width: 13px; height: 13px; }
 .voice-occ-flags .is-live { color: var(--online); }
 .voice-occ-flags .is-muted { color: var(--danger); }
+.voice-occ-live-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--online);
+  cursor: pointer;
+  transition: background 120ms ease, transform 120ms ease;
+}
+.voice-occ-live-btn:hover {
+  background: rgb(52 211 153 / .18);
+  transform: scale(1.08);
+}
+.voice-occ-live-btn:active { transform: scale(.96); }
 
 /* Chat header channel icon */
 .chat-channel-icon {
@@ -3243,13 +3281,7 @@ dialog.quick-switcher {
   animation: drawerSlideIn 280ms var(--ease-fluid);
 }
 .chat-body-split:has(> .voice-drawer:not([hidden])) .call-stage:not(.has-streams) .call-grid {
-  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), min(320px, calc(50% - 8px))));
-  gap: 12px;
-}
-.chat-body-split:has(> .voice-drawer:not([hidden])) .call-stage:not(.has-streams) .call-card .avatar {
-  width: 72px;
-  height: 72px;
-  font-size: 26px;
+  gap: 10px;
 }
 @keyframes drawerSlideIn {
   from { opacity: 0; transform: translateX(18px); }
@@ -3350,18 +3382,21 @@ dialog.quick-switcher {
 
 .stream-preview-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
   gap: 6px;
 }
 .stream-add-btn {
-  height: 32px;
+  height: 30px;
   padding: 0 11px;
   border: 1px solid rgb(255 255 255 / .24);
   border-radius: var(--pill);
   background: rgb(17 17 19 / .78);
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   backdrop-filter: blur(8px);
   transition: background-color 120ms ease, border-color 120ms ease, transform 100ms ease;
 }

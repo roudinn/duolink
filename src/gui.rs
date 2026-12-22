@@ -526,6 +526,64 @@ struct ServerView {
     members: Vec<ServerMemberView>,
 }
 
+#[derive(Default)]
+struct CallSeqTracker {
+    leave: HashMap<[u8; 32], u64>,
+    vp: HashMap<[u8; 32], u64>,
+    state: HashMap<[u8; 32], u64>,
+}
+
+impl CallSeqTracker {
+    /// Rejects stale `CallJoin` packets sent before an already-processed `CallLeave`,
+    /// without ever dropping a valid `CallJoin` just because `VoicePresence` (`seq + 1`)
+    /// arrived a few milliseconds earlier over a faster transport.
+    fn accept_join(&self, from: [u8; 32], seq: u64) -> bool {
+        seq == 0 || !self.leave.get(&from).is_some_and(|&leave| seq <= leave)
+    }
+
+    fn accept_leave(&mut self, from: [u8; 32], seq: u64) -> bool {
+        if seq == 0 {
+            return true;
+        }
+        if self.leave.get(&from).is_some_and(|&prev| seq <= prev) {
+            return false;
+        }
+        self.leave.insert(from, seq);
+        true
+    }
+
+    fn accept_state(&mut self, from: [u8; 32], seq: u64) -> bool {
+        if seq == 0 {
+            return true;
+        }
+        if self.leave.get(&from).is_some_and(|&leave| seq <= leave)
+            || self.state.get(&from).is_some_and(|&prev| seq <= prev)
+        {
+            return false;
+        }
+        self.state.insert(from, seq);
+        true
+    }
+
+    fn accept_voice_presence(&mut self, from: [u8; 32], seq: u64, is_leave: bool) -> bool {
+        if seq == 0 {
+            return true;
+        }
+        if self.vp.get(&from).is_some_and(|&prev| seq <= prev) {
+            return false;
+        }
+        if !is_leave && self.leave.get(&from).is_some_and(|&leave| seq <= leave) {
+            return false;
+        }
+        self.vp.insert(from, seq);
+        if is_leave {
+            let entry = self.leave.entry(from).or_insert(0);
+            *entry = (*entry).max(seq);
+        }
+        true
+    }
+}
+
 #[derive(Clone)]
 struct VoicePresenceEntry {
     channel_id: String,
@@ -534,6 +592,56 @@ struct VoicePresenceEntry {
     sharing: bool,
     joined_at: u64,
     expires_at: Instant,
+}
+
+/// Normalizes an incoming `VoicePresence` timestamp into local Unix seconds.
+///
+/// - Prefers monotonic `elapsed_secs` (immune to peer clock / timezone skew).
+/// - For legacy clients (`elapsed_secs == None`), clamps future or >3h stale timestamps
+///   (clock skew or sleep/tray zombies) to `now`.
+/// - When we are already in the same voice channel for >20 s and this peer was not
+///   previously present, prevents a newly appearing peer from jumping our running timer
+///   backwards earlier than `our_joined_at`.
+fn resolve_voice_joined_at(
+    now: u64,
+    remote_joined_at: u64,
+    elapsed_secs: Option<u64>,
+    existing_joined_at: Option<u64>,
+    in_same_channel_for_secs: Option<(u64, u64)>,
+) -> u64 {
+    const MAX_ELAPSED: u64 = 24 * 3600;
+    const MAX_LEGACY_AGE: u64 = 3 * 3600;
+
+    let candidate = if let Some(elapsed) = elapsed_secs {
+        let computed = now.saturating_sub(elapsed.min(MAX_ELAPSED));
+        if let Some(prev) = existing_joined_at
+            && prev.abs_diff(computed) <= 4
+        {
+            prev
+        } else {
+            computed
+        }
+    } else if let Some(prev) = existing_joined_at {
+        prev
+    } else if remote_joined_at == 0
+        || remote_joined_at > now.saturating_add(5)
+        || now.saturating_sub(remote_joined_at) > MAX_LEGACY_AGE
+    {
+        now
+    } else {
+        remote_joined_at
+    };
+
+    if existing_joined_at.is_none()
+        && let Some((our_joined_at, our_elapsed)) = in_same_channel_for_secs
+        && our_elapsed > 20
+        && our_joined_at > 0
+        && candidate < our_joined_at
+    {
+        return now;
+    }
+
+    candidate
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -753,6 +861,7 @@ struct CallView {
     self_speaking: bool,
     outgoing_ringing: bool,
     avg_rtt_ms: Option<f64>,
+    connection_state: &'static str,
     lobby: Option<CallLobbyView>,
     participants: Vec<CallParticipantView>,
 }
@@ -1106,6 +1215,7 @@ enum Job {
     OutboxDelivered { key: [u8; 32], delivered: bool },
     ShareSources { seq: u64, sources: Vec<ShareSource>, thumbs: HashMap<String, Vec<u8>> },
     ServerCloudFetched { server_id: String, events: Vec<(u64, ServerCloudEvent)> },
+    CloudInboxFetched { events: Vec<Incoming> },
 }
 
 #[derive(Serialize)]
@@ -1210,6 +1320,22 @@ struct App {
     last_voice_presence_hb: Instant,
     #[serde(skip)]
     voice_joined_at: u64,
+    #[serde(skip)]
+    last_sleep_clocks: (u64, u64),
+    #[serde(skip)]
+    last_call_poll: Option<Instant>,
+    #[serde(skip)]
+    call_event_seq: u64,
+    #[serde(skip)]
+    call_seq: CallSeqTracker,
+    #[serde(skip)]
+    last_voice_sync_req: HashMap<String, Instant>,
+    #[serde(skip)]
+    last_voice_sync_reply: HashMap<(String, [u8; 32]), Instant>,
+    #[serde(skip)]
+    recent_call_leaves: HashMap<(String, [u8; 32]), Instant>,
+    #[serde(skip)]
+    last_leave_reply: HashMap<(String, [u8; 32]), Instant>,
     #[serde(skip)]
     last_server_knock_sweep: Instant,
     #[serde(skip)]
@@ -1403,6 +1529,14 @@ impl App {
             voice_presence: HashMap::new(),
             last_voice_presence_hb: Instant::now() - Duration::from_secs(60),
             voice_joined_at: 0,
+            last_sleep_clocks: crate::platform::system_sleep_clocks_ms(),
+            last_call_poll: None,
+            call_event_seq: friends::now().saturating_mul(1000),
+            call_seq: CallSeqTracker::default(),
+            last_voice_sync_req: HashMap::new(),
+            last_voice_sync_reply: HashMap::new(),
+            recent_call_leaves: HashMap::new(),
+            last_leave_reply: HashMap::new(),
             last_server_knock_sweep: Instant::now() - Duration::from_secs(60),
             last_cloud_sync: HashMap::new(),
             pending_voice_join: None,
@@ -1553,7 +1687,8 @@ impl App {
                 }
             }
             mesh.set_allowed_peers(allowed);
-            // Build candidate 1-hop E2E relay helpers from shared groups, servers, and active calls.
+            // Build candidate 1-hop E2E relay helpers: prioritize active call participants FIRST
+            // so relayed video/voice picks a live mutual peer in the same voice channel.
             let mut helpers: HashMap<[u8; 32], Vec<[u8; 32]>> = HashMap::new();
             let mut link_cluster = |keys: &[[u8; 32]]| {
                 for &a in keys {
@@ -1568,12 +1703,6 @@ impl App {
                     }
                 }
             };
-            for g in &groups_now {
-                link_cluster(&g.member_keys());
-            }
-            for s in &servers_now {
-                link_cluster(&s.member_keys());
-            }
             if let Some(call) = &self.active_call {
                 let mut participants: Vec<[u8; 32]> = call.peers.keys().copied().collect();
                 for &r in &call.ringing_peers {
@@ -1582,6 +1711,12 @@ impl App {
                     }
                 }
                 link_cluster(&participants);
+            }
+            for g in &groups_now {
+                link_cluster(&g.member_keys());
+            }
+            for s in &servers_now {
+                link_cluster(&s.member_keys());
             }
             mesh.set_relay_helpers(helpers);
 
@@ -1695,8 +1830,15 @@ impl App {
                         total_unread = total_unread.saturating_add(unread);
                         let in_call = active_call_chat == Some(cid.as_str());
                         let mut occupants = Vec::new();
+                        let mut confirmed_started_at: Option<u64> = None;
                         if ch.kind == "voice" {
                             if in_call && let Some(call) = &self.active_call {
+                                if self.voice_joined_at > 0 {
+                                    confirmed_started_at = Some(
+                                        confirmed_started_at
+                                            .map_or(self.voice_joined_at, |t| t.min(self.voice_joined_at)),
+                                    );
+                                }
                                 occupants.push(VoiceOccupantView {
                                     id: my_id.clone(),
                                     name: self.identity.name.clone(),
@@ -1718,6 +1860,12 @@ impl App {
                                         .get(&(s.id.clone(), *pk))
                                         .filter(|vp| vp.channel_id == ch.id)
                                         .map_or(self.voice_joined_at, |vp| vp.joined_at);
+                                    if joined_at > 0 {
+                                        confirmed_started_at = Some(
+                                            confirmed_started_at
+                                                .map_or(joined_at, |t| t.min(joined_at)),
+                                        );
+                                    }
                                     occupants.push(VoiceOccupantView {
                                         id: friends::short_id(pk),
                                         name: self.peer_name(pk),
@@ -1753,11 +1901,15 @@ impl App {
                             });
                             voice_count = voice_count.saturating_add(occupants.len());
                         }
-                        let started_at = occupants
-                            .iter()
-                            .map(|o| o.joined_at)
-                            .filter(|&t| t > 0)
-                            .min();
+                        let started_at = if in_call {
+                            confirmed_started_at
+                        } else {
+                            occupants
+                                .iter()
+                                .map(|o| o.joined_at)
+                                .filter(|&t| t > 0)
+                                .min()
+                        };
                         ServerChannelView {
                             id: ch.id.clone(),
                             chat_id: cid,
@@ -1940,8 +2092,26 @@ impl App {
             .collect();
         streams.sort_by(|a, b| a.is_self.cmp(&b.is_self).then_with(|| a.name.cmp(&b.name)));
 
+        let any_direct = self
+            .mesh
+            .as_ref()
+            .is_some_and(|m| call.peers.keys().any(|k| m.is_direct(k)));
         let rtts: Vec<f64> = participants.iter().filter_map(|p| p.rtt_ms).collect();
-        let avg_rtt_ms = (!rtts.is_empty()).then(|| rtts.iter().sum::<f64>() / rtts.len() as f64);
+        let cloud_rtt = self.mesh.as_ref().and_then(|m| m.cloud_rtt_ms());
+        let (avg_rtt_ms, connection_state) = if !rtts.is_empty() {
+            let avg = rtts.iter().sum::<f64>() / rtts.len() as f64;
+            (Some(avg), if any_direct { "direct" } else { "relay" })
+        } else if !call.peers.is_empty() {
+            (cloud_rtt, if any_direct { "direct" } else { "relay" })
+        } else if call.chat_id.starts_with("srv:") {
+            let ready = self
+                .mesh
+                .as_ref()
+                .is_some_and(|m| m.is_cloud_connected() || !m.online_peers().is_empty());
+            (cloud_rtt, if ready { "ready" } else { "connecting" })
+        } else {
+            (None, "connecting")
+        };
 
         // Mirror live speaking state into the active server voice channel's occupant list.
         if let Some((sid, ch_id)) = parse_server_chat_id(&call.chat_id)
@@ -1999,6 +2169,7 @@ impl App {
             self_speaking,
             outgoing_ringing,
             avg_rtt_ms,
+            connection_state,
             lobby,
             participants,
         });
@@ -2032,6 +2203,13 @@ impl App {
             .servers()
             .iter()
             .any(|s| s.member_keys().contains(key))
+    }
+
+    fn is_group_peer(&self, key: &[u8; 32]) -> bool {
+        self.chat
+            .groups()
+            .iter()
+            .any(|g| g.member_keys().contains(key))
     }
 
     fn server_member(&self, server_id: &str, key: &[u8; 32]) -> bool {
@@ -2129,6 +2307,38 @@ impl App {
             if let Ok(events) = friends::fetch_server_events(&key) {
                 let _ = tx.send(Job::ServerCloudFetched { server_id, events });
                 wake();
+            }
+        });
+    }
+
+    /// Catches up any DMs, friend requests, invites, or knocks stored in DuoLink Cloud D1
+    /// while offline or while Cloud WSS was reconnecting. Marks events older than 45 s as
+    /// `stale` so backlog knocks never trigger phantom calls while messages/invites always land.
+    fn fetch_cloud_inbox(&self) {
+        let Some(cloud) = crate::infra::cloud_url() else {
+            return;
+        };
+        let topic = friends::inbox_topic(&self.identity.public);
+        let tx = self.jobs.0.clone();
+        let wake = self.wake.clone();
+        thread::spawn(move || {
+            if let Ok(raw) = crate::infra::history_custom(&cloud, &topic, "8") {
+                let now_s = friends::now();
+                let latest_t = raw.iter().map(|e| e.time).max().unwrap_or(0);
+                let ref_now = now_s.max(latest_t);
+                let events: Vec<Incoming> = raw
+                    .into_iter()
+                    .filter(|e| e.topic == topic && !e.message.is_empty())
+                    .map(|e| Incoming {
+                        time: e.time,
+                        text: e.message,
+                        stale: e.time > 0 && ref_now.saturating_sub(e.time) > 45,
+                    })
+                    .collect();
+                if !events.is_empty() {
+                    let _ = tx.send(Job::CloudInboxFetched { events });
+                    wake();
+                }
             }
         });
     }
@@ -2284,10 +2494,22 @@ impl App {
         }
         if srv_dirty {
             let _ = self.chat.upsert_server(&srv);
+            // Refresh allowed peers & relay helpers right away so newly discovered
+            // server members' packets (VoicePresence / CallJoin) are accepted immediately.
+            self.sync();
             for peer in srv.member_keys() {
                 if peer != self.identity.public {
                     self.knock_peer(peer, None, None);
                 }
+            }
+            self.request_server_voice_sync(server_id, true);
+            if self
+                .active_call
+                .as_ref()
+                .and_then(|c| parse_server_chat_id(&c.chat_id))
+                .is_some_and(|(sid, _)| sid == server_id)
+            {
+                self.broadcast_voice_presence();
             }
             changed = true;
         }
@@ -2313,24 +2535,117 @@ impl App {
         changed
     }
 
-    fn broadcast_voice_presence(&self) {
+    fn next_call_seq(&mut self) -> u64 {
+        self.call_event_seq = self.call_event_seq.saturating_add(1);
+        self.call_event_seq
+    }
+
+    fn send_voice_presence_to(&mut self, server_id: &str, peer: [u8; 32]) {
+        if peer == self.identity.public {
+            return;
+        }
+        let active_in_srv = self.active_call.as_ref().and_then(|call| {
+            parse_server_chat_id(&call.chat_id)
+                .filter(|(sid, _)| *sid == server_id)
+                .map(|(_, cid)| {
+                    (
+                        cid.to_owned(),
+                        call.sharer.is_some(),
+                        call.started_at.elapsed().as_secs(),
+                    )
+                })
+        });
+        let seq = self.next_call_seq();
         let Some(mesh) = &self.mesh else { return };
+        let pkt = match active_in_srv {
+            Some((ch_id, sharing, elapsed_secs)) => MeshPacket::VoicePresence {
+                server_id: server_id.to_owned(),
+                channel_id: Some(ch_id),
+                muted: self.voice_controls.muted,
+                deafened: self.voice_controls.deafened,
+                sharing,
+                joined_at: self.voice_joined_at,
+                seq,
+                elapsed_secs: Some(elapsed_secs),
+            },
+            None => MeshPacket::VoicePresence {
+                server_id: server_id.to_owned(),
+                channel_id: None,
+                muted: false,
+                deafened: false,
+                sharing: false,
+                joined_at: 0,
+                seq,
+                elapsed_secs: None,
+            },
+        };
+        mesh.send_packet(peer, pkt);
+    }
+
+    fn request_server_voice_sync(&mut self, server_id: &str, force: bool) {
+        if !force
+            && self
+                .last_voice_sync_req
+                .get(server_id)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        let Some(server) = self.chat.server(server_id) else {
+            return;
+        };
+        let members = server.member_keys();
+        self.last_voice_sync_req.insert(server_id.to_owned(), Instant::now());
+        let Some(mesh) = &self.mesh else { return };
+        let pkt = MeshPacket::VoiceSyncReq {
+            server_id: server_id.to_owned(),
+        };
+        for peer in members {
+            if peer != self.identity.public {
+                mesh.send_packet(peer, pkt.clone());
+            }
+        }
+    }
+
+    fn request_all_voice_sync(&mut self, force: bool) {
+        let server_ids: Vec<String> = self.chat.servers().into_iter().map(|s| s.id).collect();
+        for sid in server_ids {
+            self.request_server_voice_sync(&sid, force);
+        }
+    }
+
+    fn recently_left_call(&self, call_id: &str, peer: &[u8; 32]) -> bool {
+        self.recent_call_leaves
+            .get(&(call_id.to_owned(), *peer))
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(8))
+    }
+
+    fn broadcast_voice_presence(&mut self) {
         let Some(call) = &self.active_call else { return };
         let Some((sid, cid)) = parse_server_chat_id(&call.chat_id) else {
             return;
         };
-        let Some(server) = self.chat.server(sid) else {
+        let sid = sid.to_owned();
+        let cid = cid.to_owned();
+        let sharing = call.sharer.is_some();
+        let elapsed_secs = call.started_at.elapsed().as_secs();
+        let Some(server) = self.chat.server(&sid) else {
             return;
         };
+        let members = server.member_keys();
+        let seq = self.next_call_seq();
+        let Some(mesh) = &self.mesh else { return };
         let pkt = MeshPacket::VoicePresence {
-            server_id: sid.to_owned(),
-            channel_id: Some(cid.to_owned()),
+            server_id: sid,
+            channel_id: Some(cid),
             muted: self.voice_controls.muted,
             deafened: self.voice_controls.deafened,
-            sharing: call.sharer.is_some(),
+            sharing,
             joined_at: self.voice_joined_at,
+            seq,
+            elapsed_secs: Some(elapsed_secs),
         };
-        for peer in server.member_keys() {
+        for peer in members {
             if peer != self.identity.public {
                 mesh.send_packet(peer, pkt.clone());
             }
@@ -2533,17 +2848,20 @@ impl App {
         self.declined_calls.remove(&chat_id);
         let is_voice_channel = chat_id.starts_with("srv:");
         let recipients = self.chat_recipients(&chat_id);
+        let join_seq = self.next_call_seq();
         for &peer in &recipients {
             let direct = mesh.is_direct(&peer);
-            if mesh.is_online(&peer) || is_voice_channel {
-                mesh.send_packet(
-                    peer,
-                    MeshPacket::CallJoin {
-                        call_id: call_id.clone(),
-                        chat_id: chat_id.clone(),
-                    },
-                );
-            }
+            // ALWAYS deliver CallJoin immediately over our 3-tier hybrid mesh
+            // (Direct QUIC -> 1-hop Peer Relay -> 50ms Cloud WSS) so no peer ever misses
+            // an incoming call just because they weren't yet marked `is_online`.
+            mesh.send_packet(
+                peer,
+                MeshPacket::CallJoin {
+                    call_id: call_id.clone(),
+                    chat_id: chat_id.clone(),
+                    seq: join_seq,
+                },
+            );
             if !direct {
                 if is_voice_channel {
                     // Server voice channel: never ring offline members (call_id = None),
@@ -2591,6 +2909,7 @@ impl App {
         let now = Instant::now();
         self.voice_joined_at = friends::now();
         self.last_voice_presence_hb = now;
+        self.last_call_poll = Some(now);
         self.has_camera = crate::screenshare::has_camera();
         self.active_call = Some(ActiveCall {
             call_id,
@@ -2614,6 +2933,14 @@ impl App {
         });
         if is_voice_channel {
             self.broadcast_voice_presence();
+            if let Some((sid, _)) = self
+                .active_call
+                .as_ref()
+                .and_then(|c| parse_server_chat_id(&c.chat_id))
+                .map(|(s, c)| (s.to_owned(), c.to_owned()))
+            {
+                self.request_server_voice_sync(&sid, true);
+            }
         }
         self.sync();
         Ok(())
@@ -2716,16 +3043,30 @@ impl App {
     fn stop_active_call(&mut self) {
         self.hotkey_shared.in_call.store(false, Ordering::Relaxed);
         if let Some(call) = self.active_call.take() {
+            let leave_seq = self.next_call_seq();
             if let Some(mesh) = &self.mesh {
                 mesh.set_voice_sink(None);
                 mesh.set_video_sink(None);
-                // Tell everyone we are leaving: peers who already joined and
-                // those still ringing (otherwise their banner and ringtone
-                // keep going for the full timeout with nobody on the line).
-                for peer in call.peers.keys().chain(call.ringing_peers.iter()) {
+                // Tell everyone we are leaving: all chat/channel recipients, peers who joined,
+                // those still ringing, and any voice-channel occupants who may have seen our CallJoin.
+                let mut leave_targets: HashSet<[u8; 32]> = call
+                    .peers
+                    .keys()
+                    .copied()
+                    .chain(call.ringing_peers.iter().copied())
+                    .chain(self.chat_recipients(&call.chat_id))
+                    .collect();
+                if let Some((sid, cid)) = parse_server_chat_id(&call.chat_id) {
+                    for ((vp_sid, pk), vp) in &self.voice_presence {
+                        if vp_sid == sid && vp.channel_id == cid {
+                            leave_targets.insert(*pk);
+                        }
+                    }
+                }
+                for peer in leave_targets {
                     if call.hosting_lobby {
                         mesh.send_packet(
-                            *peer,
+                            peer,
                             MeshPacket::LobbyAnnounce {
                                 call_id: call.call_id.clone(),
                                 chat_id: call.chat_id.clone(),
@@ -2735,9 +3076,10 @@ impl App {
                         );
                     }
                     mesh.send_packet(
-                        *peer,
+                        peer,
                         MeshPacket::CallLeave {
                             call_id: call.call_id.clone(),
+                            seq: leave_seq,
                         },
                     );
                 }
@@ -2751,9 +3093,13 @@ impl App {
                         deafened: false,
                         sharing: false,
                         joined_at: 0,
+                        seq: leave_seq,
+                        elapsed_secs: None,
                     };
+                    // Broadcast leave to ALL server members (including Cloud-relayed members),
+                    // matching `broadcast_voice_presence`, so nobody sees us as a 25s ghost.
                     for peer in server.member_keys() {
-                        if peer != self.identity.public && mesh.is_online(&peer) {
+                        if peer != self.identity.public {
                             mesh.send_packet(peer, pkt.clone());
                         }
                     }
@@ -2765,6 +3111,7 @@ impl App {
             drop(call);
         }
         self.voice_joined_at = 0;
+        self.last_call_poll = None;
         self.call = None;
     }
 
@@ -2953,7 +3300,7 @@ impl App {
     ) -> Result<()> {
         let known = self.book.find(&from).cloned();
         let is_friend = known.as_ref().is_some_and(|f| f.status == Status::Friend);
-        let is_known_peer = is_friend || self.is_server_peer(&from);
+        let is_known_peer = is_friend || self.is_server_peer(&from) || self.is_group_peer(&from);
         match message {
             Message::FriendRequest { name } => match known.map(|f| f.status) {
                 Some(Status::Friend) | Some(Status::Outgoing) => {
@@ -3386,8 +3733,10 @@ impl App {
                     mesh.connect(from, addrs, cert_fp);
                 }
                 let is_call_knock = call_id.is_some();
-                let peer_online = self.mesh.as_ref().is_some_and(|m| m.is_online(&from));
-                if !peer_online {
+                // Check `is_direct` (NOT `is_online`): relayed peers MUST still exchange
+                // fresh UDP candidates so simultaneous NAT hole-punching upgrades to direct P2P!
+                let peer_direct = self.mesh.as_ref().is_some_and(|m| m.is_direct(&from));
+                if !peer_direct {
                     if is_call_knock {
                         // Answer call knocks immediately with our own UDP candidates so
                         // simultaneous NAT hole-punching succeeds on the first try.
@@ -3414,18 +3763,23 @@ impl App {
                     if cid.starts_with("srv:") {
                         return Ok(());
                     }
-                    if let Some(call) = self.active_call.as_ref()
-                        && (call.call_id == incoming_call_id || call.chat_id == cid)
+                    if let Some((c_id, c_chat)) = self
+                        .active_call
+                        .as_ref()
+                        .filter(|c| c.call_id == incoming_call_id || c.chat_id == cid)
+                        .map(|c| (c.call_id.clone(), c.chat_id.clone()))
                     {
-                        // We are already in this call: if QUIC is already up, nudge CallJoin.
+                        // We are already in this call: if QUIC/relay is up, nudge CallJoin.
+                        let seq = self.next_call_seq();
                         if let Some(mesh) = &self.mesh
                             && mesh.is_online(&from)
                         {
                             mesh.send_packet(
                                 from,
                                 MeshPacket::CallJoin {
-                                    call_id: call.call_id.clone(),
-                                    chat_id: call.chat_id.clone(),
+                                    call_id: c_id,
+                                    chat_id: c_chat,
+                                    seq,
                                 },
                             );
                         }
@@ -3467,13 +3821,17 @@ impl App {
                         self.incoming_call = Some(IncomingCallView {
                             chat_id: cid,
                             from_name: who.clone(),
-                            title,
+                            title: title.clone(),
                             at: now,
                             call_id: incoming_call_id,
                             expires_at: Instant::now() + Duration::from_secs(35),
                         });
+                        self.maybe_notify(&who, &format!("Входящий звонок ({title})"), true);
                         if !self.dnd {
                             self.attention = true;
+                            if !self.ui_visible() && self.sounds {
+                                crate::audio::play_chime();
+                            }
                         }
                         toast(view, &format!("{who} зовёт в звонок"))?;
                     }
@@ -3528,12 +3886,12 @@ impl App {
         }
     }
 
-    fn maybe_notify(&mut self, title: &str, body: &str) {
+    fn maybe_notify(&mut self, title: &str, body: &str, urgent: bool) {
         if self.window_focused || self.dnd {
             return;
         }
         self.flash_taskbar = true;
-        if self.last_notify_at.elapsed() >= Duration::from_secs(2) {
+        if urgent || self.last_notify_at.elapsed() >= Duration::from_secs(2) {
             self.last_notify_at = Instant::now();
             notify_windows(title, body);
         }
@@ -3565,7 +3923,7 @@ impl App {
                         }
                     })
                     .unwrap_or_else(|| "Новое сообщение".into());
-                self.maybe_notify(&title, &body);
+                self.maybe_notify(&title, &body, false);
             }
         }
     }
@@ -3964,7 +4322,7 @@ impl App {
                     };
                     let _ = self.chat.insert_message(&msg);
                     let recipients = self.chat_recipients(&chat_id);
-                    let mut any_server_offline = false;
+                    let is_server_msg = parse_server_chat_id(&chat_id).is_some();
                     for peer in recipients {
                         let direct = self.mesh.as_ref().is_some_and(|m| m.is_direct(&peer));
                         if let Some(m) = &self.mesh {
@@ -3979,36 +4337,37 @@ impl App {
                                 },
                             );
                         }
-                        // Always persist to D1 mailbox / server cloud whenever there is no confirmed
-                        // direct QUIC link, so offline peers NEVER lose messages even if Cloud WS is open.
+                        // Always persist DM/group messages to D1 mailbox whenever there is no
+                        // confirmed direct QUIC link, so offline peers NEVER lose messages.
                         if !direct {
-                            if parse_server_chat_id(&chat_id).is_some() {
-                                any_server_offline = true;
-                            } else if let Some(gid) = chat_id.strip_prefix("grp:") {
-                                self.tell(
-                                    &peer,
-                                    &Message::GroupMsg {
-                                        group_id: gid.to_owned(),
-                                        id: id.clone(),
-                                        body: body.clone(),
-                                        at: ts,
-                                    },
-                                );
-                            } else {
-                                self.tell(
-                                    &peer,
-                                    &Message::Chat {
-                                        id: id.clone(),
-                                        body: body.clone(),
-                                        at: ts,
-                                    },
-                                );
+                            if !is_server_msg {
+                                if let Some(gid) = chat_id.strip_prefix("grp:") {
+                                    self.tell(
+                                        &peer,
+                                        &Message::GroupMsg {
+                                            group_id: gid.to_owned(),
+                                            id: id.clone(),
+                                            body: body.clone(),
+                                            at: ts,
+                                        },
+                                    );
+                                } else {
+                                    self.tell(
+                                        &peer,
+                                        &Message::Chat {
+                                            id: id.clone(),
+                                            body: body.clone(),
+                                            at: ts,
+                                        },
+                                    );
+                                }
                             }
                             self.knock_peer(peer, None, None);
                         }
                     }
-                    if any_server_offline
-                        && let Some((sid, ch_id)) = parse_server_chat_id(&chat_id)
+                    // Always publish server text messages to the encrypted server cloud topic so
+                    // every member (online, newly joined, or reconnecting) stays 100% in sync.
+                    if let Some((sid, ch_id)) = parse_server_chat_id(&chat_id)
                         && let Some(srv) = self.chat.server(sid)
                     {
                         friends::publish_server_event(
@@ -4283,6 +4642,7 @@ impl App {
                                 }
                             }
                             self.fetch_server_cloud(&srv, false);
+                            self.request_server_voice_sync(&sid, false);
                         } else {
                             self.active_server = None;
                         }
@@ -4885,6 +5245,7 @@ impl App {
                         call.ringing_peers.insert(new_key);
                         call.started_at = Instant::now();
                     }
+                    let invite_seq = self.next_call_seq();
                     if let Some(mesh) = &self.mesh {
                         for k in &current_peers {
                             mesh.send_packet(
@@ -4892,6 +5253,7 @@ impl App {
                                 MeshPacket::CallJoin {
                                     call_id: call_id.clone(),
                                     chat_id: target_chat_id.clone(),
+                                    seq: invite_seq,
                                 },
                             );
                         }
@@ -4900,6 +5262,7 @@ impl App {
                             MeshPacket::CallJoin {
                                 call_id: call_id.clone(),
                                 chat_id: target_chat_id.clone(),
+                                seq: invite_seq,
                             },
                         );
                     }
@@ -4931,12 +5294,15 @@ impl App {
                 if self.incoming_call.as_ref().is_some_and(|c| c.chat_id == chat_id) {
                     self.incoming_call = None;
                 }
+                let decline_seq = self.next_call_seq();
+                let decline_recipients = self.chat_recipients(&chat_id);
                 if let Some(mesh) = &self.mesh {
-                    for peer in self.chat_recipients(&chat_id) {
+                    for peer in decline_recipients {
                         mesh.send_packet(
                             peer,
                             MeshPacket::CallLeave {
                                 call_id: declined_call_id.clone(),
+                                seq: decline_seq,
                             },
                         );
                     }
@@ -4965,18 +5331,27 @@ impl App {
                 if !self.voice_controls.apply(&action) {
                     return Ok(());
                 }
-                if let Some(call) = &self.active_call {
+                if let Some((call_id, peers, sharing)) = self.active_call.as_ref().map(|call| {
                     let VoiceControls { muted, deafened } = self.voice_controls;
                     call.voice.set_controls(muted, deafened);
+                    (
+                        call.call_id.clone(),
+                        call.peers.keys().copied().collect::<Vec<_>>(),
+                        call.sharer.is_some(),
+                    )
+                }) {
+                    let VoiceControls { muted, deafened } = self.voice_controls;
+                    let state_seq = self.next_call_seq();
                     if let Some(mesh) = &self.mesh {
-                        for peer in call.peers.keys() {
+                        for peer in peers {
                             mesh.send_packet(
-                                *peer,
+                                peer,
                                 MeshPacket::CallState {
-                                    call_id: call.call_id.clone(),
+                                    call_id: call_id.clone(),
                                     muted,
                                     deafened,
-                                    sharing: call.sharer.is_some(),
+                                    sharing,
+                                    seq: state_seq,
                                 },
                             );
                         }
@@ -5305,6 +5680,43 @@ impl App {
     }
 
     fn poll(&mut self, view: &WebView, tray: &mut Option<TrayHandle>) {
+        // Detect Windows Sleep / Modern Standby / Hibernation BEFORE draining mesh events
+        // or sending VoicePresence heartbeats so a waking PC never ghosts into voice channels
+        // with a hours-old `voice_joined_at` timestamp.
+        let mut woke_changed = false;
+        let (total_ms, awake_ms) = crate::platform::system_sleep_clocks_ms();
+        let slept_ms = total_ms
+            .saturating_sub(self.last_sleep_clocks.0)
+            .saturating_sub(awake_ms.saturating_sub(self.last_sleep_clocks.1));
+        self.last_sleep_clocks = (total_ms, awake_ms);
+        let tray_frozen = !self.window_visible
+            && self.active_call.is_some()
+            && self
+                .last_call_poll
+                .is_some_and(|at| at.elapsed() >= Duration::from_secs(120));
+        if self.active_call.is_some() {
+            self.last_call_poll = Some(Instant::now());
+        } else {
+            self.last_call_poll = None;
+        }
+        if slept_ms >= 15_000 || tray_frozen {
+            if self.active_call.is_some() {
+                self.stop_active_call();
+                woke_changed = true;
+            }
+            if !self.voice_presence.is_empty()
+                || !self.remote_active_calls.is_empty()
+                || self.incoming_call.is_some()
+                || !self.typing_map.is_empty()
+            {
+                self.voice_presence.clear();
+                self.remote_active_calls.clear();
+                self.incoming_call = None;
+                self.typing_map.clear();
+                woke_changed = true;
+            }
+        }
+
         self.session_active.store(self.active(), Ordering::Relaxed);
         self.drain_outbox();
         if let (Some(presence), Some(true)) = (&self.presence, self.discord) {
@@ -5329,9 +5741,9 @@ impl App {
         }
         let (guest_struct, guest_latency, _) = self.guest.poll(false);
         let (setup_struct, _, setup_done) = self.setup.poll(false);
-        let mut structural = host_struct || guest_struct || setup_struct;
+        let mut structural = host_struct || guest_struct || setup_struct || woke_changed;
         let mut latency_changed = host_latency || guest_latency;
-        let mut friends_dirty = false;
+        let mut friends_dirty = woke_changed;
 
         if let Some(updater) = &self.updater {
             for status in updater.statuses.try_iter() {
@@ -5652,6 +6064,21 @@ impl App {
                         friends_dirty = true;
                     }
                 }
+                Job::CloudInboxFetched { events } => {
+                    let mut changed = false;
+                    for Incoming { time, text, stale } in events {
+                        if let Some((from, message)) = self.identity.open(&text)
+                            && self.mail_history.remember(time, &text)
+                        {
+                            let _ = self.handle_mail(view, from, message, time, stale);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let _ = self.mail_history.save(&self.data);
+                        friends_dirty = true;
+                    }
+                }
             }
             structural = true;
         }
@@ -5703,22 +6130,13 @@ impl App {
                                         mesh.send_packet(peer, MeshPacket::SyncReq { chat_id: cid, after_ts: after });
                                     }
                                 }
-                                if let Some(call) = &self.active_call
-                                    && let Some((act_sid, act_cid)) = parse_server_chat_id(&call.chat_id)
-                                    && act_sid == s.id
-                                {
-                                    mesh.send_packet(
-                                        peer,
-                                        MeshPacket::VoicePresence {
-                                            server_id: s.id.clone(),
-                                            channel_id: Some(act_cid.to_owned()),
-                                            muted: self.voice_controls.muted,
-                                            deafened: self.voice_controls.deafened,
-                                            sharing: call.sharer.is_some(),
-                                            joined_at: self.voice_joined_at,
-                                        },
-                                    );
-                                }
+                                self.send_voice_presence_to(&s.id, peer);
+                                mesh.send_packet(
+                                    peer,
+                                    MeshPacket::VoiceSyncReq {
+                                        server_id: s.id.clone(),
+                                    },
+                                );
                             }
                         }
                         let call_info = self
@@ -5728,7 +6146,15 @@ impl App {
                         if let Some((call_id, chat_id)) = call_info
                             && self.chat_recipients(&chat_id).contains(&peer)
                         {
-                            mesh.send_packet(peer, MeshPacket::CallJoin { call_id, chat_id });
+                            let join_seq = self.next_call_seq();
+                            mesh.send_packet(
+                                peer,
+                                MeshPacket::CallJoin {
+                                    call_id,
+                                    chat_id,
+                                    seq: join_seq,
+                                },
+                            );
                         }
                     }
                     MeshEvent::PeerDisconnected(peer) => {
@@ -5737,7 +6163,6 @@ impl App {
                         self.p2p_avatar_peers.remove(&peer);
                         let has_relay = mesh.has_relay_path(&peer);
                         if !has_relay {
-                            self.voice_presence.retain(|(_, pk), _| *pk != peer);
                             let dm = dm_chat_id(&peer);
                             self.remote_active_calls.remove(&dm);
                             if self.incoming_call.as_ref().is_some_and(|ic| ic.chat_id == dm) {
@@ -5745,33 +6170,39 @@ impl App {
                             }
                         }
                         let mut reknock_call: Option<(String, String)> = None;
+                        let mut send_rejoin: Option<(String, String)> = None;
                         if let Some(call) = self.active_call.as_mut() {
                             if has_relay && call.peers.contains_key(&peer) {
                                 // Direct QUIC hiccupped while a relay path is available: keep peer in
                                 // the call seamlessly, re-handshake over relay, and try upgrading back to P2P!
-                                mesh.send_packet(
-                                    peer,
-                                    MeshPacket::CallJoin {
-                                        call_id: call.call_id.clone(),
-                                        chat_id: call.chat_id.clone(),
-                                    },
-                                );
+                                send_rejoin = Some((call.call_id.clone(), call.chat_id.clone()));
                                 reknock_call = Some((call.call_id.clone(), call.chat_id.clone()));
-                            } else if call.peers.remove(&peer).is_some() {
-                                let list: Vec<[u8; 32]> = call.peers.keys().copied().collect();
-                                call.voice.set_peers(list.clone());
-                                if let Some(s) = &call.sharer {
-                                    s.set_viewers(list);
+                            } else if let Some(st) = call.peers.get_mut(&peer) {
+                                // Do not immediately evict on a transient 1-second link drop (prevents
+                                // phantom leave+join chatter). If the peer truly vanished without sending
+                                // CallLeave, accelerate their liveness deadline so they expire in ~8 s.
+                                let accelerated = Instant::now() - Duration::from_secs(10);
+                                if st.last_seen > accelerated {
+                                    st.last_seen = accelerated;
                                 }
-                                if call.remote_lobby.as_ref().is_some_and(|(hk, _, _)| *hk == peer) {
-                                    call.remote_lobby = None;
-                                }
+                                reknock_call = Some((call.call_id.clone(), call.chat_id.clone()));
                             }
                             if call.streams.remove(&peer).is_some()
                                 && let Some(bridge) = &self.screen_bridge
                             {
                                 bridge.remove_stream(stream_id_for(&peer));
                             }
+                        }
+                        if let Some((cid, chat_id)) = send_rejoin {
+                            let rejoin_seq = self.next_call_seq();
+                            mesh.send_packet(
+                                peer,
+                                MeshPacket::CallJoin {
+                                    call_id: cid,
+                                    chat_id,
+                                    seq: rejoin_seq,
+                                },
+                            );
                         }
                         if let Some((cid, chat_id)) = reknock_call {
                             self.knock_peer_urgent(peer, Some(cid), Some(chat_id), false);
@@ -5780,6 +6211,76 @@ impl App {
                     MeshEvent::CloudStatus(connected) => {
                         self.cloud_connected = connected;
                         structural = true;
+                        if connected {
+                            // Full live resync whenever Cloud WSS connects or reconnects:
+                            // 1. Pull missed inbox mail + server structure/chat from D1.
+                            self.fetch_cloud_inbox();
+                            for srv in self.chat.servers() {
+                                self.fetch_server_cloud(&srv, true);
+                            }
+                            // 2. Ask every online server member for ground-truth voice state.
+                            self.request_all_voice_sync(true);
+                            // 3. Re-announce our active voice presence & call state immediately.
+                            if let Some(call_snap) = self.active_call.as_ref().map(|c| {
+                                (
+                                    c.call_id.clone(),
+                                    c.chat_id.clone(),
+                                    c.peers.keys().copied().collect::<Vec<_>>(),
+                                    c.sharer.as_ref().map(|s| (s.width, s.height, s.fps)),
+                                )
+                            }) {
+                                self.broadcast_voice_presence();
+                                let (call_id, chat_id, peers_now, share_meta) = call_snap;
+                                let join_seq = self.next_call_seq();
+                                let st_seq = self.next_call_seq();
+                                let mut targets: HashSet<[u8; 32]> = peers_now.into_iter().collect();
+                                for p in self.chat_recipients(&chat_id) {
+                                    if chat_id.starts_with("srv:") {
+                                        if let Some((sid, ch_id)) = parse_server_chat_id(&chat_id)
+                                            && self
+                                                .voice_presence
+                                                .get(&(sid.to_owned(), p))
+                                                .is_some_and(|v| v.channel_id == ch_id)
+                                        {
+                                            targets.insert(p);
+                                        }
+                                    } else {
+                                        targets.insert(p);
+                                    }
+                                }
+                                for p in targets {
+                                    mesh.send_packet(
+                                        p,
+                                        MeshPacket::CallJoin {
+                                            call_id: call_id.clone(),
+                                            chat_id: chat_id.clone(),
+                                            seq: join_seq,
+                                        },
+                                    );
+                                    mesh.send_packet(
+                                        p,
+                                        MeshPacket::CallState {
+                                            call_id: call_id.clone(),
+                                            muted: self.voice_controls.muted,
+                                            deafened: self.voice_controls.deafened,
+                                            sharing: share_meta.is_some(),
+                                            seq: st_seq,
+                                        },
+                                    );
+                                    if let Some((w, h, fps)) = share_meta {
+                                        mesh.send_packet(
+                                            p,
+                                            MeshPacket::ScreenStart {
+                                                call_id: call_id.clone(),
+                                                width: w,
+                                                height: h,
+                                                fps,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                     MeshEvent::CloudEvent { topic, time, message } => {
                         if topic == friends::inbox_topic(&self.identity.public) {
@@ -6053,11 +6554,15 @@ impl App {
                                     structural = true;
                                 }
                             }
-                            MeshPacket::CallJoin { call_id, chat_id } => {
+                            MeshPacket::CallJoin { call_id, chat_id, seq } => {
+                                if !self.call_seq.accept_join(from, seq) {
+                                    continue;
+                                }
+                                self.recent_call_leaves.remove(&(call_id.clone(), from));
                                 let valid_upgrade = chat_id.starts_with("grp:")
                                     && self.group_member(&chat_id, &from);
                                 let upgrade_title = valid_upgrade.then(|| self.chat_title(&chat_id));
-                                if let Some(call) = self.active_call.as_mut()
+                                let ack_info = if let Some(call) = self.active_call.as_mut()
                                     && call.call_id == call_id
                                 {
                                     // Follow DM -> Group call upgrades initiated by the other peer.
@@ -6122,54 +6627,92 @@ impl App {
                                             );
                                         }
                                     }
+                                    let joined_srv_vc = parse_server_chat_id(&call.chat_id)
+                                        .map(|(s, c)| (s.to_owned(), c.to_owned()));
+                                    Some((
+                                        should_ack,
+                                        call.call_id.clone(),
+                                        call.chat_id.clone(),
+                                        call.sharer.is_some(),
+                                        call.hosting_lobby,
+                                        already_sharing,
+                                        joined_srv_vc,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                if let Some((
+                                    should_ack,
+                                    act_call_id,
+                                    act_chat_id,
+                                    my_sharing,
+                                    hosting_lobby,
+                                    already_sharing,
+                                    joined_srv_vc,
+                                )) = ack_info
+                                {
                                     if should_ack {
+                                        let ack_seq = self.next_call_seq();
                                         mesh.send_packet(
                                             from,
                                             MeshPacket::CallJoin {
-                                                call_id: call.call_id.clone(),
-                                                chat_id: call.chat_id.clone(),
+                                                call_id: act_call_id.clone(),
+                                                chat_id: act_chat_id.clone(),
+                                                seq: ack_seq,
                                             },
                                         );
-                                        if self.voice_controls.muted || self.voice_controls.deafened || call.sharer.is_some() {
+                                        if self.voice_controls.muted || self.voice_controls.deafened || my_sharing {
+                                            let st_seq = self.next_call_seq();
                                             mesh.send_packet(
                                                 from,
                                                 MeshPacket::CallState {
-                                                    call_id: call.call_id.clone(),
+                                                    call_id: act_call_id.clone(),
                                                     muted: self.voice_controls.muted,
                                                     deafened: self.voice_controls.deafened,
-                                                    sharing: call.sharer.is_some(),
+                                                    sharing: my_sharing,
+                                                    seq: st_seq,
                                                 },
                                             );
                                         }
-                                        if call.hosting_lobby && !self.host.code.is_empty() {
+                                        if hosting_lobby && !self.host.code.is_empty() {
                                             mesh.send_packet(
                                                 from,
                                                 MeshPacket::LobbyAnnounce {
-                                                    call_id: call.call_id.clone(),
-                                                    chat_id: call.chat_id.clone(),
+                                                    call_id: act_call_id,
+                                                    chat_id: act_chat_id,
                                                     code: Some(self.host.code.clone()),
                                                     host_name: self.identity.name.clone(),
                                                 },
                                             );
                                         }
                                     }
-                                    let joined_srv_vc = parse_server_chat_id(&call.chat_id)
-                                        .map(|(s, c)| (s.to_owned(), c.to_owned()));
                                     if let Some((sid, ch_id)) = joined_srv_vc {
-                                        let joined_at = self
+                                        let prev = self
                                             .voice_presence
                                             .get(&(sid.clone(), from))
-                                            .filter(|v| v.channel_id == ch_id)
-                                            .map_or_else(friends::now, |v| v.joined_at);
+                                            .filter(|v| v.channel_id == ch_id);
+                                        let peer_st = self
+                                            .active_call
+                                            .as_ref()
+                                            .and_then(|c| c.peers.get(&from));
+                                        let joined_at = prev.map_or_else(friends::now, |v| v.joined_at);
+                                        let muted = peer_st
+                                            .map(|s| s.muted)
+                                            .or_else(|| prev.map(|v| v.muted))
+                                            .unwrap_or(false);
+                                        let deafened = peer_st
+                                            .map(|s| s.deafened)
+                                            .or_else(|| prev.map(|v| v.deafened))
+                                            .unwrap_or(false);
                                         self.voice_presence.insert(
                                             (sid, from),
                                             VoicePresenceEntry {
                                                 channel_id: ch_id,
-                                                muted: false,
-                                                deafened: false,
+                                                muted,
+                                                deafened,
                                                 sharing: already_sharing,
                                                 joined_at,
-                                                expires_at: Instant::now() + Duration::from_secs(25),
+                                                expires_at: Instant::now() + Duration::from_secs(15),
                                             },
                                         );
                                         friends_dirty = true;
@@ -6199,7 +6742,7 @@ impl App {
                                                 deafened: false,
                                                 sharing: false,
                                                 joined_at,
-                                                expires_at: Instant::now() + Duration::from_secs(25),
+                                                expires_at: Instant::now() + Duration::from_secs(15),
                                             },
                                         );
                                         friends_dirty = true;
@@ -6229,7 +6772,10 @@ impl App {
                                             expires_at: Instant::now() + Duration::from_secs(35),
                                         });
                                         if is_fresh {
-                                            self.maybe_notify(&who, &format!("Входящий звонок ({title})"));
+                                            self.maybe_notify(&who, &format!("Входящий звонок ({title})"), true);
+                                            if !self.ui_visible() && self.sounds && !self.dnd {
+                                                crate::audio::play_chime();
+                                            }
                                         }
                                         if !self.dnd {
                                             self.attention = true;
@@ -6238,7 +6784,12 @@ impl App {
                                     }
                                 }
                             }
-                            MeshPacket::CallLeave { call_id } => {
+                            MeshPacket::CallLeave { call_id, seq } => {
+                                if !self.call_seq.accept_leave(from, seq) {
+                                    continue;
+                                }
+                                self.recent_call_leaves
+                                    .insert((call_id.clone(), from), Instant::now());
                                 if let Some(rest) = call_id.strip_prefix("call:")
                                     && let Some((sid, _)) = parse_server_chat_id(rest)
                                     && self.voice_presence.remove(&(sid.to_owned(), from)).is_some()
@@ -6291,21 +6842,34 @@ impl App {
                                     }
                                 }
                             }
-                            MeshPacket::CallState { call_id, muted, deafened, sharing } => {
+                            MeshPacket::CallState { call_id, muted, deafened, sharing, seq } => {
+                                if !self.call_seq.accept_state(from, seq) {
+                                    continue;
+                                }
+                                let recently_left = self.recently_left_call(&call_id, &from);
+                                let mut need_join_ack: Option<(String, String)> = None;
+                                let mut send_screen_start: Option<(String, u32, u32, u32)> = None;
+                                let mut in_this_call = false;
                                 if let Some(call) = self.active_call.as_mut()
                                     && call.call_id == call_id
                                 {
+                                    in_this_call = true;
                                     if let Some(p) = call.peers.get_mut(&from) {
                                         let changed = p.muted != muted || p.deafened != deafened || p.sharing != sharing;
                                         p.muted = muted;
                                         p.deafened = deafened;
                                         p.sharing = sharing;
                                         p.last_seen = Instant::now();
+                                        if sharing && !call.streams.contains_key(&from) {
+                                            // Peer reports sharing but we missed ScreenStart: nudge CallJoin.
+                                            need_join_ack = Some((call.call_id.clone(), call.chat_id.clone()));
+                                        }
                                         if changed {
                                             structural = true;
                                         }
-                                    } else {
-                                        // Self-heal asymmetric call state if CallJoin was lost in transit.
+                                    } else if !recently_left {
+                                        // Self-heal asymmetric call state if CallJoin was lost in transit
+                                        // (never resurrect a peer who just sent CallLeave).
                                         let now_cs = Instant::now();
                                         call.ringing_peers.remove(&from);
                                         call.declined_peers.remove(&from);
@@ -6333,15 +6897,51 @@ impl App {
                                         call.voice.set_peers(list.clone());
                                         if let Some(s) = &call.sharer {
                                             s.set_viewers(list);
+                                            send_screen_start = Some((call.call_id.clone(), s.width, s.height, s.fps));
                                         }
+                                        need_join_ack = Some((call.call_id.clone(), call.chat_id.clone()));
+                                        structural = true;
+                                    }
+                                }
+                                if let Some((cid, w, h, fps)) = send_screen_start {
+                                    mesh.send_packet(
+                                        from,
+                                        MeshPacket::ScreenStart {
+                                            call_id: cid,
+                                            width: w,
+                                            height: h,
+                                            fps,
+                                        },
+                                    );
+                                }
+                                if let Some((cid, chat_id)) = need_join_ack {
+                                    let ack_seq = self.next_call_seq();
+                                    mesh.send_packet(
+                                        from,
+                                        MeshPacket::CallJoin {
+                                            call_id: cid,
+                                            chat_id,
+                                            seq: ack_seq,
+                                        },
+                                    );
+                                } else if !in_this_call {
+                                    // Sender still thinks we are in `call_id` (missed our CallLeave):
+                                    // reply with CallLeave (rate-limited) so they drop our ghost immediately.
+                                    let key = (call_id.clone(), from);
+                                    let should_reply = self
+                                        .last_leave_reply
+                                        .get(&key)
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+                                    if should_reply {
+                                        self.last_leave_reply.insert(key, Instant::now());
+                                        let lseq = self.next_call_seq();
                                         mesh.send_packet(
                                             from,
-                                            MeshPacket::CallJoin {
-                                                call_id: call.call_id.clone(),
-                                                chat_id: call.chat_id.clone(),
+                                            MeshPacket::CallLeave {
+                                                call_id,
+                                                seq: lseq,
                                             },
                                         );
-                                        structural = true;
                                     }
                                 }
                             }
@@ -6353,8 +6953,12 @@ impl App {
                                     call.voice.reset_peer_screen_audio(&from);
                                     if let Some(p) = call.peers.get_mut(&from) {
                                         p.sharing = true;
+                                        p.last_seen = Instant::now();
                                     }
                                     mesh.send_packet(from, MeshPacket::ScreenKeyframeReq { call_id });
+                                    if !mesh.is_direct(&from) {
+                                        self.knock_peer_urgent(from, None, None, false);
+                                    }
                                     structural = true;
                                 }
                             }
@@ -6630,8 +7234,13 @@ impl App {
                                 deafened,
                                 sharing,
                                 joined_at,
+                                seq,
+                                elapsed_secs,
                             } => {
                                 if !self.server_member(&server_id, &from) {
+                                    continue;
+                                }
+                                if !self.call_seq.accept_voice_presence(from, seq, channel_id.is_none()) {
                                     continue;
                                 }
                                 match channel_id {
@@ -6643,6 +7252,38 @@ impl App {
                                         {
                                             continue;
                                         }
+                                        let target_cid = server_channel_chat_id(&server_id, &ch_id);
+                                        let target_call_id = format!("call:{target_cid}");
+                                        if seq == 0 && self.recently_left_call(&target_call_id, &from) {
+                                            continue;
+                                        }
+                                        let existing_joined_at = self
+                                            .voice_presence
+                                            .get(&(server_id.clone(), from))
+                                            .filter(|v| v.channel_id == ch_id)
+                                            .map(|v| v.joined_at);
+                                        let (in_same_channel_for, peer_in_call) = match self.active_call.as_ref() {
+                                            Some(call) if call.chat_id == target_cid => (
+                                                Some((self.voice_joined_at, call.started_at.elapsed().as_secs())),
+                                                call.peers.contains_key(&from),
+                                            ),
+                                            _ => (None, false),
+                                        };
+                                        let normalized_joined_at = resolve_voice_joined_at(
+                                            friends::now(),
+                                            joined_at,
+                                            elapsed_secs,
+                                            existing_joined_at,
+                                            in_same_channel_for,
+                                        );
+                                        // If we are actively inside this voice channel and `from` has not
+                                        // yet completed CallJoin with us, keep a shorter 6 s TTL so a single
+                                        // stale/zombie presence packet clears quickly instead of haunting.
+                                        let ttl = if in_same_channel_for.is_some() && !peer_in_call {
+                                            Duration::from_secs(6)
+                                        } else {
+                                            Duration::from_secs(15)
+                                        };
                                         self.voice_presence.insert(
                                             (server_id.clone(), from),
                                             VoicePresenceEntry {
@@ -6650,23 +7291,31 @@ impl App {
                                                 muted,
                                                 deafened,
                                                 sharing,
-                                                joined_at: if joined_at > 0 { joined_at } else { friends::now() },
-                                                expires_at: Instant::now() + Duration::from_secs(25),
+                                                joined_at: normalized_joined_at,
+                                                expires_at: Instant::now() + ttl,
                                             },
                                         );
-                                        // If we are sitting in that same voice channel and haven't
-                                        // handshaked audio with this peer yet, send CallJoin immediately
-                                        // and silently punch direct P2P NAT.
-                                        let target_cid = server_channel_chat_id(&server_id, &ch_id);
-                                        if let Some(call) = &self.active_call
+                                        // If we are sitting in that same voice channel:
+                                        // - refresh liveness if already in call.peers;
+                                        // - otherwise handshake CallJoin immediately and punch P2P.
+                                        let mut need_join_vc: Option<(String, String)> = None;
+                                        if let Some(call) = self.active_call.as_mut()
                                             && call.chat_id == target_cid
-                                            && !call.peers.contains_key(&from)
                                         {
+                                            if let Some(st) = call.peers.get_mut(&from) {
+                                                st.last_seen = Instant::now();
+                                            } else {
+                                                need_join_vc = Some((call.call_id.clone(), call.chat_id.clone()));
+                                            }
+                                        }
+                                        if let Some((cid, ch_chat)) = need_join_vc {
+                                            let jseq = self.next_call_seq();
                                             mesh.send_packet(
                                                 from,
                                                 MeshPacket::CallJoin {
-                                                    call_id: call.call_id.clone(),
-                                                    chat_id: call.chat_id.clone(),
+                                                    call_id: cid,
+                                                    chat_id: ch_chat,
+                                                    seq: jseq,
                                                 },
                                             );
                                             if !mesh.is_direct(&from) {
@@ -6677,11 +7326,30 @@ impl App {
                                         structural = true;
                                     }
                                     None => {
-                                        if self.voice_presence.remove(&(server_id, from)).is_some() {
+                                        if let Some(prev) = self.voice_presence.remove(&(server_id.clone(), from)) {
+                                            let left_cid = server_channel_chat_id(&server_id, &prev.channel_id);
+                                            self.recent_call_leaves.insert(
+                                                (format!("call:{left_cid}"), from),
+                                                Instant::now(),
+                                            );
                                             friends_dirty = true;
                                             structural = true;
                                         }
                                     }
+                                }
+                            }
+                            MeshPacket::VoiceSyncReq { server_id } => {
+                                if !self.server_member(&server_id, &from) {
+                                    continue;
+                                }
+                                let key = (server_id.clone(), from);
+                                let ok_to_reply = self
+                                    .last_voice_sync_reply
+                                    .get(&key)
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200));
+                                if ok_to_reply {
+                                    self.last_voice_sync_reply.insert(key, Instant::now());
+                                    self.send_voice_presence_to(&server_id, from);
                                 }
                             }
                             MeshPacket::Relay { .. } => {}
@@ -6722,6 +7390,7 @@ impl App {
         if let Some((call_id, chat_id, joined, declined, ringing, elapsed)) = retry_info {
             let is_voice_channel = chat_id.starts_with("srv:");
             let recipients = self.chat_recipients(&chat_id);
+            let retry_seq = self.next_call_seq();
             for peer in recipients {
                 if joined.contains(&peer) || declined.contains(&peer) {
                     continue;
@@ -6742,6 +7411,7 @@ impl App {
                                 MeshPacket::CallJoin {
                                     call_id: call_id.clone(),
                                     chat_id: chat_id.clone(),
+                                    seq: retry_seq,
                                 },
                             );
                         }
@@ -6767,6 +7437,7 @@ impl App {
                             MeshPacket::CallJoin {
                                 call_id: call_id.clone(),
                                 chat_id: chat_id.clone(),
+                                seq: retry_seq,
                             },
                         );
                     }
@@ -6789,58 +7460,68 @@ impl App {
             }
         }
 
-        // Periodic 10 s CallState heartbeat & 30 s silent-relayed-peer liveness reaper:
-        // - Keeps relayed_peers alive forever even when both sides are muted/silent.
-        // - Cleans up ghost relayed-only peers if their PC crashes without sending CallLeave.
-        if let (Some(mesh), Some(call)) = (&self.mesh, self.active_call.as_mut())
-            && call.last_call_hb.elapsed() >= Duration::from_secs(10)
-        {
-            call.last_call_hb = Instant::now();
-            let now_hb = Instant::now();
-            let hb_pkt = MeshPacket::CallState {
-                call_id: call.call_id.clone(),
-                muted: self.voice_controls.muted,
-                deafened: self.voice_controls.deafened,
-                sharing: call.sharer.is_some(),
-            };
-            let mut stale_peers = Vec::new();
-            for (&pk, st) in call.peers.iter_mut() {
-                if mesh.is_direct(&pk) || mesh.is_relayed(&pk) {
-                    st.last_seen = now_hb;
-                } else if st.last_seen.elapsed() > Duration::from_secs(30) {
-                    stale_peers.push(pk);
-                    continue;
-                }
-                mesh.send_packet(pk, hb_pkt.clone());
-            }
-            if !stale_peers.is_empty() {
-                for pk in stale_peers {
-                    call.peers.remove(&pk);
-                    if call.remote_lobby.as_ref().is_some_and(|(hk, _, _)| *hk == pk) {
-                        call.remote_lobby = None;
+        // Periodic 6 s CallState heartbeat & 18 s liveness reaper:
+        // - Keeps active call peers alive even when both sides are muted/silent.
+        // - Reaps ghost peers whose CallLeave was lost OR whose PC crashed, even if
+        //   their app still maintains a background direct QUIC link in the tray!
+        let hb_due = self
+            .active_call
+            .as_ref()
+            .is_some_and(|c| c.last_call_hb.elapsed() >= Duration::from_secs(6));
+        if hb_due {
+            let hb_seq = self.next_call_seq();
+            if let (Some(mesh), Some(call)) = (&self.mesh, self.active_call.as_mut()) {
+                call.last_call_hb = Instant::now();
+                let now_hb = Instant::now();
+                let hb_pkt = MeshPacket::CallState {
+                    call_id: call.call_id.clone(),
+                    muted: self.voice_controls.muted,
+                    deafened: self.voice_controls.deafened,
+                    sharing: call.sharer.is_some(),
+                    seq: hb_seq,
+                };
+                let mut stale_peers = Vec::new();
+                for (&pk, st) in call.peers.iter_mut() {
+                    if call.voice.peer_recently_active(&pk, Duration::from_secs(8)) {
+                        st.last_seen = now_hb;
+                    } else if st.last_seen.elapsed() > Duration::from_secs(18) {
+                        stale_peers.push(pk);
+                        continue;
                     }
-                    if call.streams.remove(&pk).is_some()
-                        && let Some(bridge) = &self.screen_bridge
-                    {
-                        bridge.remove_stream(stream_id_for(&pk));
+                    mesh.send_packet(pk, hb_pkt.clone());
+                }
+                if !stale_peers.is_empty() {
+                    for pk in stale_peers {
+                        call.peers.remove(&pk);
+                        if call.remote_lobby.as_ref().is_some_and(|(hk, _, _)| *hk == pk) {
+                            call.remote_lobby = None;
+                        }
+                        if call.streams.remove(&pk).is_some()
+                            && let Some(bridge) = &self.screen_bridge
+                        {
+                            bridge.remove_stream(stream_id_for(&pk));
+                        }
                     }
+                    let list: Vec<[u8; 32]> = call.peers.keys().copied().collect();
+                    call.voice.set_peers(list.clone());
+                    if let Some(s) = &call.sharer {
+                        s.set_viewers(list);
+                    }
+                    structural = true;
                 }
-                let list: Vec<[u8; 32]> = call.peers.keys().copied().collect();
-                call.voice.set_peers(list.clone());
-                if let Some(s) = &call.sharer {
-                    s.set_viewers(list);
-                }
-                structural = true;
             }
+            self.recent_call_leaves.retain(|_, at| at.elapsed() < Duration::from_secs(10));
+            self.last_leave_reply.retain(|_, at| at.elapsed() < Duration::from_secs(10));
+            self.last_voice_sync_reply.retain(|_, at| at.elapsed() < Duration::from_secs(10));
         }
 
-        // Periodic VoicePresence heartbeat (every 8 s) while sitting in a server voice channel,
-        // plus stale voice presence expiry (25 s) so nobody remains a ghost in a channel.
+        // Periodic VoicePresence heartbeat (every 5 s) while sitting in a server voice channel,
+        // plus stale voice presence expiry (15 s) so nobody remains a ghost in a channel.
         if self
             .active_call
             .as_ref()
             .is_some_and(|c| c.chat_id.starts_with("srv:"))
-            && self.last_voice_presence_hb.elapsed() >= Duration::from_secs(8)
+            && self.last_voice_presence_hb.elapsed() >= Duration::from_secs(5)
         {
             self.last_voice_presence_hb = Instant::now();
             self.broadcast_voice_presence();
@@ -7482,6 +8163,7 @@ fn spawn_global_hotkey_thread(
 }
 
 pub fn run(hidden: bool) -> Result<()> {
+    crate::platform::register_toast_aumid();
     let data = data_dir()?;
     fs::create_dir_all(&data)?;
     let mut context = WebContext::new(Some(data.join("interface")));
@@ -7970,5 +8652,62 @@ mod tests {
         assert_eq!(vc_decoded.vc.as_deref(), Some("voice-1"));
         // Reject garbage
         assert!(decode_server_invite("not-a-valid-invite").is_err());
+    }
+
+    #[test]
+    fn voice_presence_timer_resists_clock_skew_and_stale_zombies() {
+        let now = 1_750_000_000u64;
+        // Modern peer sends monotonic elapsed_secs even when its wall clock is 6 hours off.
+        assert_eq!(
+            resolve_voice_joined_at(now, now - 6 * 3600, Some(120), None, None),
+            now - 120
+        );
+        // Steady-state heartbeat keeps existing joined_at without ±1s jitter.
+        assert_eq!(
+            resolve_voice_joined_at(now, now - 6 * 3600, Some(122), Some(now - 120), None),
+            now - 120
+        );
+        // Legacy peer with 6h39m zombie/skewed timestamp gets clamped to now.
+        assert_eq!(
+            resolve_voice_joined_at(now, now - (6 * 3600 + 39 * 60), None, None, None),
+            now
+        );
+        // Legacy peer with future clock gets clamped to now.
+        assert_eq!(
+            resolve_voice_joined_at(now, now + 3600, None, None, None),
+            now
+        );
+        // We have been in channel for 10 min (600 s); newly appearing peer claiming 6h or 2h
+        // must NOT jump our running channel timer backwards.
+        assert_eq!(
+            resolve_voice_joined_at(now, now - 7200, Some(7200), None, Some((now - 600, 600))),
+            now
+        );
+        // Right when we join a channel (our_elapsed <= 20 s), adopt existing peer's 45-min timer.
+        assert_eq!(
+            resolve_voice_joined_at(now, now - 2700, Some(2700), None, Some((now - 2, 2))),
+            now - 2700
+        );
+    }
+
+    #[test]
+    fn call_seq_allows_simultaneous_voice_presence_and_blocks_post_leave_ghosts() {
+        let mut tracker = CallSeqTracker::default();
+        let peer = [7u8; 32];
+        // VoicePresence (seq 102) arrives 10 ms BEFORE CallJoin (seq 101): CallJoin MUST still pass!
+        assert!(tracker.accept_voice_presence(peer, 102, false));
+        assert!(tracker.accept_join(peer, 101));
+        assert!(tracker.accept_state(peer, 103));
+        // Duplicate/older CallState or VoicePresence is dropped.
+        assert!(!tracker.accept_state(peer, 103));
+        assert!(!tracker.accept_voice_presence(peer, 102, false));
+        // Peer leaves with seq 105: older in-flight CallJoin/CallState/VoicePresence(Some) are rejected!
+        assert!(tracker.accept_leave(peer, 105));
+        assert!(!tracker.accept_join(peer, 104));
+        assert!(!tracker.accept_state(peer, 104));
+        assert!(!tracker.accept_voice_presence(peer, 104, false));
+        // Peer legitimately rejoins with seq 106: accepted cleanly!
+        assert!(tracker.accept_join(peer, 106));
+        assert!(tracker.accept_voice_presence(peer, 107, false));
     }
 }

@@ -466,7 +466,7 @@ impl ScreenBridge {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
-        let (tx, _) = broadcast::channel::<Bytes>(32);
+        let (tx, _) = broadcast::channel::<Bytes>(64);
         let last_keyframes: Arc<Mutex<HashMap<u64, Bytes>>> = Arc::new(Mutex::new(HashMap::new()));
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let tx_bg = tx.clone();
@@ -1635,7 +1635,7 @@ impl H264Encoder {
                     } else {
                         None
                     };
-                    Self::configure_codec_api(&mft, fps, bitrate);
+                    Self::configure_codec_api(&mft, fps, bitrate, hardware);
 
                     let out_type: IMFMediaType = MFCreateMediaType()?;
                     out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -1695,6 +1695,7 @@ impl H264Encoder {
         mft: &windows::Win32::Media::MediaFoundation::IMFTransform,
         fps: u32,
         bitrate: u32,
+        hardware: bool,
     ) {
         use windows::Win32::Media::MediaFoundation::{
             CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
@@ -1731,15 +1732,20 @@ impl H264Encoder {
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonQuality, &qual) };
             let max_qp = VARIANT::from(28u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AVEncVideoMaxQP, &max_qp) };
-            // Cap CPU encoder worker threads & use fast motion-estimation (30) so rapid mouse
-            // flicks in 3D games never starve the game's render/input threads on CPU.
-            let cores = std::thread::available_parallelism()
-                .map(|n| n.get() as u32)
-                .unwrap_or(4);
-            let workers = VARIANT::from((cores / 4).clamp(1, 2));
-            let _ = unsafe { api.SetValue(&CODECAPI_AVEncNumWorkerThreads, &workers) };
-            let qvs = VARIANT::from(30u32);
-            let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs) };
+            if !hardware {
+                // CPU software encoder needs 2-4 threads + fast preset (20) to actually sustain
+                // 60 FPS at 1080p while still leaving plenty of cores free for games.
+                let cores = std::thread::available_parallelism()
+                    .map(|n| n.get() as u32)
+                    .unwrap_or(4);
+                let workers = VARIANT::from((cores / 2).clamp(2, 4));
+                let _ = unsafe { api.SetValue(&CODECAPI_AVEncNumWorkerThreads, &workers) };
+                let qvs = VARIANT::from(20u32);
+                let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs) };
+            } else {
+                let qvs = VARIANT::from(30u32);
+                let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &qvs) };
+            }
         }
     }
 
@@ -1825,7 +1831,7 @@ impl H264Encoder {
                 return Ok(out);
             }
             hw.waiting_since.get_or_insert_with(Instant::now);
-            hw.retry = hw.input_slots == 0 || hw.in_flight >= 2;
+            hw.retry = hw.input_slots == 0 || hw.in_flight >= 3;
             if hw.retry {
                 return Ok(out);
             }
@@ -1852,6 +1858,7 @@ impl H264Encoder {
 
             if self.hardware.is_some() {
                 self.mft.ProcessInput(0, &sample, 0)?;
+                out.extend(self.poll_hardware()?);
                 return Ok(out);
             }
             // MF_E_NOTACCEPTING means an output sample is still pending. Drain
@@ -1984,11 +1991,28 @@ impl FramePacer {
         }
     }
 
-    fn wait(&mut self, fps: u32) {
+    fn wait(&mut self, fps: u32, running: &AtomicBool) {
+        let step = Duration::from_nanos(1_000_000_000 / fps.max(1) as u64);
         let now = Instant::now();
-        self.next += Duration::from_nanos(1_000_000_000 / fps as u64);
-        self.next = self.next.max(now + Duration::from_millis(1));
-        thread::park_timeout(self.next - now);
+        self.next += step;
+        // Never burst catch-up frames after a long stall (> 2 frames behind),
+        // but preserve exact phase across small sub-millisecond jitter so 60 FPS stays 60.0 FPS.
+        if self.next + step * 2 < now {
+            self.next = now;
+            return;
+        }
+        while running.load(Ordering::Relaxed) {
+            let cur = Instant::now();
+            if cur >= self.next {
+                break;
+            }
+            let rem = self.next - cur;
+            if rem > Duration::from_millis(2) {
+                thread::park_timeout(rem - Duration::from_millis(1));
+            } else {
+                std::hint::spin_loop();
+            }
+        }
     }
 }
 
@@ -2110,12 +2134,12 @@ fn run_share_loop(
             return;
         }
 
-        // Lower this capture/encode worker below the process's ABOVE_NORMAL class so it
-        // never preempts foreground games or high-polling-rate mouse input threads.
+        // Keep capture/encode slightly below foreground games so mouse input never stutters,
+        // without dropping all the way to LOWEST where Windows starves 60 FPS pacing.
         // platform: windows
         let _ = windows::Win32::System::Threading::SetThreadPriority(
             windows::Win32::System::Threading::GetCurrentThread(),
-            windows::Win32::System::Threading::THREAD_PRIORITY_LOWEST,
+            windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
 
         // WGC reads the compositor's window surface, without sending WM_PRINT
@@ -2212,6 +2236,7 @@ fn run_share_loop(
         let mut congested_ticks = 0u32;
         let target_bitrate = encoder.target_bitrate;
         let mut cur_bitrate = target_bitrate;
+        let mut cloud_only_mode = false;
         let min_bitrate: u32 = if out_h >= 1000 && fps >= 50 {
             3_500_000
         } else if out_h >= 1000 || fps >= 50 {
@@ -2394,10 +2419,10 @@ fn run_share_loop(
                 }
             }
 
-            // Hardware keeps up with the requested frame rate. Coalesce
-            // cursor-only frames when encoding in software on a static screen.
+            // Keep cursor motion smooth at the selected frame rate.
             if cursor_dirty && have_frame
-                && (encoder.hardware.is_some() || cursor_tick.elapsed() >= Duration::from_millis(32))
+                && (encoder.hardware.is_some()
+                    || cursor_tick.elapsed() >= Duration::from_millis(1000 / fps.max(1) as u64))
             {
                 captured_new = true;
             }
@@ -2413,11 +2438,16 @@ fn run_share_loop(
 
             // Smooth AIMD recovery: after 2.5 s with zero congestion, ramp bitrate back up
             // to target while always keeping the user's selected FPS locked.
-            if cur_bitrate < target_bitrate
+            let aimd_target = if cloud_only_mode {
+                2_400_000.min(target_bitrate)
+            } else {
+                target_bitrate
+            };
+            if cur_bitrate < aimd_target
                 && last_congestion_at.elapsed() >= Duration::from_millis(2500)
                 && last_adapt_at.elapsed() >= Duration::from_millis(1500)
             {
-                cur_bitrate = ((cur_bitrate as u64 * 115) / 100).min(target_bitrate as u64) as u32;
+                cur_bitrate = ((cur_bitrate as u64 * 115) / 100).min(aimd_target as u64) as u32;
                 encoder.set_bitrate(cur_bitrate);
                 last_adapt_at = Instant::now();
             }
@@ -2488,6 +2518,24 @@ fn run_share_loop(
                                     ts_ms,
                                     Bytes::from(data),
                                 );
+                                cloud_only_mode = status.cloud_only;
+                                let effective_min_br: u32 = if status.cloud_only {
+                                    1_200_000
+                                } else {
+                                    min_bitrate
+                                };
+                                let cloud_cap: u32 = if status.cloud_only {
+                                    2_400_000.min(target_bitrate)
+                                } else {
+                                    target_bitrate
+                                };
+                                if cur_bitrate > cloud_cap
+                                    && last_adapt_at.elapsed() >= Duration::from_millis(800)
+                                {
+                                    cur_bitrate = cloud_cap;
+                                    encoder.set_bitrate(cur_bitrate);
+                                    last_adapt_at = Instant::now();
+                                }
                                 if status.dropped {
                                     let now_d = Instant::now();
                                     last_congestion_at = now_d;
@@ -2496,7 +2544,7 @@ fn run_share_loop(
                                     force_keyframe.store(true, Ordering::Relaxed);
                                     if last_adapt_at.elapsed() >= Duration::from_millis(800) {
                                         let next_br = ((cur_bitrate as u64 * 88) / 100)
-                                            .max(min_bitrate as u64) as u32;
+                                            .max(effective_min_br as u64) as u32;
                                         if next_br != cur_bitrate {
                                             cur_bitrate = next_br;
                                             encoder.set_bitrate(cur_bitrate);
@@ -2512,7 +2560,7 @@ fn run_share_loop(
                                         && last_adapt_at.elapsed() >= Duration::from_millis(1000)
                                     {
                                         let next_br = ((cur_bitrate as u64 * 92) / 100)
-                                            .max(min_bitrate as u64) as u32;
+                                            .max(effective_min_br as u64) as u32;
                                         if next_br != cur_bitrate {
                                             cur_bitrate = next_br;
                                             encoder.set_bitrate(cur_bitrate);
@@ -2535,14 +2583,16 @@ fn run_share_loop(
             let fallback = (window_hwnd.is_some() && window_capture.is_none())
                 || (monitor_info.is_some() && monitor_capture.is_none() && dxgi.is_none());
             let preview_only = viewers.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-            let actual_fps = if preview_only {
-                if preview_enabled.load(Ordering::Relaxed) { fps.min(24) } else { 5 }
+            // Always run at the full selected FPS whenever anyone (including local preview!)
+            // is watching; only idle down to 5 FPS when literally nobody is viewing.
+            let actual_fps = if preview_only && !preview_enabled.load(Ordering::Relaxed) {
+                5
             } else if fallback {
                 fps.min(30)
             } else {
                 fps
             };
-            pacer.wait(actual_fps);
+            pacer.wait(actual_fps, &running);
         }
 
         // Signal stop so audio_worker & GUI know immediately if a shared window was closed.
@@ -2827,6 +2877,7 @@ mod tests {
             let mut count = 0;
             let mut keys = 0;
             let mut times = Vec::new();
+            let running = AtomicBool::new(true);
             let mut pacer = FramePacer::new();
             let started = Instant::now();
             for frame in 0..100u64 {
@@ -2849,7 +2900,7 @@ mod tests {
                     }
                     count += 1;
                 }
-                pacer.wait(60);
+                pacer.wait(60, &running);
             }
             for i in 0..50 {
                 if enc.hardware.as_ref().unwrap().in_flight == 0 { break; }

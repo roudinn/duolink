@@ -516,6 +516,27 @@ impl Drop for KeepAwake {
     }
 }
 
+/// Returns `(total_uptime_ms, awake_uptime_ms)` from Windows monotonic kernel timers.
+/// `GetTickCount64` advances during Sleep / Modern Standby / Hibernation while
+/// `QueryUnbiasedInterruptTime` pauses across suspend, so the delta difference
+/// measures actual OS suspend duration with zero false positives from NTP or clock edits.
+pub fn system_sleep_clocks_ms() -> (u64, u64) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTickCount64() -> u64;
+        fn QueryUnbiasedInterruptTime(unbiased_time: *mut u64) -> i32;
+    }
+    let total_ms = unsafe { GetTickCount64() };
+    let mut unbiased_100ns = 0u64;
+    let ok = unsafe { QueryUnbiasedInterruptTime(&mut unbiased_100ns) };
+    let awake_ms = if ok != 0 {
+        unbiased_100ns / 10_000
+    } else {
+        total_ms
+    };
+    (total_ms, awake_ms)
+}
+
 fn registry_dword(root: windows_sys::Win32::System::Registry::HKEY, key: &str, value: &str) -> Option<u32> {
     let key: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
     let value: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
@@ -862,4 +883,26 @@ pub fn set_autostart(on: bool) -> Result<()> {
     };
     ensure!(status == 0, "Windows отказала в записи (код {status}).");
     Ok(())
+}
+
+/// Registers the per-user AppUserModelID (`Lineup`) in HKCU so Windows 10/11 native
+/// toast notifications work reliably even for portable builds without a Start Menu shortcut.
+pub fn register_toast_aumid() {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    let key: Vec<u16> = r"Software\Classes\AppUserModelId\Lineup"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let name_val: Vec<u16> = "DisplayName".encode_utf16().chain(Some(0)).collect();
+    let display: Vec<u16> = "Lineup".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name_val.as_ptr(),
+            REG_SZ,
+            display.as_ptr().cast(),
+            (display.len() * 2) as u32,
+        );
+    }
 }

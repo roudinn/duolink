@@ -1315,8 +1315,9 @@ function renderServers(next) {
         const occList = document.createElement("div");
         occList.className = "voice-occupants";
         for (const occ of ch.occupants) {
-          const ob = document.createElement("button");
-          ob.type = "button";
+          const ob = document.createElement("div");
+          ob.setAttribute("role", "button");
+          ob.tabIndex = 0;
           ob.className = `voice-occ${occ.speaking ? " speaking" : ""}`;
           ob.dataset.action = "join_voice_channel";
           ob.dataset.serverId = srv.id;
@@ -1333,13 +1334,26 @@ function renderServers(next) {
             const fl = document.createElement("span");
             fl.className = "voice-occ-flags";
             if (occ.sharing) {
-              fl.innerHTML += '<svg class="is-live" aria-hidden="true"><use href="#i-screen"/></svg>';
+              const liveBtn = document.createElement("button");
+              liveBtn.type = "button";
+              liveBtn.className = "voice-occ-live-btn";
+              liveBtn.dataset.action = "watch_voice_stream";
+              liveBtn.dataset.serverId = srv.id;
+              liveBtn.dataset.channelId = ch.id;
+              liveBtn.dataset.chatId = ch.chatId;
+              liveBtn.dataset.peerId = occ.id;
+              liveBtn.dataset.isSelf = occ.isSelf ? "1" : "0";
+              const tip = pick("Смотреть трансляцию", "Watch stream");
+              liveBtn.title = tip;
+              liveBtn.setAttribute("aria-label", tip);
+              liveBtn.innerHTML = '<svg class="is-live" aria-hidden="true"><use href="#i-screen"/></svg>';
+              fl.append(liveBtn);
             }
             if (occ.muted) {
-              fl.innerHTML += '<svg class="is-muted" aria-hidden="true"><use href="#i-mic-off"/></svg>';
+              fl.insertAdjacentHTML("beforeend", '<svg class="is-muted" aria-hidden="true"><use href="#i-mic-off"/></svg>');
             }
             if (occ.deafened) {
-              fl.innerHTML += '<svg class="is-muted" aria-hidden="true"><use href="#i-headset-off"/></svg>';
+              fl.insertAdjacentHTML("beforeend", '<svg class="is-muted" aria-hidden="true"><use href="#i-headset-off"/></svg>');
             }
             ob.append(fl);
           }
@@ -2095,7 +2109,22 @@ function layoutStreams() {
   const tiles = [...grid.querySelectorAll(".screen-tile")];
   if (!tiles.length) return;
   const n = tiles.length;
-  const cols = n <= 1 ? 1 : n <= 4 ? 2 : 3;
+  // Pick the column count that maximizes usable 16:9 area inside the stage.
+  let bestCols = 1;
+  let bestArea = 0;
+  for (let cols = 1; cols <= Math.min(n, 3); cols++) {
+    const rows = Math.ceil(n / cols);
+    const cw = (rect.width - gap * (cols - 1)) / cols;
+    const ch = (rect.height - gap * (rows - 1)) / rows;
+    if (cw < 40 || ch < 40) continue;
+    const sample = fit(cw, ch, arOf(tiles[0]));
+    const area = sample.w * sample.h;
+    if (area > bestArea) {
+      bestArea = area;
+      bestCols = cols;
+    }
+  }
+  const cols = bestCols;
   const rows = Math.ceil(n / cols);
   const cellW = (rect.width - gap * (cols - 1)) / cols;
   const cellH = (rect.height - gap * (rows - 1)) / rows;
@@ -2107,6 +2136,78 @@ function layoutStreams() {
   if (fsZoom > 1.01) applyFsTransform();
 }
 
+/** Compute balanced, non-overlapping 16:9 card sizing for #call-grid (1..16+ users + stream previews)
+ *  so odd rows stay centered, everything fits cleanly without overlapping controls, and large
+ *  channels scroll smoothly from the top without clipping the first row or leftmost strip card. */
+function layoutCallGrid() {
+  const stage = $("call-stage");
+  const wrap = $("call-strip-wrap");
+  const grid = $("call-grid");
+  if (!stage || stage.hidden || !wrap || !grid) return;
+
+  if (stage.classList.contains("has-streams")) {
+    grid.style.removeProperty("--card-w");
+    grid.classList.remove("is-overflowing");
+    grid.classList.toggle("is-strip-overflow", grid.scrollWidth > grid.clientWidth + 2);
+    return;
+  }
+
+  grid.classList.remove("is-strip-overflow");
+  const cards = grid.querySelectorAll(".call-card");
+  const n = cards.length;
+  if (!n) {
+    grid.style.removeProperty("--card-w");
+    grid.classList.remove("is-overflowing");
+    return;
+  }
+
+  const wrapRect = wrap.getBoundingClientRect();
+  const cs = getComputedStyle(grid);
+  const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+  const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+  const gap = parseFloat(cs.columnGap) || 12;
+  const availW = Math.max(160, wrapRect.width - padX - 2);
+  const fullStage = Boolean($("chat")?.classList.contains("is-chat-hidden"));
+  const availH = Math.max(
+    110,
+    fullStage
+      ? wrapRect.height - padY - 2
+      : (stage.classList.contains("has-height") ? wrapRect.height - padY - 2 : Math.min(wrapRect.height || 260, 280) - padY),
+  );
+  const hasPreview = Boolean(grid.querySelector(".stream-preview-card"));
+  const minW = fullStage ? (hasPreview ? 196 : 168) : (hasPreview ? 172 : 148);
+  const maxW = fullStage
+    ? (n === 1 ? 560 : n === 2 ? 480 : n <= 4 ? 420 : n <= 6 ? 380 : 300)
+    : (n === 1 ? 300 : n <= 3 ? 256 : 216);
+
+  let bestW = 0;
+  let bestRows = Infinity;
+  const maxCols = Math.min(n, Math.max(1, Math.floor((availW + gap) / (minW + gap))));
+  for (let cols = 1; cols <= Math.min(n, 5); cols++) {
+    const rows = Math.ceil(n / cols);
+    const wByWidth = (availW - gap * (cols - 1)) / cols;
+    const hByHeight = (availH - gap * (rows - 1)) / rows;
+    const wByHeight = hByHeight * (16 / 9);
+    const w = Math.min(maxW, wByWidth, wByHeight);
+    if (w > bestW * 1.03 || (w >= bestW * 0.92 && rows < bestRows)) {
+      bestW = w;
+      bestRows = rows;
+    }
+  }
+
+  let finalW;
+  let overflowing = false;
+  if (bestW >= minW) {
+    finalW = Math.floor(bestW);
+  } else {
+    overflowing = true;
+    const cols = Math.max(1, maxCols);
+    finalW = Math.floor(Math.min(maxW, (availW - gap * (cols - 1)) / cols));
+  }
+  grid.style.setProperty("--card-w", `${Math.max(132, finalW)}px`);
+  grid.classList.toggle("is-overflowing", overflowing);
+}
+
 function renderCall(next) {
   const c = next.call;
   setCollapseOpen("call-dock-wrap", Boolean(c));
@@ -2115,19 +2216,27 @@ function renderCall(next) {
     const sig = $("call-signal");
     const tip = $("call-ping-tip");
     const rtt = c.avgRttMs;
+    const connState = c.connectionState || "";
     if (sig) sig.classList.remove("good", "fair", "poor");
     if (tip) tip.classList.remove("good", "fair", "poor");
     if (typeof rtt === "number") {
       const ms = Math.round(rtt);
       const cls = rtt < 80 ? "good" : rtt < 180 ? "fair" : "poor";
-      const quality = cls === "good"
-        ? pick("Отличная связь", "Great connection")
-        : cls === "fair"
-          ? pick("Средняя связь", "Fair connection")
-          : pick("Высокий пинг", "High ping");
       if (sig) sig.classList.add(cls);
       if (tip) tip.classList.add(cls);
-      text("call-ping-tip-text", `${ms} ${pick("мс", "ms")} · ${quality}`);
+      text("call-ping-tip-text", `${ms} ${pick("мс", "ms")}`);
+    } else if (connState === "ready") {
+      if (sig) sig.classList.add("good");
+      if (tip) tip.classList.add("good");
+      text("call-ping-tip-text", pick("Подключено · ожидание участников", "Connected · waiting for others"));
+    } else if (connState === "relay") {
+      if (sig) sig.classList.add("fair");
+      if (tip) tip.classList.add("fair");
+      text("call-ping-tip-text", pick("Подключено · через релей", "Connected · via relay"));
+    } else if (connState === "direct") {
+      if (sig) sig.classList.add("good");
+      if (tip) tip.classList.add("good");
+      text("call-ping-tip-text", pick("Подключено", "Connected"));
     } else {
       text("call-ping-tip-text", c.outgoingRinging
         ? pick("Вызов…", "Calling…")
@@ -2172,6 +2281,18 @@ function renderCall(next) {
   const streams = allStreams.filter((s) => !(s.isSelf && c.previewSelf === false));
   const screenGrid = $("screen-grid");
   const hasStreams = streams.length > 0 && Boolean(c.screenUrl);
+
+  if (pendingWatchPeer) {
+    if (Date.now() - pendingWatchPeer.at > 12000) {
+      pendingWatchPeer = null;
+    } else if (c.chatId === pendingWatchPeer.chatId) {
+      const targetStream = streams.find((s) => s.id === pendingWatchPeer.peerId);
+      if (targetStream) {
+        watchedStreamIds = [targetStream.streamId];
+        pendingWatchPeer = null;
+      }
+    }
+  }
 
   watchedStreamIds = watchedStreamIds.filter((sid) => streams.some((s) => s.streamId === sid));
   focusedStreamId = watchedStreamIds[0] || null;
@@ -2434,10 +2555,14 @@ function renderCall(next) {
       scrim.className = "stream-preview-scrim";
       const meta = document.createElement("div");
       meta.className = "stream-preview-meta";
+      const ico = document.createElement("span");
+      ico.className = "stream-preview-ico";
+      ico.setAttribute("aria-hidden", "true");
+      ico.innerHTML = '<svg aria-hidden="true"><use href="#i-screen"/></svg>';
       const nm = document.createElement("span");
       nm.className = "stream-preview-name";
       nm.textContent = s.isSelf ? `${s.name} (${tr("Вы")})` : s.name;
-      meta.append(nm);
+      meta.append(ico, nm);
 
       const acts = document.createElement("div");
       acts.className = "stream-preview-actions";
@@ -2496,6 +2621,7 @@ function renderCall(next) {
     }
   }
   clampStageHeight();
+  layoutCallGrid();
   if (openingStage) animateCallStageOpen();
 }
 
@@ -3308,6 +3434,7 @@ let screenVolPct = 100;
 /// Stream ids currently watched in the stage above participants (1 = single, 2..4 = split-view).
 let watchedStreamIds = [];
 let focusedStreamId = null;
+let pendingWatchPeer = null;
 /// Slide-over server text chat drawer inside voice channels.
 let voiceDrawerOpen = false;
 /// Whether the bottom participant strip under the big watched stream is collapsed.
@@ -3539,6 +3666,8 @@ function playStateSounds(prev, next) {
     sfx.play("callJoin");
   } else if (pc && !nc) {
     sfx.play("callLeave");
+  } else if (pc && nc && pc.callId && nc.callId && pc.callId !== nc.callId) {
+    sfx.play("callJoin");
   } else if (pc && nc) {
     if (pc.muted !== nc.muted) sfx.play(nc.muted ? "mute" : "unmute");
     if (pc.deafened !== nc.deafened) sfx.play(nc.deafened ? "deafen" : "undeafen");
@@ -3967,6 +4096,44 @@ document.addEventListener("click", (e) => {
           clearTimeout(confirmLeaveServerTimer);
           closeDialogAnimated($("server-settings-modal"));
           send("leave_server", { server_id: srv.id });
+        }
+        break;
+      }
+      case "watch_voice_stream": {
+        const sid = b.dataset.serverId || activeServerObj(state)?.id;
+        const chId = b.dataset.channelId;
+        const chatId = b.dataset.chatId || (sid && chId ? `srv:${sid}:${chId}` : null);
+        const peerId = b.dataset.peerId;
+        const isSelfStream = b.dataset.isSelf === "1";
+        if (!sid || !chId || !chatId || !peerId) break;
+        const inThisChannel = state?.call?.chatId === chatId;
+        const viewingThisChannel = state?.activeChat === chatId;
+        if (isSelfStream && state?.call?.previewSelf === false) {
+          send("call_set_preview", { on: true });
+        }
+        const existingStream = inThisChannel
+          ? state?.call?.streams?.find((x) => x.id === peerId)
+          : null;
+        if (inThisChannel && viewingThisChannel && existingStream) {
+          pendingWatchPeer = null;
+          if (!watchedStreamIds.includes(existingStream.streamId)) {
+            const snap = captureCallStageSnapshot(existingStream.streamId);
+            watchedStreamIds = [existingStream.streamId];
+            focusedStreamId = existingStream.streamId;
+            renderCall(state);
+            layoutStreams();
+            animateCallStageFromSnapshot(snap, 250);
+            requestAnimationFrame(layoutStreams);
+          }
+        } else {
+          pendingWatchPeer = { chatId, peerId, at: Date.now() };
+          if (!inThisChannel) {
+            send("join_voice_channel", { server_id: sid, channel_id: chId });
+          }
+          if (!viewingThisChannel) {
+            send("open_chat", { chat_id: chatId });
+          }
+          if (!wide()) go("play");
         }
         break;
       }
@@ -4909,6 +5076,7 @@ window.addEventListener("blur", endStreamPan);
 // whenever the window, stage resizer, participant strip, or chat visibility changes.
 if (typeof ResizeObserver !== "undefined") {
   new ResizeObserver(() => layoutStreams()).observe($("screen-grid"));
+  new ResizeObserver(() => layoutCallGrid()).observe($("call-strip-wrap"));
 }
 
 // Double-click any screen tile to toggle true fullscreen (ignore bars).
@@ -4970,6 +5138,7 @@ function clampStageHeight() {
   if (Math.abs(clamped - cur) >= 1) {
     stage.style.setProperty("--stage-h", `${clamped}px`);
   }
+  layoutCallGrid();
 }
 window.addEventListener("resize", clampStageHeight);
 

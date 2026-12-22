@@ -182,7 +182,7 @@ impl Converter {
 struct Buffers {
     size: (u32, u32),
     converter: Option<Converter>,
-    staging: ID3D11Texture2D,
+    staging: [ID3D11Texture2D; 2],
 }
 
 pub(super) struct Readback {
@@ -190,7 +190,9 @@ pub(super) struct Readback {
     context: ID3D11DeviceContext,
     dst: (u32, u32),
     buffers: Option<Buffers>,
-    pending: Option<Instant>,
+    pending: [Option<Instant>; 2],
+    read_idx: usize,
+    write_idx: usize,
 }
 
 impl Readback {
@@ -200,7 +202,9 @@ impl Readback {
             context,
             dst,
             buffers: None,
-            pending: None,
+            pending: [None, None],
+            read_idx: 0,
+            write_idx: 0,
         }
     }
 
@@ -212,37 +216,36 @@ impl Readback {
         };
         let size = (desc.Width, desc.Height);
         let (width, height) = if gpu { self.dst } else { size };
-        let staging = texture(
-            &self.device,
-            &D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                Format: if gpu { DXGI_FORMAT_NV12 } else { desc.Format },
-                MipLevels: 1,
-                ArraySize: 1,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                ..Default::default()
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            Format: if gpu { DXGI_FORMAT_NV12 } else { desc.Format },
+            MipLevels: 1,
+            ArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
             },
-        )?;
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let s0 = texture(&self.device, &staging_desc)?;
+        let s1 = texture(&self.device, &staging_desc)?;
         Ok(Buffers {
             size,
             converter,
-            staging,
+            staging: [s0, s1],
         })
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending[self.write_idx].is_some()
     }
 
     pub(super) fn submit(&mut self, src: &ID3D11Texture2D) -> Result<()> {
-        if self.pending.is_some() {
-            return Ok(()); // Bounded queue. Never wait behind a busy game.
+        if self.busy() {
+            return Ok(()); // Both ping-pong slots in flight; never wait behind a busy game.
         }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { src.GetDesc(&mut desc) };
@@ -251,6 +254,9 @@ impl Readback {
             .as_ref()
             .is_none_or(|b| b.size != (desc.Width, desc.Height))
         {
+            self.pending = [None, None];
+            self.read_idx = 0;
+            self.write_idx = 0;
             self.buffers = Some(
                 self.buffers(&desc, true)
                     .or_else(|_| self.buffers(&desc, false))?,
@@ -259,27 +265,33 @@ impl Readback {
         if let Some(conv) = self.buffers.as_ref().and_then(|b| b.converter.as_ref())
             && conv.convert(&self.context, src).is_err()
         {
+            self.pending = [None, None];
+            self.read_idx = 0;
+            self.write_idx = 0;
             self.buffers = Some(self.buffers(&desc, false)?);
         }
         let b = self.buffers.as_ref().unwrap();
         let data = b.converter.as_ref().map_or(src, |c| &c.output);
+        let slot = self.write_idx;
         unsafe {
-            self.context.CopyResource(&b.staging, data);
+            self.context.CopyResource(&b.staging[slot], data);
             self.context.Flush();
         }
-        self.pending = Some(Instant::now());
+        self.pending[slot] = Some(Instant::now());
+        self.write_idx ^= 1;
         Ok(())
     }
 
     pub(super) fn read(&mut self, dst: &mut [u8]) -> Result<Option<(i32, i32)>> {
-        let Some(since) = self.pending else {
+        let slot = self.read_idx;
+        let Some(since) = self.pending[slot] else {
             return Ok(None);
         };
         let b = self.buffers.as_ref().unwrap();
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
             if let Err(e) = self.context.Map(
-                &b.staging,
+                &b.staging[slot],
                 0,
                 D3D11_MAP_READ,
                 D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
@@ -292,13 +304,14 @@ impl Readback {
                 }
                 return Err(e.into());
             }
-            self.pending = None;
+            self.pending[slot] = None;
+            self.read_idx ^= 1;
             let (w, h) = (self.dst.0 as usize, self.dst.1 as usize);
             let pitch = mapped.RowPitch as usize;
             let gpu = b.converter.is_some();
             let bytes = if gpu { w } else { b.size.0 as usize * 4 };
             if mapped.pData.is_null() || pitch < bytes {
-                self.context.Unmap(&b.staging, 0);
+                self.context.Unmap(&b.staging[slot], 0);
                 bail!("Invalid capture stride");
             }
             let rows = if gpu { h * 3 / 2 } else { b.size.1 as usize };
@@ -314,7 +327,7 @@ impl Readback {
             } else {
                 super::bgra_to_nv12(src, pitch, b.size.0 as usize, b.size.1 as usize, dst, w, h);
             }
-            self.context.Unmap(&b.staging, 0);
+            self.context.Unmap(&b.staging[slot], 0);
         }
         Ok(Some((b.size.0 as i32, b.size.1 as i32)))
     }
@@ -360,14 +373,18 @@ impl GraphicsCapture {
         let dxgi: IDXGIDevice = dev.cast()?;
         let device: IDirect3DDevice =
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, Self::FORMAT, 2, size)?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, Self::FORMAT, 3, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         if !show_cursor {
             session.SetIsCursorCaptureEnabled(false)?;
         }
-        let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan {
-            Duration: 10_000_000 / fps as i64,
-        });
+        // Only throttle WGC for low target FPS with 20% headroom: setting exact 16.66ms
+        // for 60 FPS beat-aliases against 59.94/60 Hz DWM and cuts output straight to 30 FPS.
+        if fps < 45 {
+            let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan {
+                Duration: 8_000_000 / fps.max(1) as i64,
+            });
+        }
         session.StartCapture()?;
         Ok(Self {
             pool,
@@ -393,12 +410,11 @@ impl GraphicsCapture {
         if self.reader.busy() {
             return Ok(false);
         }
-        // An empty pool returns a null WinRT frame. Keep the last image on
-        // static windows; never force the target application to paint.
+        // Drain to the freshest frame in the 3-slot pool so we never lag behind DWM.
         let Ok(mut frame) = self.pool.TryGetNextFrame() else {
             return Ok(ready);
         };
-        if let Ok(newer) = self.pool.TryGetNextFrame() {
+        while let Ok(newer) = self.pool.TryGetNextFrame() {
             frame.Close()?;
             frame = newer;
         }
@@ -407,7 +423,7 @@ impl GraphicsCapture {
             frame.Close()?;
         } else if size != self.size {
             frame.Close()?;
-            self.pool.Recreate(&self.device, Self::FORMAT, 2, size)?;
+            self.pool.Recreate(&self.device, Self::FORMAT, 3, size)?;
             self.size = size;
         } else {
             let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;

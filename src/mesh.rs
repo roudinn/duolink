@@ -6,7 +6,7 @@ use std::{
     net::{SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     time::{Duration, Instant},
@@ -33,10 +33,12 @@ const MAX_CONTROL_FRAME: usize = 24 * 1024 * 1024;
 const MAX_VIDEO_FRAME: usize = 4 * 1024 * 1024;
 const MAX_PEER_RELAY_FRAME: usize = 512 * 1024;
 const MAX_CLOUD_CTRL_FRAME: usize = 60 * 1024;
+const CLOUD_VIDEO_CHUNK_MAX: usize = 44_000;
+const CLOUD_VIDEO_MAX_CHUNKS: usize = 16;
+const CLOUD_VIDEO_QUEUE_CAP: usize = 16;
 const RELAY_PEER_TTL: Duration = Duration::from_secs(20);
-/// Tight per-peer video queue: bounds latency tightly (< 135 ms at 60 FPS) so congestion
-/// triggers smooth FPS adaptation before multi-second buffering or GOP drops occur.
-const VIDEO_QUEUE_CAP: usize = 8;
+/// Tight per-peer video queue: enough headroom for 60 FPS IDR bursts while bounding latency.
+const VIDEO_QUEUE_CAP: usize = 12;
 
 /// Result of queueing a video frame across active viewers.
 #[derive(Clone, Copy, Debug, Default)]
@@ -45,6 +47,8 @@ pub struct VideoSendStatus {
     pub dropped: bool,
     /// True if at least one viewer's queue is under pressure (>= 50% full) or awaiting a keyframe.
     pub congested: bool,
+    /// True if every active viewer currently relies on Tier-3 Cloud WSS fallback.
+    pub cloud_only: bool,
 }
 
 const TAG_VOICE: u8 = 0x01;
@@ -52,9 +56,13 @@ const TAG_SCREEN_AUDIO: u8 = 0x02;
 const TAG_RELAY_VOICE_OUT: u8 = 0x04;
 const TAG_RELAY_VOICE_IN: u8 = 0x05;
 const TAG_VIDEO_STREAM: u8 = 0x10;
+const TAG_RELAY_VIDEO_OUT: u8 = 0x11;
+const TAG_RELAY_VIDEO_IN: u8 = 0x12;
+const TAG_CLOUD_VIDEO: u8 = 0x13;
 
 const CLOUD_KIND_CTRL: u8 = 0x01;
 const CLOUD_KIND_VOICE: u8 = 0x02;
+const CLOUD_RTT_NONE: u32 = u32::MAX;
 
 fn derive_relay_key(my_secret: &[u8; 32], peer_pub: &[u8; 32]) -> Option<LessSafeKey> {
     let secret = StaticSecret::from(*my_secret);
@@ -168,15 +176,21 @@ pub enum MeshPacket {
     CallJoin {
         call_id: String,
         chat_id: String,
+        #[serde(default)]
+        seq: u64,
     },
     CallLeave {
         call_id: String,
+        #[serde(default)]
+        seq: u64,
     },
     CallState {
         call_id: String,
         muted: bool,
         deafened: bool,
         sharing: bool,
+        #[serde(default)]
+        seq: u64,
     },
     ScreenStart {
         call_id: String,
@@ -217,6 +231,16 @@ pub enum MeshPacket {
         deafened: bool,
         sharing: bool,
         joined_at: u64,
+        #[serde(default)]
+        seq: u64,
+        #[serde(default)]
+        elapsed_secs: Option<u64>,
+    },
+    /// Active pull query asking server members to immediately reply with their
+    /// ground-truth `VoicePresence` (either current channel or `None`), eliminating
+    /// empty-channel blind spots and stale ghosts on launch/reconnect/server switch.
+    VoiceSyncReq {
+        server_id: String,
     },
     /// 1-hop E2E encrypted relay for two peers in a group with dual strict NAT.
     Relay {
@@ -250,6 +274,22 @@ struct VideoOutFrame {
     data: Bytes,
 }
 
+struct RelayVideoOutFrame {
+    dest: [u8; 32],
+    keyframe: bool,
+    sealed: Bytes,
+}
+
+struct CloudVideoReasm {
+    call_hash: u32,
+    frame_id: u32,
+    keyframe: bool,
+    ts_ms: u64,
+    total: u8,
+    received: u8,
+    chunks: Vec<Option<Vec<u8>>>,
+}
+
 struct PeerEntry {
     conn: Connection,
     is_client: bool,
@@ -257,6 +297,8 @@ struct PeerEntry {
     peer_fp: Option<[u8; 32]>,
     video_tx: tokio::sync::mpsc::Sender<VideoOutFrame>,
     video_need_kf: Arc<AtomicBool>,
+    relay_video_tx: tokio::sync::mpsc::Sender<RelayVideoOutFrame>,
+    relay_video_need_kf: Arc<Mutex<HashMap<[u8; 32], bool>>>,
 }
 
 struct DialSlot {
@@ -282,7 +324,11 @@ struct Shared {
     relayed_peers: Mutex<HashMap<[u8; 32], (RelayRoute, Instant)>>,
     cloud_url: Mutex<Option<String>>,
     cloud_connected: AtomicBool,
+    cloud_rtt_ms: AtomicU32,
     cloud_tx: Mutex<Option<tokio::sync::mpsc::Sender<CloudOut>>>,
+    cloud_video_tx: Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
+    cloud_video_need_kf: Mutex<HashMap<[u8; 32], bool>>,
+    cloud_video_rx: Mutex<HashMap<[u8; 32], CloudVideoReasm>>,
     cloud_topics: Mutex<Vec<String>>,
     cloud_task: Mutex<Option<tokio::task::AbortHandle>>,
     dialing: Mutex<HashMap<[u8; 32], DialSlot>>,
@@ -335,7 +381,7 @@ impl Shared {
             .contains(peer)
     }
 
-    fn pick_relay_helper(&self, target: &[u8; 32]) -> Option<Connection> {
+    fn pick_relay_helper_key(&self, target: &[u8; 32]) -> Option<[u8; 32]> {
         let helpers = self
             .relay_helpers
             .lock()
@@ -350,10 +396,15 @@ impl Shared {
             if let Some(entry) = peers.get(&h)
                 && entry.conn.close_reason().is_none()
             {
-                return Some(entry.conn.clone());
+                return Some(h);
             }
         }
         None
+    }
+
+    fn pick_relay_helper(&self, target: &[u8; 32]) -> Option<Connection> {
+        let key = self.pick_relay_helper_key(target)?;
+        self.direct_conn(&key)
     }
 
     fn auth_proof(&self, peer_pub: &[u8; 32], target_cert_fp: &[u8; 32]) -> Option<[u8; 32]> {
@@ -437,7 +488,11 @@ impl PeerMesh {
             relayed_peers: Mutex::new(HashMap::new()),
             cloud_url: Mutex::new(None),
             cloud_connected: AtomicBool::new(false),
+            cloud_rtt_ms: AtomicU32::new(CLOUD_RTT_NONE),
             cloud_tx: Mutex::new(None),
+            cloud_video_tx: Mutex::new(None),
+            cloud_video_need_kf: Mutex::new(HashMap::new()),
+            cloud_video_rx: Mutex::new(HashMap::new()),
             cloud_topics: Mutex::new(Vec::new()),
             cloud_task: Mutex::new(None),
             dialing: Mutex::new(HashMap::new()),
@@ -694,19 +749,42 @@ impl PeerMesh {
         set
     }
 
+    pub fn cloud_rtt_ms(&self) -> Option<f64> {
+        if !self.is_cloud_connected() {
+            return None;
+        }
+        let ms = self.shared.cloud_rtt_ms.load(Ordering::Relaxed);
+        (ms != CLOUD_RTT_NONE).then_some(ms as f64)
+    }
+
     pub fn voice_delivery(&self, peer: &[u8; 32]) -> Option<(u64, u64)> {
-        let path = self.shared.direct_conn(peer)?.stats().path;
-        Some((path.sent_packets, path.lost_packets))
+        if let Some(conn) = self.shared.direct_conn(peer) {
+            let path = conn.stats().path;
+            return Some((path.sent_packets, path.lost_packets));
+        }
+        if let Some(RelayRoute::Peer(h)) = self.shared.learned_relay_route(peer)
+            && let Some(conn) = self.shared.direct_conn(&h)
+        {
+            let path = conn.stats().path;
+            return Some((path.sent_packets, path.lost_packets));
+        }
+        None
     }
 
     pub fn peer_rtt_ms(&self, peer: &[u8; 32]) -> Option<f64> {
-        self.shared
-            .peers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(peer)
-            .filter(|e| e.conn.close_reason().is_none())
-            .map(|e| e.conn.rtt().as_secs_f64() * 1000.0)
+        if let Some(conn) = self.shared.direct_conn(peer) {
+            return Some(conn.rtt().as_secs_f64() * 1000.0);
+        }
+        match self.shared.learned_relay_route(peer) {
+            Some(RelayRoute::Peer(h)) => {
+                self.shared
+                    .direct_conn(&h)
+                    .map(|c| c.rtt().as_secs_f64() * 2000.0)
+                    .or_else(|| self.cloud_rtt_ms())
+            }
+            Some(RelayRoute::Cloud) => self.cloud_rtt_ms(),
+            None => None,
+        }
     }
 
     /// Closes and removes any active P2P connection and relay state for `peer` (e.g. when unfriended).
@@ -964,9 +1042,16 @@ impl PeerMesh {
 
         // Route selection avoids 1-hop helper blackholes:
         // - Proven Peer(h): use proven helper h, fallback to Cloud if h went offline.
-        // - Proven Cloud: go straight to Cloud WSS without hitting an unrelated helper.
+        // - Proven Cloud: go straight to Cloud WSS; for call/screen control packets also probe
+        //   a direct 1-hop helper when available so video/audio can upgrade off Cloud onto 1-hop P2P.
         // - Unknown (cold start): probe both 1-hop helper and Cloud so the first reply
         //   locks onto whichever path actually reaches `peer`.
+        let want_peer_upgrade = matches!(
+            packet,
+            MeshPacket::CallJoin { .. }
+                | MeshPacket::ScreenStart { .. }
+                | MeshPacket::ScreenKeyframeReq { .. }
+        );
         match learned {
             Some(RelayRoute::Peer(h)) => {
                 if let Some(conn) = self.shared.direct_conn(&h)
@@ -977,12 +1062,15 @@ impl PeerMesh {
                 send_via_cloud()
             }
             Some(RelayRoute::Cloud) => {
-                if send_via_cloud() {
-                    return true;
-                }
-                self.shared
-                    .pick_relay_helper(&peer)
-                    .is_some_and(send_via_helper)
+                let via_cloud = send_via_cloud();
+                let via_helper = if want_peer_upgrade || !via_cloud {
+                    self.shared
+                        .pick_relay_helper(&peer)
+                        .is_some_and(send_via_helper)
+                } else {
+                    false
+                };
+                via_cloud || via_helper
             }
             None => {
                 let via_helper = self
@@ -1033,7 +1121,7 @@ impl PeerMesh {
                     && entry.conn.close_reason().is_none()
                 {
                     let _ = entry.conn.send_datagram(bytes.clone());
-                } else if tag == TAG_VOICE {
+                } else if tag == TAG_VOICE || tag == TAG_SCREEN_AUDIO {
                     need_fallback.push(*peer);
                 }
             }
@@ -1080,7 +1168,13 @@ impl PeerMesh {
                     }
                 }
                 Some(RelayRoute::Cloud) => {
-                    if !send_cloud_dg()
+                    // For screen-share audio, prefer a 1-hop helper if one exists,
+                    // falling back to Cloud WSS when no mutual helper is online (e.g. 1-on-1 call).
+                    if tag == TAG_SCREEN_AUDIO
+                        && let Some(helper) = self.shared.pick_relay_helper(&peer)
+                    {
+                        send_peer_dg(helper);
+                    } else if !send_cloud_dg()
                         && let Some(helper) = self.shared.pick_relay_helper(&peer)
                     {
                         send_peer_dg(helper);
@@ -1088,19 +1182,24 @@ impl PeerMesh {
                 }
                 None => {
                     // Cold start before first incoming relayed frame: send over Cloud WSS
-                    // (guaranteed reachable) and candidate 1-hop helper so audio never blackholes.
+                    // and candidate 1-hop helper so audio never blackholes.
                     if let Some(helper) = self.shared.pick_relay_helper(&peer) {
                         send_peer_dg(helper);
+                        if tag == TAG_VOICE {
+                            let _ = send_cloud_dg();
+                        }
+                    } else {
+                        let _ = send_cloud_dg();
                     }
-                    let _ = send_cloud_dg();
                 }
             }
         }
     }
 
     /// Sends an encoded H.264 Annex-B video frame to viewers over an ordered per-peer QUIC
-    /// stream queue (one uni-stream per GOP: 0% out-of-order, 0% multi-second buffering).
-    /// Returns congestion/drop signals so the encoder can adapt FPS smoothly while keeping crispness.
+    /// stream queue (one uni-stream per GOP: 0% out-of-order, 0% multi-second buffering),
+    /// transparently falling back to 1-hop E2E Peer Relay when two viewers lack direct QUIC.
+    /// Returns congestion/drop signals so the encoder can adapt smoothly while keeping crispness.
     pub fn send_video_frame(
         &self,
         peers: &[[u8; 32]],
@@ -1113,19 +1212,24 @@ impl PeerMesh {
         if peers.is_empty() || data.is_empty() || data.len() > MAX_VIDEO_FRAME {
             return VideoSendStatus::default();
         }
-        let targets: Vec<(tokio::sync::mpsc::Sender<VideoOutFrame>, Arc<AtomicBool>)> = {
+        let mut direct_targets: Vec<(tokio::sync::mpsc::Sender<VideoOutFrame>, Arc<AtomicBool>)> =
+            Vec::new();
+        let mut need_relay: Vec<[u8; 32]> = Vec::new();
+        {
             let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
-            peers
-                .iter()
-                .filter_map(|p| {
-                    let e = guard.get(p)?;
-                    (e.conn.close_reason().is_none())
-                        .then(|| (e.video_tx.clone(), e.video_need_kf.clone()))
-                })
-                .collect()
-        };
+            for p in peers {
+                if let Some(e) = guard.get(p)
+                    && e.conn.close_reason().is_none()
+                {
+                    direct_targets.push((e.video_tx.clone(), e.video_need_kf.clone()));
+                } else {
+                    need_relay.push(*p);
+                }
+            }
+        }
+        let has_direct = !direct_targets.is_empty();
         let mut status = VideoSendStatus::default();
-        for (tx, need_kf) in targets {
+        for (tx, need_kf) in direct_targets {
             // Once a P-frame was dropped, skip all remaining P-frames of the broken GOP so we
             // don't flood the link with undecodable frames before the next clean IDR.
             if !keyframe && need_kf.load(Ordering::Relaxed) {
@@ -1156,6 +1260,173 @@ impl PeerMesh {
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
             }
         }
+
+        let mut sent_peer_relay = 0usize;
+        let mut sent_cloud_relay = 0usize;
+        if !need_relay.is_empty() {
+            // Build plaintext frame once per video tick for 1-hop Peer Relay.
+            let mut plain: Option<Vec<u8>> = None;
+            let cloud_vtx = self
+                .shared
+                .cloud_video_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+
+            for dest in need_relay {
+                let helper_key = match self.shared.learned_relay_route(&dest) {
+                    Some(RelayRoute::Peer(h)) if self.shared.direct_conn(&h).is_some() => Some(h),
+                    _ => self.shared.pick_relay_helper_key(&dest),
+                };
+                if let Some(helper_key) = helper_key {
+                    let helper_entry = {
+                        let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .get(&helper_key)
+                            .filter(|e| e.conn.close_reason().is_none())
+                            .map(|e| (e.relay_video_tx.clone(), e.relay_video_need_kf.clone()))
+                    };
+                    if let Some((tx, need_kf_map)) = helper_entry {
+                        sent_peer_relay += 1;
+                        if !keyframe
+                            && need_kf_map
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&dest)
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            status.congested = true;
+                            continue;
+                        }
+                        if tx.capacity() <= VIDEO_QUEUE_CAP / 2 {
+                            status.congested = true;
+                        }
+                        let plain_ref = plain.get_or_insert_with(|| {
+                            let mut buf = Vec::with_capacity(17 + data.len());
+                            buf.extend_from_slice(&call_hash.to_be_bytes());
+                            buf.extend_from_slice(&frame_id.to_be_bytes());
+                            buf.push(if keyframe { 1 } else { 0 });
+                            buf.extend_from_slice(&ts_ms.to_be_bytes());
+                            buf.extend_from_slice(&data);
+                            buf
+                        });
+                        let Some(sealed) = relay_seal(&self.shared.my_secret, &dest, plain_ref) else {
+                            continue;
+                        };
+                        let frame = RelayVideoOutFrame {
+                            dest,
+                            keyframe,
+                            sealed: Bytes::from(sealed),
+                        };
+                        match tx.try_send(frame) {
+                            Ok(()) => {
+                                if keyframe {
+                                    need_kf_map
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(dest, false);
+                                }
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                need_kf_map
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(dest, true);
+                                status.dropped = true;
+                                status.congested = true;
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                        }
+                        continue;
+                    }
+                }
+
+                // Tier 3: Last-resort E2E Cloud WSS Video Relay when neither direct QUIC
+                // nor a 1-hop mutual helper is available (e.g. 2 peers talking 1-on-1 behind
+                // dual strict NAT / VPN). Uses a dedicated low-priority bounded channel so
+                // voice and control packets ALWAYS jump ahead of video frames.
+                let Some(ref vtx) = cloud_vtx else { continue };
+                sent_cloud_relay += 1;
+                if !keyframe
+                    && self
+                        .shared
+                        .cloud_video_need_kf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&dest)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    status.congested = true;
+                    continue;
+                }
+                let chunks = build_cloud_video_frames(
+                    &self.shared.my_secret,
+                    &dest,
+                    call_hash,
+                    frame_id,
+                    keyframe,
+                    ts_ms,
+                    &data,
+                );
+                let Some(chunks) = chunks else {
+                    self.shared
+                        .cloud_video_need_kf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(dest, true);
+                    status.dropped = true;
+                    status.congested = true;
+                    continue;
+                };
+                // Keep P-frame latency tight (leave 4 slots headroom for keyframes);
+                // drop the whole frame atomically if all chunks won't fit.
+                let min_cap = if keyframe {
+                    chunks.len()
+                } else {
+                    chunks.len() + 4
+                };
+                if vtx.capacity() < min_cap {
+                    self.shared
+                        .cloud_video_need_kf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(dest, true);
+                    status.dropped = true;
+                    status.congested = true;
+                    continue;
+                }
+                if vtx.capacity() <= CLOUD_VIDEO_QUEUE_CAP / 2 {
+                    status.congested = true;
+                }
+                let mut all_ok = true;
+                for frame in chunks {
+                    if vtx.try_send(frame).is_err() {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    if keyframe {
+                        self.shared
+                            .cloud_video_need_kf
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(dest, false);
+                    }
+                } else {
+                    self.shared
+                        .cloud_video_need_kf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(dest, true);
+                    status.dropped = true;
+                    status.congested = true;
+                }
+            }
+        }
+        status.cloud_only = !has_direct && sent_peer_relay == 0 && sent_cloud_relay > 0;
         status
     }
 }
@@ -1327,6 +1598,9 @@ async fn register_and_pump(
 ) {
     let (video_tx, mut video_rx) = tokio::sync::mpsc::channel::<VideoOutFrame>(VIDEO_QUEUE_CAP);
     let video_need_kf = Arc::new(AtomicBool::new(false));
+    let (relay_video_tx, mut relay_video_rx) =
+        tokio::sync::mpsc::channel::<RelayVideoOutFrame>(VIDEO_QUEUE_CAP);
+    let relay_video_need_kf = Arc::new(Mutex::new(HashMap::<[u8; 32], bool>::new()));
     let accepted = {
         let mut peers = shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         let simultaneous_race = peers.get(&peer).is_some_and(|prev| {
@@ -1355,6 +1629,8 @@ async fn register_and_pump(
                         peer_fp,
                         video_tx,
                         video_need_kf: video_need_kf.clone(),
+                        relay_video_tx,
+                        relay_video_need_kf: relay_video_need_kf.clone(),
                     },
                 );
                 if let Some(prev) = old {
@@ -1373,6 +1649,8 @@ async fn register_and_pump(
                     peer_fp,
                     video_tx,
                     video_need_kf: video_need_kf.clone(),
+                    relay_video_tx,
+                    relay_video_need_kf: relay_video_need_kf.clone(),
                 },
             );
             if let Some(prev) = old
@@ -1586,50 +1864,269 @@ async fn register_and_pump(
         }
     });
 
+    let c_rvid = conn.clone();
+    let rnk_vid = relay_video_need_kf.clone();
+    let relay_vid_send_task = tokio::spawn(async move {
+        let mut streams: HashMap<[u8; 32], quinn::SendStream> = HashMap::new();
+        while let Some(frame) = relay_video_rx.recv().await {
+            if frame.keyframe
+                && let Some(mut old) = streams.remove(&frame.dest)
+            {
+                let stalled = rnk_vid
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&frame.dest)
+                    .copied()
+                    .unwrap_or(false);
+                if stalled || !relay_video_rx.is_empty() {
+                    let _ = old.reset(VarInt::from_u32(0));
+                } else {
+                    let _ = old.finish();
+                }
+            }
+            if !streams.contains_key(&frame.dest) {
+                if !frame.keyframe {
+                    rnk_vid
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(frame.dest, true);
+                    continue;
+                }
+                // Keep relayed-destination map bounded.
+                if streams.len() >= 16 {
+                    if let Some(evict) = streams.keys().next().copied()
+                        && let Some(mut s) = streams.remove(&evict)
+                    {
+                        let _ = s.reset(VarInt::from_u32(0));
+                    }
+                }
+                let mut open_hdr = [0u8; 33];
+                open_hdr[0] = TAG_RELAY_VIDEO_OUT;
+                open_hdr[1..33].copy_from_slice(&frame.dest);
+                let opened = tokio::time::timeout(Duration::from_millis(600), async {
+                    let mut s = c_rvid.open_uni().await?;
+                    s.write_all(&open_hdr).await?;
+                    Ok::<quinn::SendStream, anyhow::Error>(s)
+                })
+                .await;
+                match opened {
+                    Ok(Ok(s)) => {
+                        streams.insert(frame.dest, s);
+                    }
+                    _ => {
+                        rnk_vid
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(frame.dest, true);
+                        continue;
+                    }
+                }
+            }
+            let len_bytes = (frame.sealed.len() as u32).to_be_bytes();
+            let write_res = if let Some(stream) = streams.get_mut(&frame.dest) {
+                tokio::time::timeout(Duration::from_millis(450), async {
+                    stream.write_all(&len_bytes).await?;
+                    stream.write_all(&frame.sealed).await
+                })
+                .await
+            } else {
+                continue;
+            };
+            if !matches!(write_res, Ok(Ok(()))) {
+                if let Some(mut bad) = streams.remove(&frame.dest) {
+                    let _ = bad.reset(VarInt::from_u32(0));
+                }
+                rnk_vid
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(frame.dest, true);
+            }
+        }
+        for (_, mut old) in streams {
+            let _ = old.finish();
+        }
+    });
+
     let s_uni = shared.clone();
     let c_uni = conn.clone();
     let latest_gop = Arc::new(AtomicU64::new(0));
+    let relayed_gops: Arc<Mutex<HashMap<[u8; 32], Arc<AtomicU64>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let uni_task = tokio::spawn(async move {
         while let Ok(mut recv) = c_uni.accept_uni().await {
             let s = s_uni.clone();
             let gop_counter = latest_gop.clone();
+            let relayed_gops = relayed_gops.clone();
             tokio::spawn(async move {
                 // Stream IDs follow send order. A stalled, older IDR may finish
                 // downloading after a newer one and must not supersede it.
                 let stream_gop = recv.id().index() + 1;
-                let mut synced = false;
-                loop {
-                    let mut hdr = [0u8; 22];
-                    if recv.read_exact(&mut hdr).await.is_err() || hdr[0] != TAG_VIDEO_STREAM {
-                        break;
+                let mut first = [0u8; 1];
+                if recv.read_exact(&mut first).await.is_err() {
+                    return;
+                }
+                match first[0] {
+                    TAG_VIDEO_STREAM => {
+                        let mut synced = false;
+                        let mut first_hdr = true;
+                        loop {
+                            let mut hdr = [0u8; 22];
+                            if first_hdr {
+                                hdr[0] = TAG_VIDEO_STREAM;
+                                first_hdr = false;
+                                if recv.read_exact(&mut hdr[1..]).await.is_err() {
+                                    break;
+                                }
+                            } else if recv.read_exact(&mut hdr).await.is_err()
+                                || hdr[0] != TAG_VIDEO_STREAM
+                            {
+                                break;
+                            }
+                            let call_hash = u32::from_be_bytes(hdr[1..5].try_into().unwrap());
+                            let frame_id = u32::from_be_bytes(hdr[5..9].try_into().unwrap());
+                            let keyframe = (hdr[9] & 1) != 0;
+                            let ts_ms = u64::from_be_bytes(hdr[10..18].try_into().unwrap());
+                            let len = u32::from_be_bytes(hdr[18..22].try_into().unwrap()) as usize;
+                            let Some(data) =
+                                read_bounded_exact(&mut recv, len, MAX_VIDEO_FRAME).await
+                            else {
+                                break;
+                            };
+                            if keyframe {
+                                gop_counter.fetch_max(stream_gop, Ordering::AcqRel);
+                                synced = true;
+                            }
+                            if stream_gop < gop_counter.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if !synced {
+                                continue;
+                            }
+                            let sink = s
+                                .video_sink
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(sink) = sink {
+                                sink(peer, call_hash, frame_id, keyframe, ts_ms, Bytes::from(data));
+                            }
+                        }
                     }
-                    let call_hash = u32::from_be_bytes(hdr[1..5].try_into().unwrap());
-                    let frame_id = u32::from_be_bytes(hdr[5..9].try_into().unwrap());
-                    let keyframe = (hdr[9] & 1) != 0;
-                    let ts_ms = u64::from_be_bytes(hdr[10..18].try_into().unwrap());
-                    let len = u32::from_be_bytes(hdr[18..22].try_into().unwrap()) as usize;
-                    let Some(data) = read_bounded_exact(&mut recv, len, MAX_VIDEO_FRAME).await
-                    else {
-                        break;
-                    };
-                    if keyframe {
-                        gop_counter.fetch_max(stream_gop, Ordering::AcqRel);
-                        synced = true;
+                    TAG_RELAY_VIDEO_OUT => {
+                        // Helper pipes E2E encrypted GOP stream verbatim to `dest` without decrypting.
+                        let mut dest = [0u8; 32];
+                        if recv.read_exact(&mut dest).await.is_err()
+                            || dest == s.my_public
+                            || !s.is_allowed(&dest)
+                        {
+                            return;
+                        }
+                        let Some(target_conn) = s.direct_conn(&dest) else {
+                            return;
+                        };
+                        let mut out_hdr = [0u8; 33];
+                        out_hdr[0] = TAG_RELAY_VIDEO_IN;
+                        out_hdr[1..33].copy_from_slice(&peer);
+                        let Ok(Ok(mut out_stream)) =
+                            tokio::time::timeout(Duration::from_millis(600), async {
+                                let mut os = target_conn.open_uni().await?;
+                                os.write_all(&out_hdr).await?;
+                                Ok::<quinn::SendStream, anyhow::Error>(os)
+                            })
+                            .await
+                        else {
+                            return;
+                        };
+                        let max_sealed = MAX_VIDEO_FRAME + 128;
+                        loop {
+                            let mut len_buf = [0u8; 4];
+                            if recv.read_exact(&mut len_buf).await.is_err() {
+                                let _ = out_stream.finish();
+                                break;
+                            }
+                            let len = u32::from_be_bytes(len_buf) as usize;
+                            let Some(sealed) = read_bounded_exact(&mut recv, len, max_sealed).await
+                            else {
+                                let _ = out_stream.reset(VarInt::from_u32(0));
+                                break;
+                            };
+                            let fwd = tokio::time::timeout(Duration::from_millis(450), async {
+                                out_stream.write_all(&len_buf).await?;
+                                out_stream.write_all(&sealed).await
+                            })
+                            .await;
+                            if !matches!(fwd, Ok(Ok(()))) {
+                                let _ = out_stream.reset(VarInt::from_u32(0));
+                                break;
+                            }
+                        }
                     }
-                    if stream_gop < gop_counter.load(Ordering::Acquire) {
-                        break;
+                    TAG_RELAY_VIDEO_IN => {
+                        // Recipient decrypts pairwise E2E video GOP forwarded by a mutual helper.
+                        let mut src = [0u8; 32];
+                        if recv.read_exact(&mut src).await.is_err()
+                            || src == s.my_public
+                            || !s.is_allowed(&src)
+                        {
+                            return;
+                        }
+                        let src_gop = {
+                            let mut map = relayed_gops.lock().unwrap_or_else(|e| e.into_inner());
+                            map.entry(src)
+                                .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+                                .clone()
+                        };
+                        let max_sealed = MAX_VIDEO_FRAME + 128;
+                        let mut synced = false;
+                        loop {
+                            let mut len_buf = [0u8; 4];
+                            if recv.read_exact(&mut len_buf).await.is_err() {
+                                break;
+                            }
+                            let len = u32::from_be_bytes(len_buf) as usize;
+                            let Some(sealed) = read_bounded_exact(&mut recv, len, max_sealed).await
+                            else {
+                                break;
+                            };
+                            let Some(plain) = relay_open(&s.my_secret, &src, &sealed) else {
+                                break;
+                            };
+                            if plain.len() <= 17 {
+                                continue;
+                            }
+                            let call_hash = u32::from_be_bytes(plain[0..4].try_into().unwrap());
+                            let frame_id = u32::from_be_bytes(plain[4..8].try_into().unwrap());
+                            let keyframe = (plain[8] & 1) != 0;
+                            let ts_ms = u64::from_be_bytes(plain[9..17].try_into().unwrap());
+                            if keyframe {
+                                src_gop.fetch_max(stream_gop, Ordering::AcqRel);
+                                synced = true;
+                            }
+                            if stream_gop < src_gop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if !synced {
+                                continue;
+                            }
+                            s.note_relayed(src, RelayRoute::Peer(peer));
+                            let sink = s
+                                .video_sink
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(sink) = sink {
+                                sink(
+                                    src,
+                                    call_hash,
+                                    frame_id,
+                                    keyframe,
+                                    ts_ms,
+                                    Bytes::copy_from_slice(&plain[17..]),
+                                );
+                            }
+                        }
                     }
-                    if !synced {
-                        continue;
-                    }
-                    let sink = s
-                        .video_sink
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    if let Some(sink) = sink {
-                        sink(peer, call_hash, frame_id, keyframe, ts_ms, Bytes::from(data));
-                    }
+                    _ => {}
                 }
             });
         }
@@ -1639,6 +2136,7 @@ async fn register_and_pump(
     bi_task.abort();
     dg_task.abort();
     vid_send_task.abort();
+    relay_vid_send_task.abort();
     uni_task.abort();
 
     let removed = {
@@ -1699,7 +2197,14 @@ async fn run_cloud_ws_loop(shared: Arc<Shared>, ws_url: String) {
             backoff_secs = 1;
             let (mut ws_write, mut ws_read) = ws_stream.split();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<CloudOut>(256);
+            let (vtx, mut vrx) = tokio::sync::mpsc::channel::<Vec<u8>>(CLOUD_VIDEO_QUEUE_CAP);
             *shared.cloud_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+            *shared.cloud_video_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(vtx);
+            shared
+                .cloud_video_need_kf
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             shared.cloud_connected.store(true, Ordering::Relaxed);
             shared.emit(MeshEvent::CloudStatus(true));
 
@@ -1720,10 +2225,57 @@ async fn run_cloud_ws_loop(shared: Arc<Shared>, ws_url: String) {
             ping_iv.tick().await;
             let mut watchdog_iv = tokio::time::interval(Duration::from_secs(2));
             watchdog_iv.tick().await;
-            let mut awaiting_pong: Option<Instant> = None;
+            // Measure initial Cloud WSS RTT right after handshake so voice status shows ping immediately.
+            let mut awaiting_pong: Option<Instant> = Some(Instant::now());
+            let _ = ws_write.send(WsMessage::Text("{\"t\":\"ping\"}".into())).await;
 
             loop {
                 tokio::select! {
+                    biased;
+                    incoming = ws_read.next() => {
+                        match incoming {
+                            Some(Ok(WsMessage::Binary(data))) => {
+                                awaiting_pong = None;
+                                handle_cloud_binary(&shared, &data);
+                            }
+                            Some(Ok(WsMessage::Text(txt))) => {
+                                if let Ok(ev) = serde_json::from_str::<CloudPushMsg>(txt.as_str()) {
+                                    if ev.t == "pong" {
+                                        if let Some(sent) = awaiting_pong.take() {
+                                            let ms = sent.elapsed().as_millis().clamp(1, 9999) as u32;
+                                            shared.cloud_rtt_ms.store(ms, Ordering::Relaxed);
+                                        }
+                                    } else {
+                                        awaiting_pong = None;
+                                        if ev.t == "ev"
+                                            && !ev.topic.is_empty()
+                                            && !ev.message.is_empty()
+                                        {
+                                            shared.emit(MeshEvent::CloudEvent {
+                                                topic: ev.topic,
+                                                time: ev.time,
+                                                message: ev.message,
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    awaiting_pong = None;
+                                }
+                            }
+                            Some(Ok(WsMessage::Ping(p))) => {
+                                awaiting_pong = None;
+                                let _ = ws_write.send(WsMessage::Pong(p)).await;
+                            }
+                            Some(Ok(WsMessage::Pong(_))) => {
+                                if let Some(sent) = awaiting_pong.take() {
+                                    let ms = sent.elapsed().as_millis().clamp(1, 9999) as u32;
+                                    shared.cloud_rtt_ms.store(ms, Ordering::Relaxed);
+                                }
+                            }
+                            Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                            _ => {}
+                        }
+                    }
                     _ = ping_iv.tick() => {
                         if awaiting_pong.is_none() {
                             awaiting_pong = Some(Instant::now());
@@ -1754,47 +2306,148 @@ async fn run_cloud_ws_loop(shared: Arc<Shared>, ws_url: String) {
                             None => break,
                         }
                     }
-                    incoming = ws_read.next() => {
-                        match incoming {
-                            Some(Ok(WsMessage::Binary(data))) => {
-                                awaiting_pong = None;
-                                handle_cloud_binary(&shared, &data);
-                            }
-                            Some(Ok(WsMessage::Text(txt))) => {
-                                awaiting_pong = None;
-                                if let Ok(ev) = serde_json::from_str::<CloudPushMsg>(txt.as_str())
-                                    && ev.t == "ev"
-                                    && !ev.topic.is_empty()
-                                    && !ev.message.is_empty()
-                                {
-                                    shared.emit(MeshEvent::CloudEvent {
-                                        topic: ev.topic,
-                                        time: ev.time,
-                                        message: ev.message,
-                                    });
+                    vbin = vrx.recv() => {
+                        match vbin {
+                            Some(bin) => {
+                                if ws_write.send(WsMessage::Binary(bin.into())).await.is_err() {
+                                    break;
                                 }
                             }
-                            Some(Ok(WsMessage::Ping(p))) => {
-                                awaiting_pong = None;
-                                let _ = ws_write.send(WsMessage::Pong(p)).await;
-                            }
-                            Some(Ok(WsMessage::Pong(_))) => {
-                                awaiting_pong = None;
-                            }
-                            Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
-                            _ => {}
+                            None => break,
                         }
                     }
                 }
             }
 
             *shared.cloud_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *shared.cloud_video_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            shared
+                .cloud_video_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            shared.cloud_rtt_ms.store(CLOUD_RTT_NONE, Ordering::Relaxed);
             if shared.cloud_connected.swap(false, Ordering::Relaxed) {
                 shared.emit(MeshEvent::CloudStatus(false));
             }
         }
         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
         backoff_secs = (backoff_secs * 2).min(15);
+    }
+}
+
+fn build_cloud_video_frames(
+    my_secret: &[u8; 32],
+    dest: &[u8; 32],
+    call_hash: u32,
+    frame_id: u32,
+    keyframe: bool,
+    ts_ms: u64,
+    data: &[u8],
+) -> Option<Vec<Vec<u8>>> {
+    if data.is_empty() {
+        return None;
+    }
+    let total = data.len().div_ceil(CLOUD_VIDEO_CHUNK_MAX);
+    if total == 0 || total > CLOUD_VIDEO_MAX_CHUNKS {
+        return None;
+    }
+    let mut frames = Vec::with_capacity(total);
+    let mut plain = Vec::with_capacity(20 + CLOUD_VIDEO_CHUNK_MAX.min(data.len()));
+    for (idx, chunk) in data.chunks(CLOUD_VIDEO_CHUNK_MAX).enumerate() {
+        plain.clear();
+        plain.push(TAG_CLOUD_VIDEO);
+        plain.extend_from_slice(&call_hash.to_be_bytes());
+        plain.extend_from_slice(&frame_id.to_be_bytes());
+        plain.push(if keyframe { 1 } else { 0 });
+        plain.push(idx as u8);
+        plain.push(total as u8);
+        plain.extend_from_slice(&ts_ms.to_be_bytes());
+        plain.extend_from_slice(chunk);
+        let sealed = relay_seal(my_secret, dest, &plain)?;
+        let mut ws_frame = Vec::with_capacity(1 + 32 + sealed.len());
+        ws_frame.push(CLOUD_KIND_CTRL);
+        ws_frame.extend_from_slice(dest);
+        ws_frame.extend_from_slice(&sealed);
+        frames.push(ws_frame);
+    }
+    Some(frames)
+}
+
+fn handle_cloud_video_chunk(shared: &Shared, src: [u8; 32], plain: &[u8]) {
+    // [TAG_CLOUD_VIDEO:1][call_hash:4][frame_id:4][flags:1][idx:1][total:1][ts_ms:8][payload...]
+    if plain.len() <= 20 {
+        return;
+    }
+    let call_hash = u32::from_be_bytes(plain[1..5].try_into().unwrap());
+    let frame_id = u32::from_be_bytes(plain[5..9].try_into().unwrap());
+    let keyframe = (plain[9] & 1) != 0;
+    let idx = plain[10] as usize;
+    let total = plain[11] as usize;
+    let ts_ms = u64::from_be_bytes(plain[12..20].try_into().unwrap());
+    if total == 0 || total > CLOUD_VIDEO_MAX_CHUNKS || idx >= total {
+        return;
+    }
+    let chunk = &plain[20..];
+
+    let completed: Option<(u32, u32, bool, u64, Bytes)> = if total == 1 {
+        shared
+            .cloud_video_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&src);
+        Some((call_hash, frame_id, keyframe, ts_ms, Bytes::copy_from_slice(chunk)))
+    } else {
+        let mut rx = shared
+            .cloud_video_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let slot = rx.entry(src).or_insert_with(|| CloudVideoReasm {
+            call_hash,
+            frame_id,
+            keyframe,
+            ts_ms,
+            total: total as u8,
+            received: 0,
+            chunks: vec![None; total],
+        });
+        if slot.call_hash != call_hash || slot.frame_id != frame_id || slot.total as usize != total {
+            *slot = CloudVideoReasm {
+                call_hash,
+                frame_id,
+                keyframe,
+                ts_ms,
+                total: total as u8,
+                received: 0,
+                chunks: vec![None; total],
+            };
+        }
+        if slot.chunks[idx].is_none() {
+            slot.chunks[idx] = Some(chunk.to_vec());
+            slot.received = slot.received.saturating_add(1);
+        }
+        if slot.received as usize == total {
+            let done = rx.remove(&src).unwrap();
+            let total_len: usize = done.chunks.iter().flatten().map(Vec::len).sum();
+            let mut full = Vec::with_capacity(total_len);
+            for part in done.chunks.into_iter().flatten() {
+                full.extend_from_slice(&part);
+            }
+            Some((done.call_hash, done.frame_id, done.keyframe, done.ts_ms, Bytes::from(full)))
+        } else {
+            None
+        }
+    };
+
+    if let Some((ch, fid, kf, ts, full)) = completed {
+        let sink = shared
+            .video_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            sink(src, ch, fid, kf, ts, full);
+        }
     }
 }
 
@@ -1814,7 +2467,9 @@ fn handle_cloud_binary(shared: &Shared, data: &[u8]) {
     };
     shared.note_relayed(src, RelayRoute::Cloud);
     if kind == CLOUD_KIND_CTRL {
-        if let Ok(packet) = serde_json::from_slice::<MeshPacket>(&plain)
+        if plain.first() == Some(&TAG_CLOUD_VIDEO) {
+            handle_cloud_video_chunk(shared, src, &plain);
+        } else if let Ok(packet) = serde_json::from_slice::<MeshPacket>(&plain)
             && !matches!(packet, MeshPacket::Relay { .. })
         {
             shared.emit(MeshEvent::Packet { from: src, packet });
@@ -2254,6 +2909,76 @@ mod tests {
     }
 
     #[test]
+    fn one_hop_peer_relay_delivers_video_and_screen_audio_between_unconnected_peers() {
+        let sa = StaticSecret::random_from_rng(OsRng);
+        let pa = PublicKey::from(&sa).to_bytes();
+        let sb = StaticSecret::random_from_rng(OsRng);
+        let pb = PublicKey::from(&sb).to_bytes();
+        let sc = StaticSecret::random_from_rng(OsRng);
+        let pc = PublicKey::from(&sc).to_bytes();
+
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let ma = PeerMesh::start(sa.to_bytes(), pa, wake.clone()).unwrap();
+        let mb = PeerMesh::start(sb.to_bytes(), pb, wake.clone()).unwrap();
+        let mc = PeerMesh::start(sc.to_bytes(), pc, wake).unwrap();
+
+        ma.set_allowed_peers([pb, pc].into());
+        mb.set_allowed_peers([pa, pc].into());
+        mc.set_allowed_peers([pa, pb].into());
+
+        // Only A <-> C and B <-> C have direct QUIC links; A and B have ZERO direct connection!
+        let (addrs_c, fp_c) = mc.local_candidates();
+        ma.connect(pc, addrs_c.clone(), fp_c.clone());
+        mb.connect(pc, addrs_c, fp_c);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ma.is_direct(&pc) || !mb.is_direct(&pc) || !mc.is_direct(&pa) || !mc.is_direct(&pb) {
+            assert!(std::time::Instant::now() < deadline, "A/B failed to connect to helper C");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        ma.set_relay_helpers([(pb, vec![pc])].into());
+        mb.set_relay_helpers([(pa, vec![pc])].into());
+
+        let video_got = Arc::new(Mutex::new(Vec::<(u32, bool, Vec<u8>)>::new()));
+        let vg = video_got.clone();
+        mb.set_video_sink(Some(Arc::new(move |from, hash, fid, kf, _ts, data| {
+            if from == pa && hash == 77 {
+                vg.lock().unwrap().push((fid, kf, data.to_vec()));
+            }
+        })));
+
+        let screen_audio_got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sag = screen_audio_got.clone();
+        mb.set_voice_sink(Some(Arc::new(move |from, is_screen, hash, seq, data| {
+            if from == pa && is_screen && hash == 77 && seq == 5 {
+                *sag.lock().unwrap() = data.to_vec();
+            }
+        })));
+
+        // Send a keyframe + delta frame + screen audio frame with zero direct A <-> B link!
+        let _ = ma.send_video_frame(&[pb], 77, 1, true, 100, Bytes::from_static(b"\x00\x00\x00\x01idr"));
+        let _ = ma.send_video_frame(&[pb], 77, 2, false, 116, Bytes::from_static(b"\x00\x00\x00\x01delta"));
+        ma.send_screen_audio(&[pb], 77, 5, b"relayed-game-audio");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            if video_got.lock().unwrap().len() >= 2
+                && screen_audio_got.lock().unwrap().as_slice() == b"relayed-game-audio"
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let frames = video_got.lock().unwrap().clone();
+        assert_eq!(frames.len(), 2, "expected IDR + P-frame over 1-hop E2E video relay");
+        assert_eq!(frames[0], (1, true, b"\x00\x00\x00\x01idr".to_vec()));
+        assert_eq!(frames[1], (2, false, b"\x00\x00\x00\x01delta".to_vec()));
+        assert_eq!(screen_audio_got.lock().unwrap().as_slice(), b"relayed-game-audio");
+        assert!(mb.peer_rtt_ms(&pa).is_some(), "relayed peer should report estimated RTT");
+    }
+
+    #[test]
     fn two_peers_authenticate_exchange_chat_voice_and_video() {
         let s1 = StaticSecret::random_from_rng(OsRng);
         let p1 = PublicKey::from(&s1).to_bytes();
@@ -2361,5 +3086,73 @@ mod tests {
         assert!(got_image, "original image not delivered");
         assert_eq!(voice_got.lock().unwrap().as_slice(), b"opus-frame");
         assert_eq!(video_got.lock().unwrap().as_slice(), b"\x00\x00\x00\x01h264");
+    }
+
+    #[test]
+    fn cloud_video_chunking_and_reassembly_roundtrip() {
+        let sa = StaticSecret::random_from_rng(OsRng);
+        let pa = PublicKey::from(&sa).to_bytes();
+        let sb = StaticSecret::random_from_rng(OsRng);
+        let pb = PublicKey::from(&sb).to_bytes();
+
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mb = PeerMesh::start(sb.to_bytes(), pb, wake).unwrap();
+        mb.set_allowed_peers([pa].into());
+
+        let received = Arc::new(Mutex::new(Vec::<(u32, bool, Vec<u8>)>::new()));
+        let rec_clone = received.clone();
+        mb.set_video_sink(Some(Arc::new(move |from, call_hash, fid, kf, ts_ms, data| {
+            assert_eq!(from, pa);
+            assert_eq!(call_hash, 0x1234_5678);
+            assert_eq!(ts_ms, 9876);
+            rec_clone.lock().unwrap().push((fid, kf, data.to_vec()));
+        })));
+
+        // Multi-chunk 105 KB keyframe (3 chunks) sent through CLOUD_KIND_CTRL binary relay format.
+        let big_kf: Vec<u8> = (0..105_000).map(|i| (i % 251) as u8).collect();
+        let frames = build_cloud_video_frames(
+            &sa.to_bytes(),
+            &pb,
+            0x1234_5678,
+            10,
+            true,
+            9876,
+            &big_kf,
+        )
+        .unwrap();
+        assert_eq!(frames.len(), 3);
+        for mut f in frames {
+            assert!(f.len() <= 65_536, "frame exceeds worker.js MAX_WS_CTRL");
+            // Simulate RelayHub rewriting dest_pubkey -> src_pubkey at bytes [1..33].
+            f[1..33].copy_from_slice(&pa);
+            handle_cloud_binary(&mb.shared, &f);
+        }
+
+        // Single-chunk P-frame follows cleanly.
+        let small_pf = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0xbc];
+        let p_frames = build_cloud_video_frames(
+            &sa.to_bytes(),
+            &pb,
+            0x1234_5678,
+            11,
+            false,
+            9876,
+            &small_pf,
+        )
+        .unwrap();
+        assert_eq!(p_frames.len(), 1);
+        for mut f in p_frames {
+            f[1..33].copy_from_slice(&pa);
+            handle_cloud_binary(&mb.shared, &f);
+        }
+
+        let got = received.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, 10);
+        assert!(got[0].1);
+        assert_eq!(got[0].2, big_kf);
+        assert_eq!(got[1].0, 11);
+        assert!(!got[1].1);
+        assert_eq!(got[1].2, small_pf);
     }
 }
