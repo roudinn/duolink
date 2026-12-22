@@ -3043,14 +3043,13 @@ function renderSettings(next) {
     $("cloud-status-note").style.color = hasCloud && next.cloudConnected ? "var(--good)" : "";
   }
   const u = next.update;
-  const busy = sessionBusy(next);
   const ready = u.state === "ready";
   const failedDetail = u.state === "failed" && typeof u.version === "string" ? u.version.trim() : "";
   const notes = {
     checking: tr("Проверяем…"),
     current: pick(`${next.version} · последняя версия`, `${next.version} · up to date`),
     downloading: pick(`Скачиваем ${u.version}…`, `Downloading ${u.version}…`),
-    ready: busy ? tr("Завершите сессию для обновления") : pick(`${u.version} после перезапуска`, `Restart to use ${u.version}`),
+    ready: pick(`${u.version} готова к установке`, `${u.version} ready to install`),
     failed: tr("Не удалось обновить. Проверьте ещё раз."),
   };
   text("update-note", notes[u.state] ?? pick(`Версия ${next.version}`, `Version ${next.version}`));
@@ -3060,13 +3059,13 @@ function renderSettings(next) {
   const updatePending = ["checking", "downloading"].includes(u.state);
   updateButton.dataset.action = ready ? "restart" : "check_update";
   if (updateButton.dataset.updateState !== u.state) updateButton.dataset.updateState = u.state;
-  updateButton.classList.toggle("primary", ready && !busy);
-  updateButton.disabled = updatePending || (ready && busy);
+  updateButton.classList.toggle("primary", ready);
+  updateButton.disabled = updatePending;
   const downloading = u.state === "downloading";
-  show("update-banner", (ready || downloading) && !busy);
+  show("update-banner", ready || downloading);
   show("update-restart", ready);
-  show("update-ready-pill", ready && !busy);
-  show("rail-update-pill", ready && !busy);
+  show("update-ready-pill", ready);
+  show("rail-update-pill", ready);
   if (ready) {
     const pillText = pick(`Обновить до ${u.version}`, `Update to ${u.version}`);
     text("update-title", pick(`Обновление ${u.version}`, `Update ${u.version}`));
@@ -3669,8 +3668,10 @@ function playStateSounds(prev, next) {
   } else if (pc && nc && pc.callId && nc.callId && pc.callId !== nc.callId) {
     sfx.play("callJoin");
   } else if (pc && nc) {
-    if (pc.muted !== nc.muted) sfx.play(nc.muted ? "mute" : "unmute");
-    if (pc.deafened !== nc.deafened) sfx.play(nc.deafened ? "deafen" : "undeafen");
+    if (!next.suppressControlSfx) {
+      if (pc.muted !== nc.muted) sfx.play(nc.muted ? "mute" : "unmute");
+      if (pc.deafened !== nc.deafened) sfx.play(nc.deafened ? "deafen" : "undeafen");
+    }
     const prevStreams = (pc.streams || []).length;
     const nextStreams = (nc.streams || []).length;
     if (nextStreams > prevStreams) sfx.play("screenStart");
@@ -4526,6 +4527,34 @@ document.addEventListener("click", (e) => {
       case "lightbox_scale":
         toggleLightboxScale();
         break;
+      case "lightbox_zoom_in":
+        stepLightboxZoom(1);
+        break;
+      case "lightbox_zoom_out":
+        stepLightboxZoom(-1);
+        break;
+      case "restart": {
+        const hasActiveSession = Boolean(state && (sessionBusy(state) || state.call));
+        if (hasActiveSession) {
+          const dlg = $("update-confirm-modal");
+          text("update-confirm-title", pick("Установить обновление?", "Install update?"));
+          text("update-confirm-text", pick(
+            "Текущий звонок или игровая сессия будет завершена автоматически, после чего Lineup перезапустится.",
+            "Your current call or game session will end automatically and Lineup will restart.",
+          ));
+          openDialogFrom(dlg, b);
+        } else {
+          send("restart");
+        }
+        break;
+      }
+      case "close_update_confirm":
+        closeDialogAnimated($("update-confirm-modal"));
+        break;
+      case "confirm_restart":
+        closeDialogAnimated($("update-confirm-modal"));
+        send("restart");
+        break;
       case "lightbox_save":
         if (lightboxFile) send("save_image", { file: lightboxFile, name: $("lightbox-caption").textContent });
         break;
@@ -4709,38 +4738,96 @@ function appendLinkified(el, textStr) {
 }
 
 let lightboxDrag = null;
+let lightboxScale = 1;
+let lightboxFitScale = 1;
+let lightboxIsAvatar = false;
 
-function sizeLightbox(native, point) {
-  const img = $("lightbox-img");
+function lightboxBounds() {
   const area = $("lightbox-viewport");
-  if (!img.naturalWidth || $("img-lightbox").hidden) return;
+  const img = $("lightbox-img");
+  const w = img.naturalWidth || 1;
+  const h = img.naturalHeight || 1;
+  const dpr = window.devicePixelRatio || 1;
+  const actual = 1 / dpr;
+  const maxFit = Math.min((area.offsetWidth - 48) / w, (area.offsetHeight - 40) / h);
+  let fit = Math.min(actual, maxFit);
+  // Small images & avatars (e.g. 128x128) open at a comfortable readable size instead of a tiny postage stamp.
+  if (lightboxIsAvatar || Math.max(w, h) < 320) {
+    const comfortTarget = Math.min(420, Math.min(area.offsetWidth - 64, area.offsetHeight - 64));
+    const comfortScale = comfortTarget / Math.max(w, h);
+    fit = Math.min(maxFit, Math.max(actual, comfortScale));
+  }
+  const minScale = Math.min(fit * 0.5, actual * 0.25);
+  const maxScale = Math.max(actual * 5, fit * 4);
+  return { area, img, w, h, actual, fit, minScale, maxScale };
+}
+
+function applyLightboxScale(nextScale, point) {
+  const { area, img, w, h, actual, fit, minScale, maxScale } = lightboxBounds();
+  if (!img.naturalWidth) return;
   cancelAnims(img);
   const old = img.getBoundingClientRect();
   const x = point && old.width ? (point.clientX - old.left) / old.width : 0.5;
   const y = point && old.height ? (point.clientY - old.top) / old.height : 0.5;
-  const w = img.naturalWidth, h = img.naturalHeight;
-  const actual = 1 / (window.devicePixelRatio || 1);
-  // Size the original directly. At 100% a source pixel occupies one screen pixel.
-  const fit = Math.min(actual, (area.offsetWidth - 32) / w, (area.offsetHeight - 24) / h);
-  const scale = native ? actual : fit;
-  img.style.width = w * scale + "px";
-  img.style.height = h * scale + "px";
-  img.classList.toggle("is-zoomed", native && fit < actual);
-  img.classList.toggle("is-native", fit === actual);
+  const scale = Math.max(minScale, Math.min(maxScale, nextScale));
+  lightboxScale = scale;
+  lightboxFitScale = fit;
+  const dispW = w * scale;
+  const dispH = h * scale;
+  img.style.width = dispW + "px";
+  img.style.height = dispH + "px";
+  const overflows = dispW > area.clientWidth + 1 || dispH > area.clientHeight + 1;
+  const isZoomed = overflows || scale > fit * 1.03;
+  img.classList.toggle("is-zoomed", isZoomed);
+  img.classList.toggle("is-panning-ready", overflows);
+  img.classList.remove("is-native");
   const button = $("lightbox-scale");
-  button.disabled = fit === actual;
-  button.textContent = native && fit < actual ? pick("Вписать", "Fit") : "100%";
-  button.title = native && fit < actual ? pick("Вписать в окно", "Fit to window")
-    : pick("Исходный размер", "Actual size");
+  button.disabled = false;
+  const pct = Math.round((scale / actual) * 100);
+  button.textContent = `${pct}%`;
+  button.title = Math.abs(scale - fit) > 0.02
+    ? pick("Сбросить масштаб (0)", "Reset zoom (0)")
+    : pick("Исходный размер / приблизить", "Actual size / zoom");
+  const zin = $("lightbox-zoom-in");
+  const zout = $("lightbox-zoom-out");
+  if (zin) zin.disabled = scale >= maxScale - 0.005;
+  if (zout) zout.disabled = scale <= minScale + 0.005;
   text("lightbox-dimensions", w + " × " + h);
   const rect = area.getBoundingClientRect();
-  area.scrollLeft = native ? x * w * scale - (point ? point.clientX - rect.left : area.clientWidth / 2) : 0;
-  area.scrollTop = native ? y * h * scale - (point ? point.clientY - rect.top : area.clientHeight / 2) : 0;
+  if (overflows) {
+    area.scrollLeft = x * dispW - (point ? point.clientX - rect.left : area.clientWidth / 2);
+    area.scrollTop = y * dispH - (point ? point.clientY - rect.top : area.clientHeight / 2);
+  } else {
+    area.scrollLeft = 0;
+    area.scrollTop = 0;
+  }
+}
+
+function sizeLightbox(native, point) {
+  const img = $("lightbox-img");
+  if (!img.naturalWidth) return;
+  const { actual, fit } = lightboxBounds();
+  applyLightboxScale(native ? actual : fit, point);
+}
+
+function stepLightboxZoom(dir, point) {
+  const img = $("lightbox-img");
+  if (!img.naturalWidth) return;
+  const factor = dir > 0 ? 1.25 : 1 / 1.25;
+  applyLightboxScale(lightboxScale * factor, point);
 }
 
 function toggleLightboxScale(point) {
-  if (!$("lightbox-scale").disabled) {
-    sizeLightbox(!$("lightbox-img").classList.contains("is-zoomed"), point);
+  const img = $("lightbox-img");
+  if (!img.naturalWidth) return;
+  const { actual, fit } = lightboxBounds();
+  // If image was shrunk to fit, toggle Fit <-> 100% native pixels; otherwise toggle Fit <-> 2x zoom.
+  if (fit < actual - 0.01) {
+    const atNative = Math.abs(lightboxScale - actual) < 0.02;
+    applyLightboxScale(atNative ? fit : actual, point);
+  } else {
+    const zoomedIn = lightboxScale > fit * 1.15;
+    applyLightboxScale(zoomedIn ? fit : fit * 2, point);
   }
 }
 
@@ -4748,24 +4835,30 @@ function openLightbox(src, caption, file, sourceEl = null) {
   const lb = $("img-lightbox");
   const img = $("lightbox-img");
   lightboxFile = file;
+  lightboxIsAvatar = !file && (src.startsWith("/av/") || Boolean(sourceEl?.closest?.(".avatar, .profile-avatar-btn")));
   lightboxSourceEl = sourceEl;
   lightboxDrag = null;
+  lightboxScale = 1;
+  lightboxFitScale = 1;
   clearTimeout(lightboxCloseTimer);
   lightboxCloseTimer = null;
   cancelAnims(img);
   const fromRect = sourceEl?.isConnected ? sourceEl.getBoundingClientRect() : null;
   lb.classList.remove("is-closing");
-  img.classList.remove("is-zoomed", "is-native");
+  img.classList.remove("is-zoomed", "is-native", "is-panning-ready");
+  img.classList.toggle("is-avatar-preview", lightboxIsAvatar);
   img.style.visibility = "hidden";
   img.alt = caption || "";
   text("lightbox-caption", caption || "");
   text("lightbox-dimensions", "");
   $("lightbox-open-file").hidden = !file;
   $("lightbox-save").hidden = !file;
-  $("lightbox-scale").disabled = true;
+  $("lightbox-scale").disabled = false;
   $("lightbox-scale").textContent = "100%";
   lb.hidden = false;
-  try { lb.showPopover?.(); } catch {}
+  try {
+    if (!lb.open) lb.showModal();
+  } catch {}
   $("lightbox-viewport").focus({ preventScroll: true });
   img.onload = () => {
     sizeLightbox(false);
@@ -4793,7 +4886,7 @@ function closeLightbox() {
   if (img.classList.contains("is-zoomed")) sizeLightbox(false);
   if (!canAnimate()) {
     lb.classList.remove("is-open", "is-closing");
-    try { if (lb.matches(":popover-open")) lb.hidePopover(); } catch {}
+    try { if (lb.open) lb.close(); } catch {}
     lb.hidden = true;
     if (img) {
       img.src = "";
@@ -4830,7 +4923,7 @@ function closeLightbox() {
     }
     if (!lb.classList.contains("is-closing")) return;
     lb.classList.remove("is-closing", "is-open");
-    try { if (lb.matches(":popover-open")) lb.hidePopover(); } catch {}
+    try { if (lb.open) lb.close(); } catch {}
     lb.hidden = true;
     cancelAnims(img);
     img.src = "";
@@ -4844,7 +4937,7 @@ const lightboxImg = $("lightbox-img");
 const lightboxViewport = $("lightbox-viewport");
 lightboxImg.addEventListener("pointerdown", (e) => {
   lightboxDrag = null;
-  if (e.button !== 0 || e.pointerType !== "mouse" || !lightboxImg.classList.contains("is-zoomed")) return;
+  if (e.button !== 0 || e.pointerType !== "mouse" || !lightboxImg.classList.contains("is-panning-ready")) return;
   lightboxDrag = { x: e.clientX, y: e.clientY, left: lightboxViewport.scrollLeft,
     top: lightboxViewport.scrollTop, moved: false };
   lightboxImg.setPointerCapture(e.pointerId);
@@ -4857,13 +4950,27 @@ lightboxImg.addEventListener("pointermove", (e) => {
   lightboxViewport.scrollLeft = lightboxDrag.left + dx;
   lightboxViewport.scrollTop = lightboxDrag.top + dy;
 });
+lightboxViewport.addEventListener("wheel", (e) => {
+  if ($("img-lightbox").hidden || !lightboxImg.naturalWidth) return;
+  e.preventDefault();
+  const step = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+  applyLightboxScale(lightboxScale * step, e);
+}, { passive: false });
+$("img-lightbox").addEventListener("cancel", (e) => {
+  e.preventDefault();
+  closeLightbox();
+});
 $("img-lightbox").addEventListener("click", (e) => {
   if (e.target === $("img-lightbox") || e.target === lightboxViewport) closeLightbox();
   else if (e.target === lightboxImg && !lightboxDrag?.moved) toggleLightboxScale(e);
   lightboxDrag = null;
 });
 window.addEventListener("resize", () => {
-  if (!$("img-lightbox").hidden) sizeLightbox(lightboxImg.classList.contains("is-zoomed"));
+  if (!$("img-lightbox").hidden) {
+    const ratio = lightboxFitScale > 0 ? lightboxScale / lightboxFitScale : 1;
+    const { fit } = lightboxBounds();
+    applyLightboxScale(fit * ratio);
+  }
 });
 
 document.addEventListener("click", (e) => {
@@ -5003,7 +5110,15 @@ function setStageFullscreen(streamId) {
 
 // Escape resets zoom first, then exits fullscreen, then unpins stream. '0' resets zoom.
 document.addEventListener("keydown", (e) => {
-  if (bindingHotkeyId || peerMenuId || friendMenuTarget || msgMenuTarget || document.querySelector("dialog[open]")) return;
+  if (bindingHotkeyId || peerMenuId || friendMenuTarget || msgMenuTarget) return;
+  if (!$("img-lightbox")?.hidden) {
+    if (e.key === "+" || e.key === "=") { e.preventDefault(); stepLightboxZoom(1); return; }
+    if (e.key === "-" || e.key === "_") { e.preventDefault(); stepLightboxZoom(-1); return; }
+    if (e.key === "0") { e.preventDefault(); sizeLightbox(false); return; }
+    if (e.key === "Escape") { e.preventDefault(); closeLightbox(); return; }
+    return;
+  }
+  if (document.querySelector("dialog[open]")) return;
   if (e.key === "0" && fsZoom > 1.01 && getActiveStreamTile() && !e.target.closest("input, textarea, select")) {
     setFsZoom(1);
     return;
@@ -5455,9 +5570,10 @@ $("avatar-file").addEventListener("change", (e) => {
         const comma = url.indexOf(",");
         return comma >= 0 ? url.slice(comma + 1) : url;
       };
-      const data_b64 = encodeSquare(128, 0.85);
+      let data_b64 = encodeSquare(320, 0.86);
+      if (data_b64.length > 90000) data_b64 = encodeSquare(256, 0.82);
       // Compact fallback for offline/inbox sync (fits within the 4 KB signalling limit;
-      // automatically upgraded to full 128x128 once direct P2P connects).
+      // automatically upgraded to full avatar once direct P2P connects).
       let thumb_b64 = encodeSquare(64, 0.55);
       if (thumb_b64.length > 2600) thumb_b64 = encodeSquare(48, 0.45);
       send("set_avatar", { data_b64, thumb_b64 });

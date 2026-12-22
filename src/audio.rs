@@ -1020,33 +1020,57 @@ impl Drop for GuestAudio {
 
 /// The invite sound, shipped inside the exe.
 const INVITE_SOUND: &[u8] = include_bytes!("../assets/invite.mp3");
+const MUTE_SOUND: &[u8] = include_bytes!("../assets/sounds/mute.mp3");
+const UNMUTE_SOUND: &[u8] = include_bytes!("../assets/sounds/unmute.mp3");
+const DEAFEN_SOUND: &[u8] = include_bytes!("../assets/sounds/deafen.mp3");
+const UNDEAFEN_SOUND: &[u8] = include_bytes!("../assets/sounds/undeafen.mp3");
 
-/// Plays the invite sound without blocking. Windows' own MCI player decodes
-/// the MP3, so no codec ships with DuoLink.
-pub fn play_chime() {
+/// Plays an embedded UI MP3 sound natively via Windows MCI without blocking.
+/// Used when WebView2 is hidden/minimized or unfocused behind a fullscreen game
+/// so hotkey mute/deafen and invite chimes always play instantaneously.
+fn play_embedded_mp3(bytes: &'static [u8], key: &'static str, volume: u32) {
     use windows::{Win32::Media::Multimedia::mciSendStringW, core::PCWSTR};
     static PLAYING: Mutex<()> = Mutex::new(());
-    thread::spawn(|| {
+    thread::spawn(move || {
         let Ok(_one_at_a_time) = PLAYING.lock() else { return };
-        let path = std::env::temp_dir().join("duolink-invite.mp3");
-        if std::fs::metadata(&path).map_or(true, |m| m.len() != INVITE_SOUND.len() as u64)
-            && std::fs::write(&path, INVITE_SOUND).is_err()
+        let path = std::env::temp_dir().join(format!("lineup-sfx-{key}.mp3"));
+        if std::fs::metadata(&path).map_or(true, |m| m.len() != bytes.len() as u64)
+            && std::fs::write(&path, bytes).is_err()
         {
             return;
         }
+        let alias = format!("lineup_sfx_{key}");
         let run = |command: String| {
             let wide: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
             unsafe { mciSendStringW(PCWSTR(wide.as_ptr()), None, None) }
         };
-        let _ = run("close duolink_invite".into());
-        if run(format!("open \"{}\" type mpegvideo alias duolink_invite", path.display())) != 0 {
+        let _ = run(format!("close {alias}"));
+        if run(format!("open \"{}\" type mpegvideo alias {alias}", path.display())) != 0 {
             return;
         }
-        let _ = run("setaudio duolink_invite volume to 700".into());
-        // `wait` holds the device until the sound ends, then it is closed.
-        let _ = run("play duolink_invite wait".into());
-        let _ = run("close duolink_invite".into());
+        let _ = run(format!("setaudio {alias} volume to {volume}"));
+        let _ = run(format!("play {alias} wait"));
+        let _ = run(format!("close {alias}"));
     });
+}
+
+/// Plays the invite sound without blocking. Windows' own MCI player decodes
+/// the MP3, so no codec ships with DuoLink.
+pub fn play_chime() {
+    play_embedded_mp3(INVITE_SOUND, "invite", 700);
+}
+
+/// Plays native mute/unmute/deafen/undeafen cues immediately when the app window
+/// is minimized, in tray, or occluded behind a fullscreen game.
+pub fn play_voice_cue(kind: &str) {
+    let (bytes, key) = match kind {
+        "mute" => (MUTE_SOUND, "mute"),
+        "unmute" => (UNMUTE_SOUND, "unmute"),
+        "deafen" => (DEAFEN_SOUND, "deafen"),
+        "undeafen" => (UNDEAFEN_SOUND, "undeafen"),
+        _ => return,
+    };
+    play_embedded_mp3(bytes, key, 850);
 }
 
 #[cfg(test)]

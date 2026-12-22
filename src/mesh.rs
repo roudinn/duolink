@@ -36,7 +36,9 @@ const MAX_CLOUD_CTRL_FRAME: usize = 60 * 1024;
 const CLOUD_VIDEO_CHUNK_MAX: usize = 44_000;
 const CLOUD_VIDEO_MAX_CHUNKS: usize = 16;
 const CLOUD_VIDEO_QUEUE_CAP: usize = 16;
-const RELAY_PEER_TTL: Duration = Duration::from_secs(20);
+const RELAY_PEER_TTL: Duration = Duration::from_secs(12);
+const PEER_RELAY_HOLD: Duration = Duration::from_secs(6);
+const MAX_RELAY_PROBE_HELPERS: usize = 4;
 /// Tight per-peer video queue: enough headroom for 60 FPS IDR bursts while bounding latency.
 const VIDEO_QUEUE_CAP: usize = 12;
 
@@ -350,10 +352,19 @@ impl Shared {
     }
 
     fn note_relayed(&self, peer: [u8; 32], route: RelayRoute) {
-        self.relayed_peers
+        let mut map = self
+            .relayed_peers
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(peer, (route, Instant::now()));
+            .unwrap_or_else(|e| e.into_inner());
+        if route == RelayRoute::Cloud
+            && let Some((RelayRoute::Peer(h), ts)) = map.get(&peer).copied()
+            && ts.elapsed() < PEER_RELAY_HOLD
+            && self.direct_conn(&h).is_some()
+        {
+            // Never let a stray delayed Cloud WSS packet downgrade an active, proven 1-hop P2P relay.
+            return;
+        }
+        map.insert(peer, (route, Instant::now()));
     }
 
     fn learned_relay_route(&self, peer: &[u8; 32]) -> Option<RelayRoute> {
@@ -400,6 +411,34 @@ impl Shared {
             }
         }
         None
+    }
+
+    fn pick_relay_helpers(&self, target: &[u8; 32], max: usize) -> Vec<Connection> {
+        let Some(helpers) = self
+            .relay_helpers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(target)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for h in helpers {
+            if h == *target || h == self.my_public {
+                continue;
+            }
+            if let Some(entry) = peers.get(&h)
+                && entry.conn.close_reason().is_none()
+            {
+                out.push(entry.conn.clone());
+                if out.len() >= max {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     fn pick_relay_helper(&self, target: &[u8; 32]) -> Option<Connection> {
@@ -1041,17 +1080,29 @@ impl PeerMesh {
         };
 
         // Route selection avoids 1-hop helper blackholes:
-        // - Proven Peer(h): use proven helper h, fallback to Cloud if h went offline.
-        // - Proven Cloud: go straight to Cloud WSS; for call/screen control packets also probe
-        //   a direct 1-hop helper when available so video/audio can upgrade off Cloud onto 1-hop P2P.
-        // - Unknown (cold start): probe both 1-hop helper and Cloud so the first reply
+        // - Proven Peer(h): use proven helper h; if h went offline, probe remaining helpers + Cloud.
+        // - Proven Cloud: send via Cloud WSS, and for call/voice/screen control packets ALSO probe
+        //   all online mutual helpers (up to 4) so traffic automatically upgrades off Cloudflare
+        //   onto a working 1-hop P2P relay without blackholing on a single disconnected helper.
+        // - Unknown (cold start): probe up to 4 online helpers AND Cloud so the first reply
         //   locks onto whichever path actually reaches `peer`.
         let want_peer_upgrade = matches!(
             packet,
             MeshPacket::CallJoin { .. }
+                | MeshPacket::CallState { .. }
+                | MeshPacket::VoicePresence { .. }
                 | MeshPacket::ScreenStart { .. }
                 | MeshPacket::ScreenKeyframeReq { .. }
         );
+        let probe_helpers = || -> bool {
+            let mut sent = false;
+            for conn in self.shared.pick_relay_helpers(&peer, MAX_RELAY_PROBE_HELPERS) {
+                if send_via_helper(conn) {
+                    sent = true;
+                }
+            }
+            sent
+        };
         match learned {
             Some(RelayRoute::Peer(h)) => {
                 if let Some(conn) = self.shared.direct_conn(&h)
@@ -1059,24 +1110,21 @@ impl PeerMesh {
                 {
                     return true;
                 }
-                send_via_cloud()
+                let via_other = probe_helpers();
+                let via_cloud = send_via_cloud();
+                via_other || via_cloud
             }
             Some(RelayRoute::Cloud) => {
                 let via_cloud = send_via_cloud();
                 let via_helper = if want_peer_upgrade || !via_cloud {
-                    self.shared
-                        .pick_relay_helper(&peer)
-                        .is_some_and(send_via_helper)
+                    probe_helpers()
                 } else {
                     false
                 };
                 via_cloud || via_helper
             }
             None => {
-                let via_helper = self
-                    .shared
-                    .pick_relay_helper(&peer)
-                    .is_some_and(send_via_helper);
+                let via_helper = probe_helpers();
                 let via_cloud = send_via_cloud();
                 via_helper || via_cloud
             }
@@ -1159,38 +1207,35 @@ impl PeerMesh {
                 }
                 false
             };
+            let probe_peer_dgs = || {
+                for helper in self.shared.pick_relay_helpers(&peer, MAX_RELAY_PROBE_HELPERS) {
+                    send_peer_dg(helper);
+                }
+            };
             match self.shared.learned_relay_route(&peer) {
                 Some(RelayRoute::Peer(h)) => {
                     if let Some(helper) = self.shared.direct_conn(&h) {
                         send_peer_dg(helper);
                     } else {
+                        probe_peer_dgs();
                         let _ = send_cloud_dg();
                     }
                 }
                 Some(RelayRoute::Cloud) => {
-                    // For screen-share audio, prefer a 1-hop helper if one exists,
-                    // falling back to Cloud WSS when no mutual helper is online (e.g. 1-on-1 call).
-                    if tag == TAG_SCREEN_AUDIO
-                        && let Some(helper) = self.shared.pick_relay_helper(&peer)
-                    {
-                        send_peer_dg(helper);
-                    } else if !send_cloud_dg()
-                        && let Some(helper) = self.shared.pick_relay_helper(&peer)
-                    {
-                        send_peer_dg(helper);
+                    let cloud_ok = send_cloud_dg();
+                    // Periodically probe all online mutual helpers (every 0.5 s = 25 frames, or
+                    // immediately if Cloud is unavailable) so voice automatically escapes a
+                    // TSPU-throttled Cloud WSS socket onto any working 1-hop P2P relay.
+                    if !cloud_ok || (tag == TAG_VOICE && seq % 25 == 0) {
+                        probe_peer_dgs();
                     }
                 }
                 None => {
                     // Cold start before first incoming relayed frame: send over Cloud WSS
-                    // and candidate 1-hop helper so audio never blackholes.
-                    if let Some(helper) = self.shared.pick_relay_helper(&peer) {
-                        send_peer_dg(helper);
-                        if tag == TAG_VOICE {
-                            let _ = send_cloud_dg();
-                        }
-                    } else {
-                        let _ = send_cloud_dg();
-                    }
+                    // and all online mutual helpers (up to 4) so audio never blackholes on a
+                    // single helper that lacks a direct link to `peer`.
+                    probe_peer_dgs();
+                    let _ = send_cloud_dg();
                 }
             }
         }
@@ -1276,6 +1321,7 @@ impl PeerMesh {
             for dest in need_relay {
                 let helper_key = match self.shared.learned_relay_route(&dest) {
                     Some(RelayRoute::Peer(h)) if self.shared.direct_conn(&h).is_some() => Some(h),
+                    Some(RelayRoute::Cloud) => None,
                     _ => self.shared.pick_relay_helper_key(&dest),
                 };
                 if let Some(helper_key) = helper_key {
@@ -1442,7 +1488,7 @@ impl Drop for PeerMesh {
 
 fn build_transport() -> TransportConfig {
     let mut transport = TransportConfig::default();
-    transport.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
+    transport.max_idle_timeout(Some(Duration::from_secs(8).try_into().unwrap()));
     // 1 s keepalive keeps NAT pinholes fresh and refreshes Quinn's live RTT even during silence.
     transport.keep_alive_interval(Some(Duration::from_secs(1)));
     transport.initial_rtt(Duration::from_millis(50));
@@ -2221,13 +2267,17 @@ async fn run_cloud_ws_loop(shared: Arc<Shared>, ws_url: String) {
                 let _ = ws_write.send(WsMessage::Text(sub_txt.into())).await;
             }
 
-            let mut ping_iv = tokio::time::interval(Duration::from_secs(15));
+            let mut ping_iv = tokio::time::interval(Duration::from_secs(5));
             ping_iv.tick().await;
             let mut watchdog_iv = tokio::time::interval(Duration::from_secs(2));
             watchdog_iv.tick().await;
             // Measure initial Cloud WSS RTT right after handshake so voice status shows ping immediately.
             let mut awaiting_pong: Option<Instant> = Some(Instant::now());
-            let _ = ws_write.send(WsMessage::Text("{\"t\":\"ping\"}".into())).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(4),
+                ws_write.send(WsMessage::Text("{\"t\":\"ping\"}".into())),
+            )
+            .await;
 
             loop {
                 tokio::select! {
@@ -2264,7 +2314,12 @@ async fn run_cloud_ws_loop(shared: Arc<Shared>, ws_url: String) {
                             }
                             Some(Ok(WsMessage::Ping(p))) => {
                                 awaiting_pong = None;
-                                let _ = ws_write.send(WsMessage::Pong(p)).await;
+                                if !matches!(
+                                    tokio::time::timeout(Duration::from_secs(4), ws_write.send(WsMessage::Pong(p))).await,
+                                    Ok(Ok(()))
+                                ) {
+                                    break;
+                                }
                             }
                             Some(Ok(WsMessage::Pong(_))) => {
                                 if let Some(sent) = awaiting_pong.take() {
@@ -2280,26 +2335,39 @@ async fn run_cloud_ws_loop(shared: Arc<Shared>, ws_url: String) {
                         if awaiting_pong.is_none() {
                             awaiting_pong = Some(Instant::now());
                         }
-                        if ws_write.send(WsMessage::Text("{\"t\":\"ping\"}".into())).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(4),
+                                ws_write.send(WsMessage::Text("{\"t\":\"ping\"}".into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
                     _ = watchdog_iv.tick() => {
-                        // Detect silent half-open TCP stalls (e.g. ISP DPI cut or Wi-Fi drop)
-                        // within 6 seconds instead of hanging for minutes.
-                        if awaiting_pong.is_some_and(|sent| sent.elapsed() > Duration::from_secs(6)) {
+                        // Detect silent half-open TCP stalls (e.g. ISP DPI 16 KB freeze or Wi-Fi drop)
+                        // within ~5-9 seconds instead of hanging for 21+ seconds.
+                        if awaiting_pong.is_some_and(|sent| sent.elapsed() > Duration::from_secs(4)) {
                             break;
                         }
                     }
                     out = rx.recv() => {
                         match out {
                             Some(CloudOut::Binary(bin)) => {
-                                if ws_write.send(WsMessage::Binary(bin.into())).await.is_err() {
+                                if !matches!(
+                                    tokio::time::timeout(Duration::from_secs(4), ws_write.send(WsMessage::Binary(bin.into()))).await,
+                                    Ok(Ok(()))
+                                ) {
                                     break;
                                 }
                             }
                             Some(CloudOut::Text(txt)) => {
-                                if ws_write.send(WsMessage::Text(txt.into())).await.is_err() {
+                                if !matches!(
+                                    tokio::time::timeout(Duration::from_secs(4), ws_write.send(WsMessage::Text(txt.into()))).await,
+                                    Ok(Ok(()))
+                                ) {
                                     break;
                                 }
                             }
@@ -2309,7 +2377,10 @@ async fn run_cloud_ws_loop(shared: Arc<Shared>, ws_url: String) {
                     vbin = vrx.recv() => {
                         match vbin {
                             Some(bin) => {
-                                if ws_write.send(WsMessage::Binary(bin.into())).await.is_err() {
+                                if !matches!(
+                                    tokio::time::timeout(Duration::from_secs(4), ws_write.send(WsMessage::Binary(bin.into()))).await,
+                                    Ok(Ok(()))
+                                ) {
                                     break;
                                 }
                             }
@@ -3154,5 +3225,103 @@ mod tests {
         assert_eq!(got[1].0, 11);
         assert!(!got[1].1);
         assert_eq!(got[1].2, small_pf);
+    }
+
+    #[test]
+    fn multi_helper_relay_skips_blackhole_helper_and_upgrades_from_cloud() {
+        let sa = StaticSecret::random_from_rng(OsRng);
+        let pa = PublicKey::from(&sa).to_bytes();
+        let sb = StaticSecret::random_from_rng(OsRng);
+        let pb = PublicKey::from(&sb).to_bytes();
+        let sh1 = StaticSecret::random_from_rng(OsRng);
+        let ph1 = PublicKey::from(&sh1).to_bytes();
+        let sh2 = StaticSecret::random_from_rng(OsRng);
+        let ph2 = PublicKey::from(&sh2).to_bytes();
+
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let ma = PeerMesh::start(sa.to_bytes(), pa, wake.clone()).unwrap();
+        let mb = PeerMesh::start(sb.to_bytes(), pb, wake.clone()).unwrap();
+        let mh1 = PeerMesh::start(sh1.to_bytes(), ph1, wake.clone()).unwrap();
+        let mh2 = PeerMesh::start(sh2.to_bytes(), ph2, wake).unwrap();
+
+        ma.set_allowed_peers([pb, ph1, ph2].into());
+        mb.set_allowed_peers([pa, ph1, ph2].into());
+        mh1.set_allowed_peers([pa, pb].into());
+        mh2.set_allowed_peers([pa, pb].into());
+
+        // Helper 1 is connected ONLY to A (blackhole to B!).
+        // Helper 2 is connected to BOTH A and B (working bridge!).
+        let (addrs_h1, fp_h1) = mh1.local_candidates();
+        let (addrs_h2, fp_h2) = mh2.local_candidates();
+        ma.connect(ph1, addrs_h1, fp_h1);
+        ma.connect(ph2, addrs_h2.clone(), fp_h2.clone());
+        mb.connect(ph2, addrs_h2, fp_h2);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ma.is_direct(&ph1)
+            || !ma.is_direct(&ph2)
+            || !mb.is_direct(&ph2)
+            || !mh2.is_direct(&pa)
+            || !mh2.is_direct(&pb)
+        {
+            assert!(std::time::Instant::now() < deadline, "helpers failed to connect");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Put blackhole Helper 1 FIRST in A's helper list, and simulate A previously stuck on Cloud!
+        ma.set_relay_helpers([(pb, vec![ph1, ph2])].into());
+        mb.set_relay_helpers([(pa, vec![ph1, ph2])].into());
+        ma.shared.note_relayed(pb, RelayRoute::Cloud);
+
+        let voice_got = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let vg = voice_got.clone();
+        mb.set_voice_sink(Some(Arc::new(move |from, is_screen, _hash, seq, data| {
+            if from == pa && !is_screen && seq == 25 {
+                *vg.lock().unwrap() = data.to_vec();
+            }
+        })));
+
+        // Even while A's learned route is `Cloud`, CallJoin + periodic voice probe (seq % 25 == 0)
+        // must fan out past blackhole Helper 1 to Helper 2 and deliver to B!
+        assert!(ma.send_packet(
+            pb,
+            MeshPacket::CallJoin {
+                call_id: "call:srv:s:v".into(),
+                chat_id: "srv:s:v".into(),
+                seq: 1,
+            }
+        ));
+        ma.send_voice(&[pb], 99, 25, b"escaped-cloud-opus");
+
+        let mut got_join = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            for ev in mb.drain_events() {
+                if let MeshEvent::Packet {
+                    from,
+                    packet: MeshPacket::CallJoin { .. },
+                } = ev
+                    && from == pa
+                {
+                    got_join = true;
+                }
+            }
+            if got_join && voice_got.lock().unwrap().as_slice() == b"escaped-cloud-opus" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got_join, "CallJoin failed to bypass blackhole helper H1 via H2");
+        assert_eq!(voice_got.lock().unwrap().as_slice(), b"escaped-cloud-opus");
+        assert!(matches!(
+            mb.shared.learned_relay_route(&pa),
+            Some(RelayRoute::Peer(h)) if h == ph2
+        ));
+        // A stray delayed Cloud packet must NOT downgrade B's fresh proven 1-hop Peer(H2) route!
+        mb.shared.note_relayed(pa, RelayRoute::Cloud);
+        assert!(matches!(
+            mb.shared.learned_relay_route(&pa),
+            Some(RelayRoute::Peer(h)) if h == ph2
+        ));
     }
 }

@@ -6,10 +6,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self' ws://127.0.0.1:*; base-uri 'none'; form-action 'none'">
   <title>Lineup</title>
   <link rel="preload" href="/inter.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=2.0.5">
-  <script src="/i18n.js?v=2.0.5" defer></script>
-  <script src="/sounds.js?v=2.0.5" defer></script>
-  <script src="/app.js?v=2.0.5" defer></script>
+  <link rel="stylesheet" href="/style.css?v=2.0.6">
+  <script src="/i18n.js?v=2.0.6" defer></script>
+  <script src="/sounds.js?v=2.0.6" defer></script>
+  <script src="/app.js?v=2.0.6" defer></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true">
@@ -705,7 +705,7 @@
           <small class="muted">Выберите действие и нажмите клавиши. Ctrl, Shift и Alt можно назначить отдельно.</small>
           <button type="button" class="btn small" data-action="reset_hotkeys">Сбросить</button>
         </div>
-        <p class="section">Звонок и голос</p>
+        <p class="section">Основные</p>
         <div class="group hotkey-list" id="hotkeys-list">
           <div class="row">
             <span class="label">Микрофон вкл./выкл.</span>
@@ -723,58 +723,75 @@
             <button type="button" class="round small" data-action="clear_hotkey" data-id="ptt"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
           </div>
           <div class="row">
-            <span class="label">Завершить звонок</span>
-            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="leave"></button>
-            <button type="button" class="round small" data-action="clear_hotkey" data-id="leave"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
-          </div>
-        </div>
-        <p class="section">Микрофон и звук</p>
-        <div class="group hotkey-list">
-          <div class="row">
-            <span class="label">Выключить микрофон</span>
-            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="mic_off"></button>
-            <button type="button" class="round small" data-action="clear_hotkey" data-id="mic_off"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
-          </div>
-          <div class="row">
-            <span class="label">Включить микрофон</span>
-            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="mic_on"></button>
-            <button type="button" class="round small" data-action="clear_hotkey" data-id="mic_on"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
-          </div>
-          <div class="row">
-            <span class="label">Выключить звук звонка</span>
-            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="sound_off"></button>
-            <button type="button" class="round small" data-action="clear_hotkey" data-id="sound_off"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
-          </div>
-          <div class="row">
-            <span class="label">Включить звук звонка</span>
-            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="sound_on"></button>
-            <button type="button" class="round small" data-action="clear_hotkey" data-id="sound_on"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
-          </div>
-        </div>
-        <p class="section">Видео и трансляция</p>
-        <div class="group hotkey-list">
-          <div class="row">
             <span class="label">Демонстрация экрана</span>
             <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="screen"></button>
             <button type="button" class="round small" data-action="clear_hotkey" data-id="screen"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
           </div>
           <div class="row">
-            <span class="label">Камера</span>
-            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="camera"></button>
-            <button type="button" class="round small" data-action="clear_hotkey" data-id="camera"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
-          </div>
-          <div class="row">
-            <span class="label">Остановить трансляцию</span>
-            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="stop_share"></button>
-            <button type="button" class="round small" data-action="clear_hotkey" data-id="stop_share"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+            <span class="label">Завершить звонок</span>
+            <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="leave"></button>
+            <button type="button" class="round small" data-action="clear_hotkey" data-id="leave"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
           </div>
         </div>
+        <details id="hotkeys-advanced" class="hotkey-advanced">
+          <summary>Отдельные клавиши (дополнительно)</summary>
+          <div class="details-body">
+            <div class="group hotkey-list">
+              <div class="row">
+                <span class="label">Выключить микрофон</span>
+                <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="mic_off"></button>
+                <button type="button" class="round small" data-action="clear_hotkey" data-id="mic_off"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+              </div>
+              <div class="row">
+                <span class="label">Включить микрофон</span>
+                <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="mic_on"></button>
+                <button type="button" class="round small" data-action="clear_hotkey" data-id="mic_on"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+              </div>
+              <div class="row">
+                <span class="label">Выключить звук звонка</span>
+                <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="sound_off"></button>
+                <button type="button" class="round small" data-action="clear_hotkey" data-id="sound_off"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+              </div>
+              <div class="row">
+                <span class="label">Включить звук звонка</span>
+                <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="sound_on"></button>
+                <button type="button" class="round small" data-action="clear_hotkey" data-id="sound_on"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+              </div>
+              <div class="row">
+                <span class="label">Остановить трансляцию</span>
+                <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="stop_share"></button>
+                <button type="button" class="round small" data-action="clear_hotkey" data-id="stop_share"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+              </div>
+              <div class="row">
+                <span class="label">Камера</span>
+                <button type="button" class="hotkey-btn" data-action="bind_hotkey" data-id="camera"></button>
+                <button type="button" class="round small" data-action="clear_hotkey" data-id="camera"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+              </div>
+            </div>
+          </div>
+        </details>
       </div>
       <p id="settings-feedback" class="dialog-feedback" role="status" hidden></p>
     </div>
     <button type="button" class="btn settings-foot" data-action="support">
       <span>Поддержать Lineup</span><svg aria-hidden="true"><use href="#i-external"/></svg>
     </button>
+  </dialog>
+
+  <dialog id="update-confirm-modal" aria-labelledby="update-confirm-title">
+    <div class="settings-panel">
+      <header>
+        <h2 id="update-confirm-title">Установить обновление?</h2>
+        <button type="button" class="round" data-action="close_update_confirm" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
+      </header>
+      <div class="sheet">
+        <p id="update-confirm-text" class="muted">Текущий звонок или сессия будет завершена автоматически, после чего Lineup перезапустится.</p>
+        <div class="confirm-actions">
+          <button type="button" class="btn small" data-action="close_update_confirm">Отмена</button>
+          <button type="button" class="btn small primary" data-action="confirm_restart">Завершить и обновить</button>
+        </div>
+      </div>
+    </div>
   </dialog>
 
   <div id="peer-menu" class="peer-menu" hidden>
@@ -864,11 +881,15 @@
     </div>
   </dialog>
 
-  <div id="img-lightbox" class="lightbox" popover="manual" hidden>
+  <dialog id="img-lightbox" class="lightbox" hidden>
     <div class="lightbox-bar">
       <span id="lightbox-caption" class="lightbox-caption"></span>
       <span id="lightbox-dimensions" class="lightbox-dimensions"></span>
-      <button type="button" id="lightbox-scale" class="btn small" data-action="lightbox_scale">100%</button>
+      <div class="lightbox-zoom-group" role="group" aria-label="Масштаб">
+        <button type="button" id="lightbox-zoom-out" class="round small" data-action="lightbox_zoom_out" title="Уменьшить (−)" aria-label="Уменьшить"><svg aria-hidden="true"><use href="#i-minus"/></svg></button>
+        <button type="button" id="lightbox-scale" class="btn small" data-action="lightbox_scale">100%</button>
+        <button type="button" id="lightbox-zoom-in" class="round small" data-action="lightbox_zoom_in" title="Приблизить (+)" aria-label="Приблизить"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
+      </div>
       <button type="button" id="lightbox-open-file" class="btn small" data-action="lightbox_open_file">Открыть файл</button>
       <button type="button" id="lightbox-save" class="btn small" data-action="lightbox_save" title="Сохранить оригинал" aria-label="Сохранить оригинал"><svg aria-hidden="true"><use href="#i-download"/></svg><span>Сохранить</span></button>
       <button type="button" class="round" data-action="lightbox_close" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
@@ -876,7 +897,7 @@
     <div id="lightbox-viewport" class="lightbox-viewport" tabindex="0">
       <img id="lightbox-img" alt="" draggable="false">
     </div>
-  </div>
+  </dialog>
 
   <div id="toast" role="status" popover="manual" hidden></div>
 </body>

@@ -375,6 +375,9 @@ impl GraphicsCapture {
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, Self::FORMAT, 3, size)?;
         let session = pool.CreateCaptureSession(&item)?;
+        // Hide the bright yellow Windows Graphics Capture border around captured windows/screens
+        // (supported on Windows 10 2104+ and Windows 11; ignored gracefully on older builds).
+        let _ = session.SetIsBorderRequired(false);
         if !show_cursor {
             session.SetIsCursorCaptureEnabled(false)?;
         }

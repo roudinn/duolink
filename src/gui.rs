@@ -54,8 +54,8 @@ use crate::{
 
 mod images;
 
-const VIEW: &str = "duolink://localhost/index.html?v=2.0.4";
-const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=2.0.4";
+const VIEW: &str = "duolink://localhost/index.html?v=2.0.6";
+const WINDOWS_VIEW: &str = "https://duolink.localhost/index.html?v=2.0.6";
 const GRAPHICS: &str = "ms-settings:display-advancedgraphics";
 const SUPPORT_URL: &str = "https://pay.cloudtips.ru/p/2d792cfa";
 /// An update found this soon after launch installs and restarts on its own.
@@ -1235,6 +1235,7 @@ struct App {
     cloud_connected: bool,
     avatars: HashMap<String, String>,
     autostart: bool,
+    suppress_control_sfx: bool,
     network: Option<&'static str>,
     me: MeView,
     friends: Vec<FriendView>,
@@ -1476,6 +1477,7 @@ impl App {
             cloud_connected: false,
             avatars: load_avatar_index(&data),
             autostart: crate::platform::autostart_enabled(),
+            suppress_control_sfx: false,
             network: None,
             me: MeView { id: String::new(), name: String::new(), tag: String::new(), chosen: false },
             friends: Vec::new(),
@@ -3733,6 +3735,10 @@ impl App {
                     mesh.connect(from, addrs, cert_fp);
                 }
                 let is_call_knock = call_id.is_some();
+                let in_call_with_peer = self
+                    .active_call
+                    .as_ref()
+                    .is_some_and(|c| self.chat_recipients(&c.chat_id).contains(&from));
                 // Check `is_direct` (NOT `is_online`): relayed peers MUST still exchange
                 // fresh UDP candidates so simultaneous NAT hole-punching upgrades to direct P2P!
                 let peer_direct = self.mesh.as_ref().is_some_and(|m| m.is_direct(&from));
@@ -3750,6 +3756,11 @@ impl App {
                         } else {
                             self.knock_peer_urgent(from, None, None, false);
                         }
+                    } else if in_call_with_peer {
+                        // Server voice-channel knocks omit `call_id` so they never ring offline
+                        // members, but when we are already in that voice channel we MUST reply
+                        // immediately instead of hitting the 30–240s background knock backoff!
+                        self.knock_peer_urgent(from, None, None, false);
                     } else {
                         self.knock_peer(from, None, None);
                     }
@@ -3935,7 +3946,9 @@ impl App {
         }
         self.dirty = false;
         self.last_ui_push = Instant::now();
-        view.evaluate_script(&format!("window.duo.applyState({});", serde_json::to_string(self)?))?;
+        let json = serde_json::to_string(self)?;
+        self.suppress_control_sfx = false;
+        view.evaluate_script(&format!("window.duo.applyState({json});"))?;
         Ok(())
     }
 
@@ -4150,9 +4163,17 @@ impl App {
                 self.start_network_check();
             }
             Action::Restart if matches!(self.update, update::Status::Ready(_)) => {
-                if !self.session_idle() {
-                    toast(view, "Сначала завершите сессию.")?;
-                } else if let Some(updater) = &self.updater {
+                // Automatically end any active call or game session when the user confirms restarting to update.
+                if self.active_call.is_some() {
+                    self.stop_active_call();
+                }
+                if self.setup.session.is_some() {
+                    self.setup_cancelled = true;
+                    self.setup.stop();
+                }
+                self.host.stop();
+                self.guest.stop();
+                if let Some(updater) = &self.updater {
                     match updater.relaunch(false) {
                         Ok(()) => self.quit = true,
                         Err(error) => toast(view, &format!("{error:#}"))?,
@@ -5328,11 +5349,25 @@ impl App {
             }
             Action::CallToggleMute | Action::CallToggleDeafen
             | Action::CallSetMute { .. } | Action::CallSetDeafen { .. } => {
+                let prev = self.voice_controls;
                 if !self.voice_controls.apply(&action) {
                     return Ok(());
                 }
+                let VoiceControls { muted, deafened } = self.voice_controls;
+                // When minimized, in tray, or unfocused behind a fullscreen game, WebView2
+                // may be hidden or have its AudioContext throttled. Play the mute/deafen cue
+                // immediately via native audio and tell the UI not to replay it on next focus.
+                if !self.window_focused && self.active_call.is_some() {
+                    self.suppress_control_sfx = true;
+                    if self.sounds {
+                        if prev.deafened != deafened {
+                            crate::audio::play_voice_cue(if deafened { "deafen" } else { "undeafen" });
+                        } else if prev.muted != muted {
+                            crate::audio::play_voice_cue(if muted { "mute" } else { "unmute" });
+                        }
+                    }
+                }
                 if let Some((call_id, peers, sharing)) = self.active_call.as_ref().map(|call| {
-                    let VoiceControls { muted, deafened } = self.voice_controls;
                     call.voice.set_controls(muted, deafened);
                     (
                         call.call_id.clone(),
@@ -5340,7 +5375,6 @@ impl App {
                         call.sharer.is_some(),
                     )
                 }) {
-                    let VoiceControls { muted, deafened } = self.voice_controls;
                     let state_seq = self.next_call_seq();
                     if let Some(mesh) = &self.mesh {
                         for peer in peers {
@@ -8157,7 +8191,7 @@ fn spawn_global_hotkey_thread(
                     ptt = pressed;
                     let _ = proxy.send_event(Action::CallSetPtt { pressed });
                 }
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(6));
             }
         });
 }
@@ -8347,6 +8381,34 @@ pub fn run(hidden: bool) -> Result<()> {
             }
             WindowEvent::UserEvent(Action::SetFullscreen { on }) => {
                 in_stream_fs = on;
+                // Disable Windows 11 DWM rounded corners & 1px window border while in
+                // borderless fullscreen so no hairline gray frame bleeds around the video.
+                {
+                    use tao::platform::windows::WindowExtWindows;
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::Graphics::Dwm::{
+                        DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE,
+                        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+                        DwmSetWindowAttribute,
+                    };
+                    let hwnd = HWND(window.hwnd() as *mut _);
+                    let corner = if on { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
+                    let border = if on { DWMWA_COLOR_NONE } else { DWMWA_COLOR_DEFAULT };
+                    unsafe {
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_WINDOW_CORNER_PREFERENCE,
+                            std::ptr::from_ref(&corner).cast(),
+                            std::mem::size_of_val(&corner) as u32,
+                        );
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_BORDER_COLOR,
+                            std::ptr::from_ref(&border).cast(),
+                            std::mem::size_of_val(&border) as u32,
+                        );
+                    }
+                }
                 // The webview fullscreen API only fills the client area, which
                 // still shows the window frame and taskbar. Make the native
                 // window borderless-fullscreen so a shared stream truly covers

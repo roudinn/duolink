@@ -311,6 +311,7 @@ async function test(browser) {
   await bind("leave", "ControlLeft");
   assert.equal(await label("leave"), "Ctrl+Shift+E");
   assert.ok(await page.locator("#settings-feedback.error").isVisible());
+  await click("#hotkeys-advanced summary");
   for (const [id, code] of Object.entries({
     mic_off: "Backspace", mic_on: "Delete", sound_off: "F8", sound_on: "F9", camera: "Escape", stop_share: "AltRight",
   })) await bind(id, code);
@@ -387,6 +388,8 @@ async function test(browser) {
   });
   await page.reload();
   await openKeys();
+  await click("#hotkeys-advanced summary");
+  await page.locator(key("camera")).waitFor({ state: "visible" });
   assert.equal(await label("mute"), "]");
   assert.equal(await label("ptt"), "Unbound");
   assert.equal(await label("camera"), "Unbound");
